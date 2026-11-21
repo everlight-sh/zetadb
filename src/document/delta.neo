@@ -1,0 +1,133 @@
+import "query.neo"
+
+; Each staged write retains its old/new immutable typed documents. Contributions
+; telescope across repeated writes to a key; only final wide sums are checked.
+type DocChange = { collection:Arr u8 _,key:Arr u8 _,before:DocValue,after:DocValue }
+type DocDeltaGroup = { id:Json,members:DocWide,values:Arr DocWide _ }
+type DocDelta = { status:i64,groups:Vec<DocDeltaGroup>,index:HashMap<Arr u8 _,i64> }
+type DocDeltaPlan = { eligible:bool,group:DocGroupPlan,count_at:i64,filters:Arr Json _ }
+fn doc_delta_plan(pipeline:Json) -> DocDeltaPlan
+  = let stages=json_array_values(pipeline) in let n=len(stages) in
+    let definition=if n>0 then check n>0 in doc_field(stages[n-1],"$group") else json_value_null() in
+    let plan=doc_group_prepare(definition) in
+    let filters=if n>0 then arr(i in 0..n-1) check i>=0 && i<n in doc_field(stages[i],"$match") else arr(i in 0..0) json_value_null() in
+    let count_at=loop(i=0,at= -1) while at<0 && i<len(plan.metrics) next(i+1,check i>=0 && i<len(plan.metrics) in if plan.metrics[i].code==5 then i else -1) yield at in
+    let eligible=plan.status==0 && count_at>=0 &&
+      (loop(i=0,ok=true) while ok && i<len(filters) next(i+1,check i>=0 && i<len(filters) in filters[i].kind==6 && doc_validate_filter(filters[i],0)==0) yield ok) &&
+      (loop(i=0,ok=true) while ok && i<len(plan.metrics) next(i+1,check i>=0 && i<len(plan.metrics) in plan.metrics[i].code==1 || plan.metrics[i].code==5 || plan.metrics[i].code==6) yield ok) in
+    DocDeltaPlan {eligible=eligible,group=plan,count_at=count_at,filters=filters}
+fn doc_wide_subtract(total:DocWide,value:i64) -> DocWide
+  = let low=wrapping_sub(total.low,value) in
+    let carry=if bit_xor(low,-9223372036854775808)>bit_xor(total.low,-9223372036854775808) then 1 else 0 in
+    DocWide {high=wrapping_sub(wrapping_sub(total.high,if value<0 then -1 else 0),carry),low=low}
+fn doc_delta_wide(total:DocWide,value:i64,negative:bool) -> DocWide
+  = if negative then doc_wide_subtract(total,value) else doc_wide_add(total,value)
+fn doc_delta_initial(borrow rows:Arr Json n,plan:DocDeltaPlan) -> DocDelta
+  = loop(i=0,state=DocDelta {status=0,groups=vec_empty::<DocDeltaGroup>(),index=hashmap_empty::<Arr u8 _,i64>(71231,23197)}) while state.status==0 && i<n
+      next(i+1,check i>=0 && i<n in let row=rows[i] in let id=doc_field(row,"_id") in
+        let valid=loop(j=0,ok=true) while ok && j<len(plan.group.metrics) next(j+1,check j>=0 && j<len(plan.group.metrics) in json_int(doc_field(row,plan.group.metrics[j].name)).ok) yield ok in
+        if !valid then state with {status= -1} else let metrics=plan.group.metrics in let at=plan.count_at in check at>=0 && at<len(metrics) in
+        let members=json_int(doc_field(row,metrics[at].name)).value in
+        DocDelta {status=0,index=hashmap_put(state.index,doc_scalar_identity(id),vec_len(state.groups)),
+          groups=vec_push(state.groups,DocDeltaGroup {id=id,members=doc_wide_add(DocWide {high=0,low=0},members),
+            values=arr(j in 0..len(plan.group.metrics)) check j>=0 && j<len(plan.group.metrics) in doc_wide_add(DocWide {high=0,low=0},json_int(doc_field(row,plan.group.metrics[j].name)).value)})}) yield state
+fn doc_delta_matches(row:Json,plan:DocDeltaPlan) -> DocResult
+  = loop(i=0,result=doc_ok(json_value_bool(row.kind==6))) while result.status==0 && json_bool(result.value).value && i<len(plan.filters) next(i+1,check i>=0 && i<len(plan.filters) in doc_match(row,plan.filters[i],0)) yield result
+fn doc_delta_contribute(move state:DocDelta,row:Json,plan:DocDeltaPlan,negative:bool) -> DocDelta
+  = if state.status!=0 then state else let matched=doc_delta_matches(row,plan) in
+    if matched.status!=0 then state with {status= -1} else if !json_bool(matched.value).value then state else
+    let evaluated=if plan.group.direct then doc_ok(doc_path(row,plan.group.path)) else doc_expression(row,plan.group.group,0) in
+    let id=if evaluated.value.kind==0 then json_value_null() else evaluated.value in
+    if evaluated.status!=0 || id.kind>4 then state with {status= -1} else
+    let key=doc_scalar_identity(id) in let found=hashmap_get(state.index,key) in let at=match found {None=>vec_len(state.groups),Some(v)=>v} in
+    let old=match found {None=>DocDeltaGroup {id=id,members=DocWide {high=0,low=0},values=arr(i in 0..len(plan.group.metrics)) DocWide {high=0,low=0}},Some(v)=>
+      match vec_get(state.groups,v) {Some(group)=>group,None=>DocDeltaGroup {id=id,members=DocWide {high=0,low=0},values=arr(i in 0..len(plan.group.metrics)) DocWide {high=0,low=0}}}} in
+    let contributions=arr(i in 0..len(plan.group.metrics)) check i>=0 && i<len(plan.group.metrics) in let spec=plan.group.metrics[i] in
+      if spec.code==5 then doc_ok(json_value_int(1)) else
+      let value=if spec.direct then doc_ok(doc_path(row,spec.path)) else doc_expression(row,spec.expression,0) in
+      if value.status!=0 then value else if spec.code==6 then doc_ok(json_value_int(if value.value.kind>1 then 1 else 0)) else
+      if value.value.kind<=1 then doc_ok(json_value_int(0)) else if !json_int(value.value).ok then doc_error( -1) else value in
+    let valid=loop(i=0,ok=true) while ok && i<len(contributions) next(i+1,check i>=0 && i<len(contributions) in contributions[i].status==0) yield ok in
+    if !valid then state with {status= -1} else
+    let updated=DocDeltaGroup {id=old.id,members=doc_delta_wide(old.members,1,negative),values=arr(i in 0..len(old.values)) check i>=0 && i<len(contributions) in doc_delta_wide(old.values[i],json_int(contributions[i].value).value,negative)} in
+    DocDelta {status=0,index=match found {None=>hashmap_put(state.index,key,at),Some(v)=>state.index},
+      groups=match found {None=>vec_push(state.groups,updated),Some(v)=>vec_set(state.groups,v,updated)}}
+fn doc_delta_emit(group:DocDeltaGroup,plan:DocDeltaPlan) -> DocResult
+  = let values=arr(i in 0..len(group.values)) doc_wide_result(group.values[i]) in
+    let status=loop(i=0,code=0) while code==0 && i<len(values) next(i+1,check i>=0 && i<len(values) in values[i].status) yield code in
+    if status!=0 then doc_error(status) else
+    doc_ok(json_value_object(arr(i in 0..len(plan.group.metrics)+1) if i==0 then "_id" else check i>0 && i<=len(plan.group.metrics) in plan.group.metrics[i-1].name,
+      arr(i in 0..len(values)+1) if i==0 then group.id else check i>0 && i<=len(values) in values[i-1].value).value)
+fn doc_delta_rows_generic(borrow rows:Arr Json _,pending:Vec<DocChange>,source:Arr u8 _,pipeline:Json) -> DocRows
+  = let plan=doc_delta_plan(pipeline) in if !plan.eligible then doc_rows_error( -1) else
+    let initial=doc_delta_initial(rows,plan) in
+    let changed=loop(i=0,state=initial) while state.status==0 && i<vec_len(pending)
+      next(i+1,match vec_get(pending,i) {None=>state,Some(change)=>if !str_equal(change.collection,source) then state else
+        doc_delta_contribute(doc_delta_contribute(state,doc_value_json(change.before),plan,true),doc_value_json(change.after),plan,false)}) yield state in
+    if changed.status!=0 then doc_rows_error(changed.status) else
+    loop(i=0,out=doc_rows(arr(j in 0..0) json_value_null())) while out.status==0 && i<vec_len(changed.groups)
+      next(i+1,match vec_get(changed.groups,i) {None=>doc_rows_error(84),Some(group)=>
+        let members=doc_wide_result(group.members) in let count=json_int(members.value).value in
+        if members.status!=0 || count<0 then doc_rows_error(84) else if count==0 && plan.group.group.kind!=1 then out else
+        let value=doc_delta_emit(group,plan) in if value.status!=0 then doc_rows_error(value.status) else doc_rows(doc_append(out.rows,value.value))}) yield out
+
+; Flat wide accumulators keep integer delta maintenance in typed storage.
+; Unsupported group types, expressions or filters retain the generic path.
+type DocDeltaInts = {status:i64,index:HashMap<i64,i64>,ids:Vec<i64>,nulls:Vec<bool>,null_index:i64,values:Vec<DocWide>}
+fn doc_delta_int_empty() -> DocDeltaInts
+  = DocDeltaInts {status=0,index=hashmap_empty::<i64,i64>(71231,23197),ids=vec_empty::<i64>(),nulls=vec_empty::<bool>(),null_index= -1,values=vec_empty::<DocWide>()}
+fn doc_delta_int_initial(borrow rows:Arr Json n,borrow metrics:Arr DocIntMetric m) -> DocDeltaInts
+  = loop(i=0,state=doc_delta_int_empty()) while state.status==0 && i<n next(i+1,check i>=0 && i<n in
+      let row=rows[i] in let id=json_atom(doc_field(row,"_id")) in
+      let valid=(id.kind<=1 || id.integer) && loop(j=0,ok=true) while ok && j<m next(j+1,check j>=0 && j<m in json_int(doc_field(row,metrics[j].name)).ok) yield ok in
+      if !valid then state with {status= -1} else let at=vec_len(state.ids) in
+      state with {index=if id.kind<=1 then state.index else hashmap_put(state.index,id.value,at),null_index=if id.kind<=1 then at else state.null_index,
+        ids=vec_push(state.ids,id.value),nulls=vec_push(state.nulls,id.kind<=1),
+        values=loop(j=0,out=state.values) while j<m next(j+1,check j>=0 && j<m in vec_push(out,doc_wide_add(DocWide {high=0,low=0},json_int(doc_field(row,metrics[j].name)).value))) yield out}) yield state
+
+type DocDeltaIntValues = {status:i64,values:Vec<DocWide>}
+fn doc_delta_int_accumulate(move state:DocDeltaIntValues,borrow row:DocValue,spec:DocIntMetric,at:i64,negative:bool) -> DocDeltaIntValues
+  = let atom=if spec.code==5 then JsonAtom {present=true,kind=3,integer=true,value=1} else if spec.direct then doc_value_get_atom(row,spec.path) else spec.constant in
+    if spec.code!=6 && atom.kind>1 && !atom.integer then state with {status= -1} else
+    let value=if spec.code==6 then if atom.kind>1 then 1 else 0 else if atom.kind<=1 then 0 else atom.value in
+    match vec_get(state.values,at) {None=>state with {status=84},Some(prior)=>state with {values=vec_set(state.values,at,doc_delta_wide(prior,value,negative))}}
+fn doc_delta_int_contribute(move state:DocDeltaInts,borrow row:DocValue,plan:DocGroupPlan,borrow metrics:Arr DocIntMetric m,negative:bool) -> DocDeltaInts
+  = if state.status!=0 || row.kind!=6 then state else
+    let group=if plan.direct then doc_value_get_atom(row,plan.path) else json_atom(plan.group) in
+    if group.kind>1 && !group.integer then state with {status= -1} else
+    let nullable=group.kind<=1 in let found=if nullable then (if state.null_index<0 then None::<i64>() else Some::<i64>(state.null_index)) else doc_int_group_lookup(state.ids,state.nulls,state.index,group.value) in
+    let at=match found {Some(v)=>v,None=>vec_len(state.ids)} in let fresh=match found {Some(v)=>false,None=>true} in
+    let values=if !fresh then state.values else loop(i=0,out=state.values) while i<m next(i+1,vec_push(out,DocWide {high=0,low=0})) yield out in
+    let updated=loop(i=0,out=DocDeltaIntValues {status=0,values=values}) while out.status==0 && i<m
+      next(i+1,check i>=0 && i<m in doc_delta_int_accumulate(out,row,metrics[i],at*m+i,negative)) yield out in
+    state with {status=updated.status,index=if fresh && !nullable then hashmap_put(state.index,group.value,at) else state.index,
+      ids=if fresh then vec_push(state.ids,group.value) else state.ids,nulls=if fresh then vec_push(state.nulls,nullable) else state.nulls,
+      null_index=if fresh && nullable then at else state.null_index,values=updated.values}
+fn doc_delta_int_emit(borrow state:DocDeltaInts,borrow metrics:Arr DocIntMetric m,at:i64,count_at:i64,global:bool) -> DocRows
+  = let count=match vec_get(state.values,at*m+count_at) {None=>doc_error(84),Some(v)=>doc_wide_result(v)} in
+    if count.status!=0 || json_int(count.value).value<0 then doc_rows_error(84) else
+    if json_int(count.value).value==0 && !global then doc_rows(arr(i in 0..0) json_value_null()) else
+    let values=arr(i in 0..m) match vec_get(state.values,at*m+i) {None=>doc_error(84),Some(v)=>doc_wide_result(v)} in
+    let status=loop(i=0,status=0) while status==0 && i<m next(i+1,check i>=0 && i<m in values[i].status) yield status in
+    if status!=0 then doc_rows_error(status) else
+    let id=match vec_get(state.nulls,at) {Some(nullable)=>if nullable then json_value_null() else match vec_get(state.ids,at) {Some(v)=>json_value_int(v),None=>json_value_null()},None=>json_value_null()} in
+    doc_rows(arr(i in 0..1) json_value_object(arr(j in 0..m+1) if j==0 then "_id" else check j>0 && j<=m in metrics[j-1].name,
+      arr(j in 0..m+1) if j==0 then id else check j>0 && j<=m in values[j-1].value).value)
+fn doc_delta_rows_int(borrow rows:Arr Json _,borrow pending:Vec<DocChange>,source:Arr u8 _,plan:DocDeltaPlan) -> DocRows
+  = let allowed=plan.eligible && len(plan.filters)==0 && (plan.group.group.kind==1 || plan.group.direct && !str_find(plan.group.path,".").present) &&
+      loop(i=0,ok=true) while ok && i<len(plan.group.metrics) next(i+1,check i>=0 && i<len(plan.group.metrics) in let spec=plan.group.metrics[i] in
+        spec.code==5 || spec.direct && !str_find(spec.path,".").present || !spec.direct && spec.expression.kind>0 && spec.expression.kind<5) yield ok in
+    if !allowed then doc_rows_error( -1) else
+    let metrics=arr(i in 0..len(plan.group.metrics)) check i>=0 && i<len(plan.group.metrics) in let spec=plan.group.metrics[i] in
+      DocIntMetric {name=spec.name,code=spec.code,path=spec.path,direct=spec.direct,constant=json_atom(spec.expression)} in
+    let initial=doc_delta_int_initial(rows,metrics) in
+    let changed=loop(i=0,state=initial) while state.status==0 && i<vec_len(pending) next(i+1,
+      match vec_get(pending,i) {None=>state,Some(change)=>if !str_equal(change.collection,source) then state else
+        doc_delta_int_contribute(doc_delta_int_contribute(state,change.before,plan.group,metrics,true),change.after,plan.group,metrics,false)}) yield state in
+    if changed.status!=0 then doc_rows_error(changed.status) else
+    loop(i=0,out=doc_rows(arr(j in 0..0) json_value_null())) while out.status==0 && i<vec_len(changed.ids) next(i+1,
+      let result=doc_delta_int_emit(changed,metrics,i,plan.count_at,plan.group.group.kind==1) in
+      if result.status!=0 then result else if len(result.rows)==0 then out else check len(result.rows)>0 in doc_rows(doc_append(out.rows,result.rows[0]))) yield out
+fn doc_delta_rows(borrow rows:Arr Json _,pending:Vec<DocChange>,source:Arr u8 _,pipeline:Json) -> DocRows
+  = let plan=doc_delta_plan(pipeline) in let fast=doc_delta_rows_int(rows,pending,source,plan) in
+    if fast.status!= -1 then fast else doc_delta_rows_generic(rows,pending,source,pipeline)

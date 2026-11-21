@@ -1,0 +1,14 @@
+import "../../src/document/storage.neo"
+effect(fs,env,process,unsafe) fn main() -> unit
+  = let path=cli_arg(1).value in let phase0=print_out("opening\n") in let opened=document_open(path,document_options()) in
+    let phase1=print_out(concat("opened ",int_text(opened.status),"\n")) in
+    let first=document_begin(document_view(opened)) in
+    let created=if json_get(first.catalog,"orders").present then first else document_create_collection(first,"orders") in
+    let phase2=print_out(concat("created ",int_text(created.status),"\n")) in
+    let tx=document_write(created,"orders","one",json_parse("{\"amount\":42}").value,"upsert",opened.options) in
+    let phase3=print_out(concat("written ",int_text(tx.status),"\n")) in
+    let committed=document_commit(opened,tx) in
+    let phase4=print_out(concat("committed ",int_text(committed.status),"\n")) in
+    let row=document_get(document_view(committed),"orders","one") in
+    let shown=print_out(concat(int_text(committed.status)," ",row.value.raw,"\n")) in
+    let closed=document_close(committed) in noop()

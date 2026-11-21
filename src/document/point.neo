@@ -1,0 +1,74 @@
+import "binary.neo"
+
+; Resolve one identity in already checksummed packed journal frames. Only
+; the final value is decoded. Any unsupported layout uses full recovery.
+type DocumentPointSpan = {status:i64,at:i64,value_at:i64,size:i64}
+fn document_point_span() -> DocumentPointSpan = DocumentPointSpan {status=0,at=0,value_at=0,size=0}
+fn document_point_identity(borrow body:Arr u8 _,at:i64,c:i64,k:i64,borrow collection:Arr u8 _,borrow key:Arr u8 _) -> bool
+  = c==len(collection) && k==len(key) && bytes_match_at(body,at,collection) && bytes_match_at(body,at+c,key)
+fn document_point_event(borrow body:Arr u8 n,span:DocumentPointSpan,base:i64,revision:i64,
+    ordinal:i64,last:bool,borrow collection:Arr u8 _,borrow key:Arr u8 _) -> DocumentPointSpan
+  = let at=span.at in
+    if at<0 || at>n-64 then span with {status= -7} else
+    let operation=bytes_le64(body,at+16) in let ending=bytes_le64(body,at+24) in
+    let c=bytes_le64(body,at+32) in let k=bytes_le64(body,at+40) in
+    let b=bytes_le64(body,at+48) in let a=bytes_le64(body,at+56) in
+    let start=at+64 in
+    if c<1 || c>255 || k<0 || k>4032 || b<1 || a<1 || c>n-start || k>n-start-c || b>n-start-c-k || a>n-start-c-k-b ||
+      bytes_le64(body,at)!=revision || bytes_le64(body,at+8)!=ordinal || ending!=(if last then 1 else 0) ||
+      operation<1 || operation>5 || (operation<=3 && k==0) || (operation>=4 && k!=0) then span with {status= -7} else
+    let after=start+c+k+b in let end=after+a in
+    if operation>3 || !document_point_identity(body,start,c,k,collection,key) then span with {at=end} else
+    if operation==3 then
+      if a!=1 || str_byte(body,after)!=1 then span with {status= -7} else
+      DocumentPointSpan {status=0,at=end,value_at=0,size=0}
+    else DocumentPointSpan {status=0,at=end,value_at=base+after,size=a}
+fn document_point_events(borrow body:Arr u8 n,span:DocumentPointSpan,base:i64,revision:i64,
+    borrow collection:Arr u8 _,borrow key:Arr u8 _) -> DocumentPointSpan
+  = let catalog=document_binary_span(body,8) in let indexes=document_binary_span(body,catalog.end) in
+    let records=document_binary_count(body,indexes.end,24,0) in
+    let count=document_binary_count(body,records.end,64,16777216) in
+    if catalog.status!=0 || indexes.status!=0 || records.status!=0 || count.status!=0 then span with {status= -7} else
+    let result=loop(i=0,out=span with {at=count.end}) while out.status==0 && i<count.value
+      next(i+1,document_point_event(body,out,base,revision,i,i==count.value-1,collection,key)) yield out in
+    if result.at!=n then result with {status= -7} else result
+fn document_point_delete(borrow body:Arr u8 n,span:DocumentPointSpan,borrow collection:Arr u8 _,borrow key:Arr u8 _) -> DocumentPointSpan
+  = let at=span.at in
+    if at<0 || at>n-16 then span with {status= -7} else
+    let c=bytes_le64(body,at) in let k=bytes_le64(body,at+8) in let start=at+16 in
+    if c<1 || c>255 || k<1 || k>4032 || c>n-start || k>n-start-c then span with {status= -7} else
+    let end=start+c+k in
+    if !document_point_identity(body,start,c,k,collection,key) then span with {at=end} else
+    if span.size==0 then span with {status= -7} else
+    DocumentPointSpan {status=0,at=end,value_at=0,size=0}
+fn document_point_deletes(borrow body:Arr u8 n,span:DocumentPointSpan,borrow collection:Arr u8 _,borrow key:Arr u8 _) -> DocumentPointSpan
+  = let count=document_binary_count(body,8,18,16777216) in
+    if n<17 || count.status!=0 || count.value<1 || str_byte(body,16)!=1 then span with {status= -7} else
+    let result=loop(i=0,out=span with {at=17}) while out.status==0 && i<count.value
+      next(i+1,document_point_delete(body,out,collection,key)) yield out in
+    if result.at!=n then result with {status= -7} else result
+
+type DocumentPointScan = {at:i64,revision:i64,floor:i64,span:DocumentPointSpan}
+fn document_point_frame(borrow file:Arr u8 n,scan:DocumentPointScan,borrow collection:Arr u8 _,borrow key:Arr u8 _) -> DocumentPointScan
+  = let at=scan.at in let span=scan.span in
+    if at<128 || at>n-48 then scan with {span=span with {status= -7}} else
+    let length=bytes_le64(file,at+8) in let revision=bytes_le64(file,at+16) in
+    if length<0 || length>n-at-48 then scan with {span=span with {status= -7}} else
+    let tag=byte_slice(file,at,at+8) in let base=at+32 in let next_at=base+length+16 in
+    let checkpoint=str_equal(tag,"AXDSH005") || str_equal(tag,"AXDSR005") in
+    if checkpoint && revision==scan.revision && at>128 then scan with {at=next_at} else
+    if revision!=scan.revision+1 || revision<1 then scan with {span=span with {status= -7}} else
+    let body=byte_slice(file,base,base+length) in let floor=bytes_le64(body,0) in
+    if length<8 || floor<scan.floor || floor>revision then scan with {span=span with {status= -7}} else
+    let matched=if str_equal(tag,"AXDTB003") then document_point_events(body,span,base,revision,collection,key)
+      else if str_equal(tag,"AXDTB004") then document_point_deletes(body,span,collection,key)
+      else span with {status= -7} in
+    DocumentPointScan {at=next_at,revision=revision,floor=floor,span=matched}
+fn document_point_scan(borrow file:Arr u8 n,revision:i64,floor:i64,borrow collection:Arr u8 _,borrow key:Arr u8 _) -> DocResult
+  = let result=loop(scan=DocumentPointScan {at=128,revision=0,floor=0,span=document_point_span()})
+      while scan.at<n && scan.span.status==0 next(document_point_frame(file,scan,collection,key)) yield scan in
+    let span=result.span in
+    if span.status!=0 || result.at!=n || result.revision!=revision || result.floor!=floor then doc_error( -7) else
+    if span.size==0 then doc_error(404) else
+    let value=doc_value_decode(byte_slice(file,span.value_at,span.value_at+span.size)) in
+    if !value.ok || value.value.kind!=6 then doc_error( -7) else doc_ok(doc_value_json(value.value))

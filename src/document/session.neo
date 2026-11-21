@@ -1,0 +1,109 @@
+import "maintenance.neo"
+import "point.neo"
+
+type DocumentSession = { db:DocumentDB,snapshots:Vec<DocumentSnapshot>,transactions:Vec<DocumentTx>,point_file:Arr u8 _,point_reads:i64 }
+type DocumentStep = { result:DocResult,session:DocumentSession }
+fn document_session(move db:DocumentDB) -> DocumentSession
+  = DocumentSession { db=db,snapshots=vec_empty::<DocumentSnapshot>(),transactions=vec_empty::<DocumentTx>(),point_file="",point_reads=0 }
+fn document_session_view(session:DocumentSession,command:Json) -> DocumentSnapshot
+  = let at=document_integer(command,"snapshot", -1) in
+    if at<0 then document_view(session.db) else match vec_get(session.snapshots,at) { Some(value)=>value,None=>document_snapshot("",document_empty()) }
+fn document_session_read_at(borrow session:DocumentSession,borrow command:Json,borrow snapshot:DocumentSnapshot,borrow op:Arr u8 _) -> DocResult
+  = let collection=json_view_text(json_get_view(command,"collection")).value in
+    if str_equal(op,"get") then
+      let key=json_view_text(json_get_view(command,"key")).value in
+      let id=json_get_atom(command,"transaction") in let transaction=if id.present then id.value else -1 in
+      if transaction<0 then document_get(snapshot,collection,key) else
+        match vec_get(session.transactions,transaction) { Some(tx)=>document_tx_get(tx,collection,key),None=>doc_error(404) }
+    else if str_equal(op,"find") || str_equal(op,"explain") then document_find(snapshot,collection,command,session.db.options)
+    else if str_equal(op,"aggregate") then document_aggregate(snapshot,collection,doc_field(command,"pipeline"),session.db.options)
+    else if str_equal(op,"count") then
+      let filtered=doc_filter(document_snapshot_rows(snapshot,collection),document_default(command,"filter",doc_object())) in
+      if !json_get_atom(snapshot.state.catalog,collection).present then doc_error(404) else if filtered.status!=0 then doc_error(filtered.status) else doc_ok(json_value_int(len(filtered.rows)))
+    else if str_equal(op,"collections") then doc_ok(snapshot.state.catalog)
+    else if str_equal(op,"watch") then document_watch(snapshot,document_integer(command,"after",0),document_integer(command,"ordinal",9223372036854775807),collection,document_default(command,"filter",doc_object()),document_default(command,"project",doc_object()),document_integer(command,"limit",1000))
+    else if str_equal(op,"export") then doc_ok(document_dump(snapshot))
+    else if str_equal(op,"stats") then doc_ok(doc_set(doc_set(doc_set(doc_set(doc_set(doc_object(),"revision",json_value_int(snapshot.state.revision)),"records",json_value_int(document_live_count(snapshot.state))),"collections",json_value_int(len(json_object_keys(snapshot.state.catalog)))),"historyFloor",json_value_int(snapshot.state.floor)),"residentEstimate",json_value_int(document_state_size(snapshot.state))))
+    else doc_error(22)
+fn document_session_read(borrow session:DocumentSession,borrow command:Json,borrow op:Arr u8 _) -> DocResult
+  = let id=json_get_atom(command,"snapshot") in let at=if id.present then id.value else -1 in
+    if at<0 then document_session_read_at(session,command,session.db.snapshot,op) else
+    match vec_get(session.snapshots,at) {Some(snapshot)=>document_session_read_at(session,command,snapshot,op),None=>doc_error(404)}
+; Cache one verified journal prefix for a few cold point reads. Limit the
+; number of linear scans so longer command streams switch to the primary index.
+effect(fs,unsafe) fn document_session_point_file(borrow session:DocumentSession) -> Arr u8 _
+  = let end=session.db.end in
+    if len(session.point_file)>0 then session.point_file else
+    if !session.db.reserved || end<128 || end>268435456 || end>session.db.options.max_memory/2 then "" else
+    let fd=document_fd(session.db) in let positioned=rt_seek(fd,0) in
+    if positioned<0 then "" else let loaded=document_read_bytes(fd,end) in
+    if !loaded.ok || len(loaded.value)!=end || !document_reference_frames_valid(loaded.value,128,end) then "" else loaded.value
+effect(fs,unsafe) fn document_session_point(borrow session:DocumentSession,borrow command:Json) -> DocumentStep
+  = let fallback=DocumentStep {session=session,result=doc_error( -7)} in
+    if session.point_reads>=4 || json_get_atom(command,"snapshot").present || json_get_atom(command,"transaction").present then fallback else
+    let file=document_session_point_file(session) in
+    if len(file)==0 then fallback else
+    let collection=json_view_text(json_get_view(command,"collection")).value in
+    let key=json_view_text(json_get_view(command,"key")).value in
+    let result=if !json_get_atom(session.db.snapshot.state.catalog,collection).present then doc_error(404) else
+      document_point_scan(file,session.db.snapshot.state.revision,session.db.snapshot.state.floor,collection,key) in
+    DocumentStep {session=session with {point_file=file,point_reads=session.point_reads+1},result=result}
+; Partial opens can serve maintained aggregates and a few current point reads.
+; Other commands load the full state through the ordinary recovery path.
+effect(fs,process,unsafe) fn document_session_command(move session:DocumentSession,command:Json) -> DocumentStep
+  = if document_state_complete(session.db.snapshot.state) then document_session_command_complete(session,command) else
+    let op=doc_text(doc_field(command,"op")) in
+    let attempt=if str_equal(op,"get") then document_session_point(session,command)
+      else DocumentStep {session=session,result=if str_equal(op,"aggregate") && document_integer(command,"snapshot", -1)<0
+        then document_session_read(session,command,op) else doc_error( -7)} in
+    if attempt.result.status!= -7 then attempt else
+    let session=session with {point_file="",point_reads=0} in
+    let loaded=document_materialize(session.db) in
+    if loaded.poison!=0 then DocumentStep {session=session with {db=loaded},result=doc_error(loaded.poison)} else
+    document_session_command_complete(session with {db=loaded},command)
+effect(fs,process,unsafe) fn document_session_command_complete(session:DocumentSession,command:Json) -> DocumentStep
+  = let op=json_view_text(json_get_view(command,"op")).value in
+    if str_equal(op,"get") || str_equal(op,"find") then
+      DocumentStep { session=session,result=document_session_read(session,command,op) }
+    else if str_equal(op,"snapshot") then
+      let id=vec_len(session.snapshots) in DocumentStep { session=session with { snapshots=vec_push(session.snapshots,document_view(session.db)) },
+        result=doc_ok(doc_set(doc_set(doc_set(doc_object(),"snapshot",json_value_int(id)),"revision",json_value_int(session.db.snapshot.state.revision)),"ordinal",json_value_int(9223372036854775807))) }
+    else if str_equal(op,"release_snapshot") then let id=document_integer(command,"snapshot", -1) in
+      if id<0 || id>=vec_len(session.snapshots) then DocumentStep { session=session,result=doc_error(404) } else
+      DocumentStep { session=session with { snapshots=vec_set(session.snapshots,id,document_snapshot("",document_empty())) },result=doc_ok(json_value_null()) }
+    else if str_equal(op,"begin") then let id=vec_len(session.transactions) in
+      DocumentStep { session=session with { transactions=vec_push(session.transactions,document_begin(document_session_view(session,command))) },result=doc_ok(json_value_int(id)) }
+    else if str_equal(op,"stage") then let id=document_integer(command,"transaction", -1) in
+      match vec_get(session.transactions,id) { None=>DocumentStep { session=session,result=doc_error(404) },Some(tx)=>
+        let staged=document_apply(tx,doc_field(command,"operation"),session.db.options,0) in
+        DocumentStep { session=session with { transactions=vec_set(session.transactions,id,staged) },result=DocResult { status=staged.status,value=json_value_null() } } }
+    else if str_equal(op,"commit") || str_equal(op,"rollback") then let id=document_integer(command,"transaction", -1) in
+      match vec_get(session.transactions,id) { None=>DocumentStep { session=session,result=doc_error(404) },Some(tx)=>
+        let db=if str_equal(op,"rollback") then session.db else document_commit(session.db,tx) in
+        let retired=document_tx_error(tx,9) in
+        DocumentStep { session=session with { db=db,transactions=vec_set(session.transactions,id,retired) },result=DocResult { status=if str_equal(op,"rollback") then 0 else db.status,value=json_value_int(db.snapshot.state.revision) } } }
+    else if str_equal(op,"backup") then
+      let status=document_backup(document_session_view(session,command),doc_text(doc_field(command,"path"))) in
+      DocumentStep { session=session,result=DocResult { status=status,value=json_value_null() } }
+    else if str_equal(op,"verify") then DocumentStep { session=session,result=DocResult { status=document_verify(document_session_view(session,command)),value=json_value_null() } }
+    else if str_equal(op,"compact") || str_equal(op,"checkpoint") then
+      let db=if str_equal(op,"compact") then document_compact(session.db) else document_checkpoint(session.db) in DocumentStep { session=session with { db=db },result=DocResult { status=db.status,value=json_value_int(db.snapshot.state.revision) } }
+    else if str_equal(op,"import") then
+      let tx=document_import_transaction(document_view(session.db),doc_field(command,"data"),session.db.options) in let db=document_commit(session.db,tx) in
+      DocumentStep { session=session with { db=db },result=DocResult { status=db.status,value=json_value_int(db.snapshot.state.revision) } }
+    else if str_equal(op,"count") || str_equal(op,"aggregate") || str_equal(op,"watch") || str_equal(op,"collections") || str_equal(op,"explain") || str_equal(op,"export") || str_equal(op,"stats") then
+      DocumentStep { session=session,result=document_session_read(session,command,op) }
+    else
+      let deleted=document_delete_command(session.db.snapshot.state,command,op) in
+      let db=if deleted.valid then document_commit_deletes(session.db,deleted.deleted) else
+        document_commit(session.db,document_apply(document_begin(session.db.snapshot),command,session.db.options,0)) in
+      DocumentStep { session=session with { db=db },result=DocResult { status=db.status,value=json_value_int(db.snapshot.state.revision) } }
+fn document_response(result:DocResult) -> Json
+  = doc_set(doc_set(doc_object(),"status",json_value_int(result.status)),"value",result.value)
+
+; Emit an envelope around an already validated Json value. No second parse or
+; constructor depth scan is needed for bytes sent to the external client.
+fn document_response_bytes(result:DocResult) -> Arr u8 _
+  = concat("{\"status\":",int_text(result.status),",\"value\":",if result.value.kind==0 then "null" else result.value.raw,"}")
+fn document_response_timed_bytes(result:DocResult,elapsed:i64) -> Arr u8 _
+  = concat("{\"status\":",int_text(result.status),",\"value\":",if result.value.kind==0 then "null" else result.value.raw,",\"elapsed_ns\":",int_text(elapsed),"}")

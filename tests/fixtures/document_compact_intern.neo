@@ -1,0 +1,16 @@
+import "../../src/document/compact.neo"
+import "std:io"
+fn compact_probe_hex(bytes:Arr u8 n) -> Arr u8 _
+  = arr(i in 0..n*2) check i/2>=0 && i/2<n in json_hex_digit(if i%2==0 then i64(bytes[i/2])/16 else i64(bytes[i/2])%16)
+effect(fs,unsafe) fn main(mode:i64) -> unit
+  = let input=file_read(0,4194304) in let values=json_array_values(json_parse(input.value).value) in
+    let first=load_i64(runtime_state(),64) in let before=load_i64(runtime_state(),80) in
+    let state=loop(i=0,state=document_compact_empty(4*len(values),0,len(values))) while i<len(values) next(i+1,check i>=0 && i<len(values) in
+      let value=doc_value_pack(values[i]) in if mode==0 then document_compact_add_value(state,value) else document_compact_add_value_hashed(state,value,0)) yield state in
+    let requests=load_i64(runtime_state(),64)-first in let bytes=load_i64(runtime_state(),80)-before in
+    let refs=arr(i in 0..len(values)) json_value_int(bytes_le32(state.references,i*4)) in
+    let unique=vec_len(state.values) in check unique>=0 in
+    let documents=arr(i in 0..unique) doc_string(compact_probe_hex(document_compact_value(state,i).raw)) in
+    let result=json_value_object(arr(i in 0..4) if i==0 then "references" else if i==1 then "values" else if i==2 then "allocations" else "bytes",
+      arr(i in 0..4) if i==0 then doc_list(refs) else if i==1 then doc_list(documents) else if i==2 then json_value_int(requests) else json_value_int(bytes)).value in
+    let shown=print_out(result.raw) in noop()

@@ -1,0 +1,5 @@
+import "../../src/page_checksum.neo"
+effect(unsafe) fn main(n: i64{n >= 0,n <= 4096}, offset: i64{offset >= 0, offset <= 15}) -> i64
+  = let p = ax_alloc(n + 32) in
+    let initialized = loop(i = 0) while i < n next(let saved = store_u8(p,offset + i,u8((i * 73 + 19) % 256)) in i + 1) yield i in
+    let result = kv_page_hash(ptr_add(p,offset),n) in let freed = ax_release(p) in result

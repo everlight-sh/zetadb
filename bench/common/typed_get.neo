@@ -1,0 +1,28 @@
+import "../../src/document/session.neo"
+import "std:time"
+
+; The lookup inputs and the snapshot are prepared before timing. One clock
+; interval covers the batch, so timer overhead is not paid per lookup.
+effect(fs,time,env,process,unsafe) fn main() -> unit
+  = let directory=cli_arg(1) in let input=cli_arg(2) in
+    let mode=cli_arg(3) in
+    if !directory.present || !input.present || !(str_equal(mode.value,"hit") || str_equal(mode.value,"miss")) then process_exit(2) else
+    let expected=if str_equal(mode.value,"hit") then 0 else 404 in
+    let file=fs_read(input.value) in let parsed=json_parse(file.value) in
+    if !file.ok || !parsed.ok || parsed.value.kind!=5 then process_exit(2) else
+    let values=json_array_values(parsed.value) in let count=len(values) in check count>=0 in
+    let keys=arr(i in 0..count) check i>=0 && i<count in doc_text(values[i]) in
+    let db=document_open(directory.value,document_options()) in
+    if db.status!=0 then process_exit(2) else let snapshot=document_view(db) in
+    let warm=loop(i=0,valid=true) while valid && i<count next(i+1,
+      check i>=0 && i<count in document_get_bytes(snapshot,"orders",keys[i]).status==expected) yield valid in
+    if !warm then process_exit(3) else
+    let buffer=arr(i in 0..count) DocumentGetBytes {status=404,raw="null"} in
+    let started=monotonic_ns().value in
+    let results=loop(i=0,out=buffer) while i<count next(i+1,check i>=0 && i<count in
+      set(out,i,document_get_bytes(snapshot,"orders",keys[i]))) yield out in
+    let elapsed=monotonic_ns().value-started in
+    let rows=doc_list(arr(i in 0..count) check i>=0 && i<count in
+      json_parse(concat("{\"status\":",int_text(results[i].status),",\"value\":",results[i].raw,"}")).value) in
+    let written=print_out(concat("{\"elapsed_ns\":",int_text(elapsed),",\"results\":",rows.raw,"}\n")) in
+    let closed=document_close_handles(db) in if closed!=0 then process_exit(2) else process_exit(0)

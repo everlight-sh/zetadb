@@ -1,0 +1,12 @@
+import "../../src/document/packed.neo"
+import "std:io"
+fn shape_decode(text:Arr u8 n) -> Arr u8 _
+  = let size=n/2 in check size>=0 in arr(i in 0..size) u8(json_hex(str_byte(text,i*2))*16+json_hex(str_byte(text,i*2+1)))
+effect(fs) fn main() -> unit
+  = let read=file_read(0,4194304) in let text=read.value in
+    let finished=loop(at=0) while at<len(text) next(
+      let line=str_find(str_slice(text,at,len(text)),"\n") in let end=if line.present then at+line.value else len(text) in
+      let input=json_array_values(json_parse(shape_decode(str_slice(text,at,end))).value) in check len(input)==2 in
+      let value=doc_value_pack(input[1]) in let shape=doc_json_shape(doc_value_pack(input[0])) in let result=doc_value_prepared_fragment(value,shape) in
+      let materialized=json_fragment_json(result) in check json_parse(result.raw).ok && materialized.kind==value.kind in
+      let shown=print_out(concat("{\"value\":",result.raw,",\"matched\":",if doc_json_shape_matches(shape,value) then "true" else "false","}\n")) in end+1) yield at in noop()

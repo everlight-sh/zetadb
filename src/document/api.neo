@@ -1,0 +1,347 @@
+import "storage.neo"
+
+fn document_hex(bytes:Arr u8 n) -> Arr u8 _
+  = arr(i in 0..n*2) check i/2>=0 && i/2<n in json_hex_digit(if i%2==0 then i64(bytes[i/2])/16 else i64(bytes[i/2])%16)
+fn document_bool(object:Json,key:Arr u8 _) -> bool = json_bool(doc_field(object,key)).value
+fn document_integer(object:Json,key:Arr u8 _,fallback:i64) -> i64
+  = let value=json_get(object,key) in if !value.present then fallback else json_int(value.value).value
+fn document_default(object:Json,key:Arr u8 _,fallback:Json) -> Json
+  = let value=json_get(object,key) in if value.present then value.value else fallback
+fn document_patch(move tx:DocumentTx,collection:Arr u8 _,key:Arr u8 _,changes:Json,increments:Json,options:DocumentOptions,deferred:bool) -> DocumentTx
+  = let previous=document_tx_get(tx,collection,key) in
+    if previous.status!=0 then document_tx_error(tx,previous.status) else if changes.kind!=6 || increments.kind!=6 then document_tx_error(tx,22) else
+    let keys=json_object_keys(changes) in let changed=loop(i=0,row=previous.value) while i<len(keys) next(i+1,check i>=0 && i<len(keys) in doc_set(row,keys[i],doc_field(changes,keys[i]))) yield row in
+    let names=json_object_keys(increments) in
+    let final=loop(i=0,result=doc_ok(changed)) while result.status==0 && i<len(names) next(i+1,check i>=0 && i<len(names) in
+      let a=json_int(doc_field(result.value,names[i])) in let b=json_int(doc_field(increments,names[i])) in
+      if !a.ok || !b.ok then doc_error(22) else let added=doc_checked_add(a.value,b.value) in if added.status!=0 then added else doc_ok(doc_set(result.value,names[i],added.value))) yield result in
+    if final.status!=0 then document_tx_error(tx,final.status) else if deferred then document_write_source(tx,collection,key,final.value,"replace",options) else document_write(tx,collection,key,final.value,"replace",options)
+fn document_apply(move tx:DocumentTx,command:Json,options:DocumentOptions,depth:i64) -> DocumentTx
+  = let operation=doc_text(doc_field(command,"op")) in let collection=doc_text(doc_field(command,"collection")) in
+    if tx.status!=0 then tx else if command.kind!=6 || depth>8 then document_tx_error(tx,22) else
+    if str_equal(operation,"create_collection") then document_create_collection(tx,collection)
+    else if str_equal(operation,"drop_collection") then document_drop_collection(tx,collection)
+    else if str_equal(operation,"define_fields") then document_define_fields(tx,collection,doc_field(command,"fields"))
+    else if str_equal(operation,"create_computed") then document_derive(tx,collection,doc_text(doc_field(command,"source")),doc_field(command,"pipeline"))
+    else if str_equal(operation,"create_index") then document_create_index(tx,collection,doc_text(doc_field(command,"name")),doc_field(command,"fields"),document_bool(command,"unique"),document_bool(command,"sparse"),document_bool(command,"nullsDistinct"))
+    else if str_equal(operation,"drop_index") then document_drop_index(tx,collection,doc_text(doc_field(command,"name")))
+    else if str_equal(operation,"batch") then
+      let operations=json_get_view(command,"operations") in if operations.kind!=5 then document_tx_error(tx,22) else let attempted=document_bulk_views(tx,operations) in
+      let staged=if attempted.applicable then attempted.tx else
+        let values=json_array_values(json_view_json(operations)) in loop(i=0,result=tx) while result.status==0 && i<len(values) next(i+1,check i>=0 && i<len(values) in document_apply(result,values[i],options,depth+1)) yield result in
+      if depth==0 then document_refresh(staged,options) else staged
+    else if str_equal(operation,"update") then document_patch(tx,collection,doc_text(doc_field(command,"key")),document_default(command,"set",doc_object()),document_default(command,"increment",doc_object()),options,depth>0)
+    else if depth>0 then document_write_source(tx,collection,doc_text(doc_field(command,"key")),doc_field(command,"document"),operation,options) else document_write(tx,collection,doc_text(doc_field(command,"key")),doc_field(command,"document"),operation,options)
+type DocumentDeleteCommand = {valid:bool,deleted:BitSet}
+fn document_delete_command(borrow state:DocumentState,borrow command:Json,borrow op:Arr u8 _) -> DocumentDeleteCommand
+  = let empty=DocumentDeleteCommand {valid=false,deleted=bitset_empty()} in
+    if len(state.indexes)==0 || (!str_equal(op,"batch") && !str_equal(op,"delete")) then empty else
+    let schemas=document_write_schemas(state.catalog) in
+    let plain=loop(i=0,ok=true) while ok && i<len(schemas) next(i+1,check i>=0 && i<len(schemas) in schemas[i].writable) yield ok in
+    if !plain then empty else
+    if str_equal(op,"delete") then
+      let collection=doc_text(doc_field(command,"collection")) in let key=doc_text(doc_field(command,"key")) in
+      if !json_get_atom(state.catalog,collection).present || len(key)==0 || len(key)>4032 || !utf8_valid(key) then empty else
+      match document_live_position(state,collection,key) {
+        None=>empty,Some(at)=>DocumentDeleteCommand {valid=true,deleted=bitset_insert(bitset_empty(),at)}}
+    else
+    let operations=json_get_view(command,"operations") in
+    if operations.kind!=5 then empty else
+    let decoder=json_field_decoder(arr(i in 0..3) if i==0 then "op" else if i==1 then "collection" else "key") in
+    loop(fields=json_decode_next(json_decode_array(operations.raw,decoder),decoder),deleted=bitset_empty(),valid=true)
+      while valid && fields.present next(json_decode_next(fields,decoder),
+        let collection=json_field_text(fields,1).value in let key=json_field_text(fields,2).value in
+        match document_live_position(state,collection,key) {None=>deleted,Some(at)=>bitset_insert(deleted,at)},
+        let collection=json_field_text(fields,1).value in let key=json_field_text(fields,2).value in
+        str_equal(json_field_text(fields,0).value,"delete") && len(key)>0 && len(key)<=4032 && json_get_atom(state.catalog,collection).present)
+      yield DocumentDeleteCommand {valid=valid && fields.ok && fields.done && bitset_len(deleted)>0,deleted=deleted}
+
+fn document_indexable(clause:Json) -> bool
+  = if clause.kind>1 && clause.kind<5 then true else if clause.kind!=6 then false else
+    let equality=json_get(clause,"$eq") in let prefix=json_get(clause,"$prefix") in
+    equality.present && equality.value.kind>1 && equality.value.kind<5 || prefix.present && prefix.value.kind==4
+fn document_index_choice(snapshot:DocumentSnapshot,collection:Arr u8 _,filter:Json) -> Arr u8 _
+  = let indexes=doc_field(doc_field(snapshot.state.catalog,collection),"indexes") in let names=json_object_keys(indexes) in
+    loop(i=0,chosen="") while len(chosen)==0 && i<len(names) next(i+1,check i>=0 && i<len(names) in
+      let definition=doc_field(indexes,names[i]) in let fields=json_object_keys(doc_field(definition,"fields")) in
+      let sparse=json_bool(doc_field(definition,"sparse")).value in
+      let covered=loop(j=0,valid=true) while valid && j<len(fields) next(j+1,check j>=0 && j<len(fields) in document_indexable(doc_field(filter,fields[j]))) yield valid in
+      if len(fields)==0 || sparse && !covered then "" else check len(fields)>0 in
+        if document_indexable(doc_field(filter,fields[0])) then names[i] else "") yield chosen
+fn document_candidates(snapshot:DocumentSnapshot,collection:Arr u8 _,index:Arr u8 _,filter:Json) -> Arr DocumentRecord _
+  = if len(index)==0 then document_live_records(snapshot.state) else
+    let definition=doc_field(doc_field(doc_field(snapshot.state.catalog,collection),"indexes"),index) in let fields=json_object_keys(doc_field(definition,"fields")) in
+    if len(fields)==0 then arr(i in 0..0) document_record("","",json_value_null()) else check len(fields)>0 in
+    let field=fields[0] in let clause=doc_field(filter,field) in let equality=if clause.kind==6 then doc_field(clause,"$eq") else clause in
+    let keys=if equality.kind>1 && equality.kind<5 then
+      let found=bytesmap_get(snapshot.state.lookup,document_bucket_key(collection,index,equality)) in
+      if found.present then json_array_values(json_parse(found.value).value) else arr(i in 0..0) json_value_null()
+    else loop(i=0,out=vec_empty::<Json>()) while i<len(snapshot.state.indexes) next(i+1,check i>=0 && i<len(snapshot.state.indexes) in
+      let entry=snapshot.state.indexes[i] in
+      if str_equal(doc_text(doc_field(entry,"collection")),collection) && str_equal(doc_text(doc_field(entry,"index")),index) &&
+        json_bool(doc_match_field(doc_field(doc_field(entry,"tuple"),field),clause).value).value then vec_push(out,doc_field(entry,"key")) else out) yield doc_vec(out) in
+    if len(keys)==0 then arr(i in 0..0) document_record("","",json_value_null()) else
+    if len(keys)==1 then check len(keys)==1 in
+      match document_live_position(snapshot.state,collection,doc_text(keys[0])) {
+        None=>arr(i in 0..0) document_record("","",json_value_null()),
+        Some(at)=>check at>=0 && at<len(snapshot.state.records) in arr(i in 0..1) snapshot.state.records[at]
+      }
+    else loop(i=0,out=vec_empty::<DocumentRecord>(),seen=bytesmap_empty(11271,171931)) while i<len(keys) next(i+1,
+      check i>=0 && i<len(keys) in let key=doc_text(keys[i]) in let prior=bytesmap_get(seen,key) in
+      if prior.present then out else match document_live_position(snapshot.state,collection,key) { None=>out,Some(at)=>
+        check at>=0 && at<len(snapshot.state.records) in vec_push(out,snapshot.state.records[at]) },
+      check i>=0 && i<len(keys) in bytesmap_put(seen,doc_text(keys[i]),"1")) yield document_records_vector(out)
+
+type DocumentFindClause = { field:Arr u8 _, wanted:Json, comparison:i64, integer:i64, text:Arr u8 _ }
+fn document_find_clause(field:Arr u8 _,wanted:Json) -> DocumentFindClause
+  = let op=if wanted.kind==6 && wanted.count==1 then json_object_key_at(wanted,0).value else "$eq" in
+    let operand=if wanted.kind==6 then doc_field(wanted,op) else wanted in
+    let atom=json_atom(operand) in
+    let comparison=if wanted.kind==6 && wanted.count!=1 then 0 else if atom.integer then
+      if str_equal(op,"$eq") then 1 else if str_equal(op,"$ne") then 2 else if str_equal(op,"$gt") then 3
+      else if str_equal(op,"$gte") then 4 else if str_equal(op,"$lt") then 5 else if str_equal(op,"$lte") then 6 else 0
+      else if operand.kind==4 && str_equal(op,"$eq") then 7 else 0 in
+    DocumentFindClause {field=field,wanted=wanted,comparison=comparison,integer=atom.value,text=if comparison==7 then doc_text(operand) else ""}
+
+fn document_find_match_clause(borrow document:DocValue,borrow clause:DocumentFindClause) -> bool
+  = let op=clause.comparison in
+    let atom=if op>0 && op<7 then doc_value_get_atom(document,clause.field) else JsonAtom {present=false,kind=0,integer=false,value=0} in
+    if atom.integer then
+      let a=atom.value in let b=clause.integer in
+      if op==1 then a==b else if op==2 then a!=b else if op==3 then a>b
+      else if op==4 then a>=b else if op==5 then a<b else a<=b
+    else let value=doc_value_field(document,clause.field) in
+      if op==7 && value.kind==4 then str_equal(byte_slice(value.raw,5,len(value.raw)),clause.text) else
+      json_bool(doc_match_field(doc_value_json(value),clause.wanted).value).value
+
+fn document_find_packed_match(borrow value:DocValue,borrow clauses:Arr DocumentFindClause _,filter:Json,simple:bool) -> bool
+  = if !simple then json_bool(doc_match(doc_value_json(value),filter,0).value).value else
+    loop(i=0,matched=true) while matched && i<len(clauses)
+      next(i+1,check i>=0 && i<len(clauses) in document_find_match_clause(value,clauses[i])) yield matched
+
+fn document_find_slot(borrow slots:Arr i64 _,start:i64,indexed:bool,i:i64) -> i64
+  = if indexed then i else check start+i>=0 && start+i<len(slots) in slots[start+i]
+
+fn document_find_positions(borrow records:Arr DocumentRecord _,borrow slots:Arr i64 _,start:i64,count:i64,indexed:bool,filter:Json) -> Arr i64 _
+  = check count>=0 in
+    if filter.count==0 then arr(i in 0..count) document_find_slot(slots,start,indexed,i) else
+    let names=json_object_keys(filter) in
+    let simple=loop(i=0,ok=true) while ok && i<len(names)
+      next(i+1,check i>=0 && i<len(names) in !str_starts(names[i],"$") && !str_find(names[i],".").present) yield ok in
+    let clauses=arr(i in 0..len(names)) check i>=0 && i<len(names) in document_find_clause(names[i],doc_field(filter,names[i])) in
+    let selected=loop(i=0,rows=vec_empty::<i64>()) while i<count next(i+1,
+      let at=document_find_slot(slots,start,indexed,i) in check at>=0 && at<len(records) in
+      if document_find_packed_match(records[at].document,clauses,filter,simple) then vec_push(rows,at) else rows) yield rows in
+    let n=vec_len(selected) in check n>=0 in arr(i in 0..n) match vec_get(selected,i) {Some(at)=>at,None=> -1}
+
+fn document_find_compare(borrow records:Arr DocumentRecord _,a:i64,b:i64) -> i64
+  = check a>=0 && a<len(records) && b>=0 && b<len(records) in doc_compare_bytes(records[a].key,records[b].key)
+
+fn document_find_key_down(move rows:Arr i64 n,borrow records:Arr DocumentRecord _,root:i64,limit:i64) -> Arr i64 n
+  = check root>=0 && root<n in let held=rows[root] in
+    loop(at=root,out=rows) while at>=0 && at*2+1<limit next(
+      let left=at*2+1 in let right=left+1 in check left>=0 && left<n in
+      let child=if right<limit then check right<n in
+        (if document_find_compare(records,out[left],out[right])<0 then right else left) else left in
+      check child>=0 && child<n in if document_find_compare(records,held,out[child])>=0 then -1 else child,
+      let left=at*2+1 in let right=left+1 in check left>=0 && left<n && at>=0 && at<n in
+      let child=if right<limit then check right<n in
+        (if document_find_compare(records,out[left],out[right])<0 then right else left) else left in
+      check child>=0 && child<n in if document_find_compare(records,held,out[child])>=0 then set(out,at,held) else set(out,at,out[child]))
+    yield if at<0 then out else check at<n in set(out,at,held)
+
+fn document_find_key_order(move rows:Arr i64 n,borrow records:Arr DocumentRecord _) -> Arr i64 n
+  = let ordered=loop(i=1,ok=true) while ok && i<n next(i+1,check i>=1 && i<n in
+      document_find_compare(records,rows[i-1],rows[i])<=0) yield ok in
+    if ordered then rows else
+    let heap=loop(i=n/2,out=rows) while i>0 next(i-1,document_find_key_down(out,records,i-1,n)) yield out in
+    loop(end=n,out=heap) while end>1 next(end-1,check end<=n in
+      let first=out[0] in let last=out[end-1] in
+      document_find_key_down(set(set(out,0,last),end-1,first),records,0,end-1)) yield out
+
+fn document_find_write_record(move bytes:Arr u8 _,at:i64,borrow record:DocumentRecord,comma:bool) -> DocValueWrite
+  = let state=document_event_literal(DocValueWrite {bytes=bytes,end=at},if comma then ",{\"key\":" else "{\"key\":") in
+    let end=state.end in let key=doc_value_quote_write(state.bytes,end,record.key,0,len(record.key)) in
+    let state=document_event_literal(key,",\"document\":") in let end=state.end in
+    document_event_literal(doc_value_text_write(state.bytes,end,record.document),"}")
+
+fn document_find_cursor(borrow snapshot:DocumentSnapshot,fingerprint:i64,offset:i64) -> Json
+  = doc_string(concat("{\"origin\":",json_quote(document_hex(snapshot.origin)),",\"revision\":",int_text(snapshot.state.revision),
+      ",\"query\":",int_text(fingerprint),",\"offset\":",int_text(offset),"}"))
+
+fn document_find_packed_page(borrow snapshot:DocumentSnapshot,borrow records:Arr DocumentRecord _,borrow rows:Arr i64 _,
+    index:Arr u8 _,examined:i64,offset:i64,limit:i64,fingerprint:i64,options:DocumentOptions) -> DocResult
+  = if len(rows)>options.max_records then doc_error(27) else
+    let available=if offset>=len(rows) then 0 else len(rows)-offset in
+    let count=if available<limit then available else limit in
+    let more=count<available in
+    let cursor=if more then document_find_cursor(snapshot,fingerprint,offset+count).raw else "null" in
+    let head="{\"records\":[" in let tail=concat("],\"hasMore\":",if more then "true" else "false",
+      ",\"cursor\":",cursor,",\"revision\":",int_text(snapshot.state.revision),
+      ",\"plan\":{\"access\":\"",if len(index)==0 then "collection-scan" else "index-filter",
+      "\",\"index\":",json_quote(index),",\"examined\":",int_text(examined),"}}") in
+    check count>=0 in let size=len(head)+len(tail)+sum(i in 0..count)
+      check i+offset>=0 && i+offset<len(rows) in let at=rows[i+offset] in check at>=0 && at<len(records) in
+      let record=records[at] in 20+(if i==0 then 0 else 1)+doc_value_quoted_size(record.key,0,len(record.key))+doc_value_text_size(record.document) in
+    if size<0 || size>options.max_memory then doc_error(27) else
+    let output=loop(i=0,at=len(head),bytes=byte_copy(arr(j in 0..size) u8(0),0,head)) while i<count
+      next(i+1,check i+offset>=0 && i+offset<len(rows) in let row=rows[i+offset] in check row>=0 && row<len(records) in
+        at+20+(if i==0 then 0 else 1)+doc_value_quoted_size(records[row].key,0,len(records[row].key))+doc_value_text_size(records[row].document),
+        check i+offset>=0 && i+offset<len(rows) in let row=rows[i+offset] in check row>=0 && row<len(records) in
+        document_find_write_record(bytes,at,records[row],i!=0).bytes) yield byte_copy(bytes,at,tail) in
+    let encoded=json_parse(output) in if encoded.ok then doc_ok(encoded.value) else doc_error(22)
+
+fn document_find_packed(borrow snapshot:DocumentSnapshot,collection:Arr u8 _,filter:Json,index:Arr u8 _,
+    offset:i64,limit:i64,fingerprint:i64,options:DocumentOptions) -> DocResult
+  = let indexed=len(index)>0 in
+    let live=if indexed then DocumentLiveRange {range=DocumentCollectionRange {start=0,count=0,cached=arr(i in 0..0) document_cached_empty()},slots=arr(i in 0..0) 0}
+      else document_live_range(snapshot.state,collection) in let range=live.range in
+    let records=if indexed then document_candidates(snapshot,collection,index,filter) else snapshot.state.records in
+    let count=if indexed then len(records) else range.count in
+    let selected=document_find_positions(records,live.slots,range.start,count,indexed,filter) in
+    let ordered=document_find_key_order(selected,records) in
+    document_find_packed_page(snapshot,records,ordered,index,count,offset,limit,fingerprint,options)
+
+fn document_find(snapshot:DocumentSnapshot,collection:Arr u8 _,request:Json,options:DocumentOptions) -> DocResult
+  = if !json_get_atom(snapshot.state.catalog,collection).present then doc_error(404) else
+    let filter=document_default(request,"filter",doc_object()) in let ordering=document_default(request,"sort",doc_object()) in
+    let projection=document_default(request,"project",doc_object()) in let index=document_index_choice(snapshot,collection,filter) in
+    let limit=document_integer(request,"limit",100) in let cursor=doc_text(doc_field(request,"cursor")) in
+    let fingerprint=document_checksum(concat(collection,filter.raw,ordering.raw,projection.raw)) in
+    let token=if len(cursor)==0 then doc_object() else json_parse(cursor).value in let offset=if len(cursor)==0 then 0 else document_integer(token,"offset", -1) in
+    if request.kind!=6 || doc_validate_filter(filter,0)!=0 || ordering.kind!=6 || projection.kind!=6 || limit<1 || limit>10000 || offset<0 then doc_error(22) else
+    if len(cursor)>0 && (!str_equal(doc_text(doc_field(token,"origin")),document_hex(snapshot.origin)) || document_integer(token,"revision", -1)!=snapshot.state.revision || document_integer(token,"query",0)!=fingerprint) then doc_error(409) else
+    if document_bool(request,"requireIndex") && len(index)==0 then doc_error(22) else
+    if ordering.count==0 && projection.count==0 then document_find_packed(snapshot,collection,filter,index,offset,limit,fingerprint,options) else
+    let candidates=document_candidates(snapshot,collection,index,filter) in
+    let selected=loop(i=0,out=vec_empty::<Json>(),status=0,examined=0) while status==0 && i<len(candidates)
+      next(i+1,check i>=0 && i<len(candidates) in let record=candidates[i] in
+        let candidate=str_equal(record.collection,collection) in
+        let matched=doc_match(doc_value_json(record.document),filter,0) in if candidate && matched.status==0 && json_bool(matched.value).value then vec_push(out,document_record_json(record)) else out,
+        check i>=0 && i<len(candidates) in doc_match(doc_value_json(candidates[i].document),filter,0).status,
+        check i>=0 && i<len(candidates) in examined+(if str_equal(candidates[i].collection,collection) then 1 else 0))
+      yield doc_set(doc_set(doc_object(),"rows",doc_list(doc_vec(out))),"examined",json_value_int(if status!=0 then 0-status else examined)) in
+    let examined=document_integer(selected,"examined",0) in let records=json_array_values(doc_field(selected,"rows")) in
+    if examined<0 then doc_error(0-examined) else if len(records)>options.max_records then doc_error(27) else
+    let sortkeys=json_object_keys(ordering) in let plan=loop(i=0,out=doc_object()) while i<len(sortkeys) next(i+1,check i>=0 && i<len(sortkeys) in
+      doc_set(out,concat("document.",sortkeys[i]),doc_field(ordering,sortkeys[i]))) yield doc_set(out,"key",json_value_int(1)) in
+    let sorted=doc_sort(records,plan) in if sorted.status!=0 then doc_error(sorted.status) else
+    let available=len(sorted.rows)-offset in let count=if available<0 then 0 else if available<limit then available else limit in
+    check count>=0 in let rows=arr(i in 0..count) check i+offset>=0 && i+offset<len(sorted.rows) in
+      let record=sorted.rows[i+offset] in let projected=doc_project(doc_field(record,"document"),projection) in doc_set(doc_set(doc_object(),"key",doc_field(record,"key")),"document",projected.value) in
+    let more=offset+count<len(sorted.rows) in
+    let following=doc_set(doc_set(doc_set(doc_set(doc_object(),"origin",doc_string(document_hex(snapshot.origin))),"revision",json_value_int(snapshot.state.revision)),"query",json_value_int(fingerprint)),"offset",json_value_int(offset+count)) in
+    let stats=doc_set(doc_set(doc_set(doc_object(),"access",doc_string(if len(index)==0 then "collection-scan" else "index-filter")),"index",doc_string(index)),"examined",json_value_int(examined)) in
+    let result=doc_set(doc_set(doc_set(doc_set(doc_set(doc_object(),"records",doc_list(rows)),"hasMore",json_value_bool(more)),"cursor",if more then doc_string(following.raw) else json_value_null()),"revision",json_value_int(snapshot.state.revision)),"plan",stats) in
+    if len(result.raw)>options.max_memory then doc_error(27) else doc_ok(result)
+
+type DocumentSmallSortKey = {value:i64,at:i64,valid:bool}
+fn document_small_sort_insert(move keys:Arr DocumentSmallSortKey n,index:i64,direction:i64) -> Arr DocumentSmallSortKey n
+  = check index>=0 && index<n in let held=keys[index] in
+    loop(at=index,out=keys) while at>0 && (check at-1>=0 && at-1<len(out) in if direction==1 then held.value<out[at-1].value else held.value>out[at-1].value)
+      next(at-1,check at>=0 && at<len(out) && at-1>=0 && at-1<len(out) in set(out,at,out[at-1])) yield
+      check at>=0 && at<len(out) in set(out,at,held)
+type DocumentSmallSortScan = {used:i64,prior:i64,ascending:bool,descending:bool,valid:bool}
+fn document_small_sort_scan(state:DocumentSmallSortScan,borrow records:Arr DocumentRecord _,borrow slots:Arr i64 _,range:DocumentCollectionRange,name:Arr u8 _,index:i64) -> DocumentSmallSortScan
+  = let at=range.start+index in check at>=0 && at<len(slots) in let row=slots[at] in check row>=0 && row<len(records) in
+    let atom=doc_value_get_atom(records[row].document,name) in
+    DocumentSmallSortScan {used=state.used+len(records[row].document.raw)+64,prior=atom.value,ascending=state.ascending && (index==0 || state.prior<atom.value),descending=state.descending && (index==0 || state.prior>atom.value),valid=state.valid && atom.integer}
+fn document_aggregate_small_sort(borrow snapshot:DocumentSnapshot,collection:Arr u8 _,sort:Json,options:DocumentOptions) -> DocResult
+  = let live=document_live_range(snapshot.state,collection) in let range=live.range in
+    if options.max_memory<1 || options.max_records<1 then doc_error(22) else
+    if range.count>64 || sort.kind!=6 || sort.count!=1 then doc_error( -1) else
+    let name=json_object_key_at(sort,0).value in let direction=json_get_atom(sort,name) in
+    if len(name)==0 || str_find(name,".").present || !direction.integer || (direction.value!=1 && direction.value!= -1) then doc_error( -1) else
+    let n=range.count in check n>=0 in let slots=live.slots in let records=snapshot.state.records in
+    let scan=loop(i=0,state=DocumentSmallSortScan {used=0,prior=0,ascending=true,descending=true,valid=true}) while i<n next(i+1,document_small_sort_scan(state,records,slots,range,name,i)) yield state in
+    if scan.used>options.max_memory || n>options.max_records then doc_error(27) else if !scan.valid then doc_error( -1) else
+    let ordered=scan.ascending || scan.descending in let reverse=if direction.value==1 then !scan.ascending else scan.ascending in
+    let keys=if ordered then arr(i in 0..0) DocumentSmallSortKey {value=0,at=0,valid=true} else arr(i in 0..n) let at=range.start+i in check at>=0 && at<len(slots) in let row=slots[at] in check row>=0 && row<len(records) in
+      let atom=doc_value_get_atom(records[row].document,name) in DocumentSmallSortKey {value=atom.value,at=i,valid=atom.integer} in
+    let sorted=loop(i=1,out=keys) while i<len(out) next(i+1,document_small_sort_insert(out,i,direction.value)) yield out in
+    let unique=if ordered then true else loop(i=1,ok=true) while ok && i<len(sorted) next(i+1,check i>=1 && i<len(sorted) in sorted[i-1].value!=sorted[i].value) yield ok in
+    if !unique then doc_error( -1) else
+    let writer=loop(i=0,writer=json_writer_begin_array(json_writer())) while i<n next(i+1,
+      let local=if ordered then (if reverse then n-1-i else i) else check i>=0 && i<len(sorted) in sorted[i].at in
+      let position=range.start+local in check position>=0 && position<len(slots) in let at=slots[position] in
+      check at>=0 && at<len(records) in
+      if local>=0 && local<len(range.cached) && (check local>=0 && local<len(range.cached) in str_equal(records[at].document.raw,range.cached[local].document.raw)) then
+        check local>=0 && local<len(range.cached) in json_writer_fragment(writer,range.cached[local].encoded) else doc_value_stream(writer,records[at].document)) yield writer in
+    let result=json_writer_finish(json_writer_end_array(writer)) in
+    if !result.ok then doc_error(22) else
+    let used=len(result.value.raw)-2-(if n==0 then 0 else n-1)+64*n in
+    if used>options.max_memory then doc_error(27) else doc_ok(result.value)
+; A committed maintained collection can answer the same first group stage.
+; Require a complete _id ordering, plus unique integer/null group identities,
+; so changes in first-occurrence row order cannot change stable-sort results.
+fn document_materialized_group(borrow snapshot:DocumentSnapshot,borrow collection:Arr u8 _,borrow stages:Arr Json n,borrow first:Json,options:DocumentOptions) -> DocRows
+  = if n<2 then doc_rows_error( -1) else check n>=2 in
+    let order=stages[1] in let sort=doc_field(order,"$sort") in let direction=json_get_atom(sort,"_id") in
+    if order.kind!=6 || order.count!=1 || sort.kind!=6 || sort.count!=1 || !direction.integer || (direction.value!=1 && direction.value!= -1) then doc_rows_error( -1) else
+    let names=json_object_keys(snapshot.state.catalog) in
+    if len(names)>64 then doc_rows_error( -1) else
+    let matched=loop(i=0,name="") while len(name)==0 && i<len(names) next(i+1,
+      check i>=0 && i<len(names) in let metadata=doc_field(snapshot.state.catalog,names[i]) in
+      let pipeline=doc_field(metadata,"pipeline") in
+      if !str_equal(doc_text(doc_field(metadata,"source")),collection) || pipeline.kind!=5 || pipeline.count!=1 then "" else
+      let group=json_array_get(pipeline,0).value in if doc_equal(group,first) then names[i] else "") yield name in
+    if len(matched)==0 then doc_rows_error( -1) else
+    let range=document_live_range(snapshot.state,matched).range in
+    if range.count>options.max_records then doc_rows_error(27) else
+    let rows=document_snapshot_rows(snapshot,matched) in
+    let checked=loop(i=0,ok=true,nullable=false,seen=hashmap_empty::<i64,bool>(37141,13847)) while ok && i<len(rows) next(i+1,
+      check i>=0 && i<len(rows) in let id=json_get_atom(rows[i],"_id") in
+      if !id.present || id.kind>1 && !id.integer then false else if id.kind<=1 then !nullable else !option_is_some::<bool>(hashmap_get(seen,id.value)),
+      check i>=0 && i<len(rows) in nullable || json_get_atom(rows[i],"_id").kind<=1,
+      check i>=0 && i<len(rows) in let id=json_get_atom(rows[i],"_id") in if id.integer then hashmap_put(seen,id.value,true) else seen) yield ok in
+    if !checked then doc_rows_error( -1) else doc_rows(rows)
+; Group immutable stored records directly. The shared query reducer owns only
+; accumulators; it never needs a second collection-sized array of document refs.
+fn document_aggregate_group_impl(borrow snapshot:DocumentSnapshot,borrow collection:Arr u8 _,pipeline:Json,inputs:Json,options:DocumentOptions,reuse:bool) -> DocRows
+  = if pipeline.kind!=5 || json_array_len(pipeline)>64 || options.max_memory<1 || options.max_records<1 then doc_rows_error(22) else
+    let stages=json_array_values(pipeline) in
+    let first=if len(stages)>0 then (check len(stages)>0 in stages[0]) else json_value_null() in
+    if first.kind!=6 || first.count!=1 || !json_get_atom(first,"$group").present then doc_rows_error( -1) else
+    let live=document_live_range(snapshot.state,collection) in let range=live.range in
+    ; A lazily opened state knows an absent collection's size from its checkpoint
+    ; statistics, so the same limits apply before any rows are loaded.
+    let absent=document_state_absent(snapshot.state,collection) in let stats=doc_field(snapshot.state.absent,collection) in
+    let n=if absent then json_int(json_array_get(stats,0).value).value else range.count in check n>=0 in let slots=live.slots in let records=snapshot.state.records in
+    let used=if absent then json_int(json_array_get(stats,1).value).value+64*n else sum(i in 0..range.count) let position=range.start+i in check position>=0 && position<len(slots) in let at=slots[position] in check at>=0 && at<len(records) in len(records[at].document.raw)+64 in
+    if used>options.max_memory || n>options.max_records then doc_rows_error(27) else
+    let plan=doc_group_prepare(doc_field(first,"$group")) in if plan.status!=0 then doc_rows_error(plan.status) else
+    let prepared=doc_packed_group_plan(plan) in if !prepared.allowed then doc_rows_error( -1) else
+    let metrics=prepared.metrics in
+    let reused=if reuse then document_materialized_group(snapshot,collection,stages,first,options) else doc_rows_error( -1) in
+    ; Status -7 asks the caller to load the complete state and run again.
+    if absent && reused.status== -1 then doc_rows_error( -7) else
+    let built=loop(i=0,state=doc_packed_group_empty()) while reused.status== -1 && state.status==0 && i<n next(i+1,
+      let position=range.start+i in check position>=0 && position<len(slots) in let at=slots[position] in check at>=0 && at<len(records) in
+      doc_packed_group_step(state,records[at].document,plan,metrics)) yield state in
+    let grouped=if reused.status== -1 then doc_packed_group_finish(built,plan,metrics,n) else reused in
+    if grouped.status!=0 then grouped else let count=len(stages)-1 in check count>=0 in
+    doc_pipeline(grouped.rows,json_value_array(arr(i in 0..count) check i+1>=0 && i+1<len(stages) in stages[i+1]).value,inputs,options.max_memory,options.max_records)
+fn document_aggregate_group(borrow snapshot:DocumentSnapshot,borrow collection:Arr u8 _,pipeline:Json,inputs:Json,options:DocumentOptions) -> DocRows
+  = document_aggregate_group_impl(snapshot,collection,pipeline,inputs,options,true)
+fn document_aggregate_group_scan(borrow snapshot:DocumentSnapshot,borrow collection:Arr u8 _,pipeline:Json,inputs:Json,options:DocumentOptions) -> DocRows
+  = document_aggregate_group_impl(snapshot,collection,pipeline,inputs,options,false)
+fn document_aggregate(snapshot:DocumentSnapshot,collection:Arr u8 _,pipeline:Json,options:DocumentOptions) -> DocResult
+  = if !json_get_atom(snapshot.state.catalog,collection).present then doc_error(404) else
+    let stages=json_array_values(pipeline) in
+    let first=if len(stages)==1 then (check len(stages)==1 in stages[0]) else json_value_null() in
+    let absent=document_state_absent(snapshot.state,collection) in
+    let lookups=loop(i=0,missing=false) while !missing && i<len(stages) next(i+1,check i>=0 && i<len(stages) in
+      let lookup=json_get(stages[i],"$lookup") in lookup.present && document_state_absent(snapshot.state,doc_text(doc_field(lookup.value,"from")))) yield missing in
+    if lookups then doc_error( -7) else
+    let direct=if first.kind==6 && first.count==1 && json_get_atom(first,"$sort").present then (if absent then doc_error( -7) else document_aggregate_small_sort(snapshot,collection,doc_field(first,"$sort"),options)) else doc_error( -1) in
+    if direct.status!= -1 then direct else
+    let inputs=loop(i=0,out=doc_object()) while i<len(stages) next(i+1,check i>=0 && i<len(stages) in
+      let lookup=json_get(stages[i],"$lookup") in if !lookup.present then out else
+      let name=doc_text(doc_field(lookup.value,"from")) in if json_get_atom(out,name).present || !json_get_atom(snapshot.state.catalog,name).present then out else doc_set(out,name,doc_list(document_snapshot_rows(snapshot,name)))) yield out in
+    let grouped=document_aggregate_group(snapshot,collection,pipeline,inputs,options) in
+    let results=if grouped.status== -1 then (if absent then doc_rows_error( -7) else doc_pipeline_packed(document_snapshot_values(snapshot,collection),pipeline,inputs,options.max_memory,options.max_records)) else grouped in
+    if results.status!=0 then doc_error(results.status) else doc_ok(doc_list(results.rows))
+fn document_dump(snapshot:DocumentSnapshot) -> Json
+  = doc_set(doc_set(doc_set(doc_set(doc_set(doc_set(doc_object(),"format",json_value_int(1)),"revision",json_value_int(snapshot.state.revision)),"catalog",snapshot.state.catalog),"records",doc_list(document_records_json(document_live_records(snapshot.state)))),"events",doc_list(document_events_json(document_history_array(snapshot.state.events)))),"floor",json_value_int(snapshot.state.floor))
+effect(fs,process,unsafe) fn document_export(snapshot:DocumentSnapshot,path:Arr u8 _) -> i64
+  = let bytes=document_dump(snapshot).raw in let result=fs_atomic_replace(path,bytes) in if result.ok then 0 else result.error.code

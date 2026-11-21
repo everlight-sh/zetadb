@@ -1,0 +1,1081 @@
+import "query.neo"
+import "packed.neo"
+import "computed.neo"
+import "delta.neo"
+import "checksum.neo"
+import "std:bytesmap"
+import "std:bitset"
+
+; Native document state. Collections/catalogs, document identities, indexes and
+; change history are first-class state, rather than keys in the legacy KV store.
+type DocumentOptions = { durable:bool, max_memory:i64, max_records:i64, max_transaction:i64, history:i64 }
+fn document_options() -> DocumentOptions
+  = DocumentOptions { durable=true,max_memory=67108864,max_records=16777216,max_transaction=268435456,history=1024 }
+sealed type DocumentCachedValue = {document:DocValue,encoded:JsonFragment}
+type DocumentCollectionRange = { start:i64,count:i64,cached:Arr DocumentCachedValue _ }
+type DocumentCollectionCounts = { counts:HashMap<Arr u8 _,i64>,names:Vec<Arr u8 _> }
+type DocumentReadCache = { positions:DocumentPositions,primary_filter:Arr i64 _,collections:HashMap<Arr u8 _,DocumentCollectionRange>,slots:Arr i64 _,names:Arr Arr u8 _ _ }
+; key_at/at/before_at/after_at are absolute byte offsets of the identity and
+; value bytes in the current database file, or -1 when not (yet) stored there.
+; Reference checkpoints point at these bytes instead of copying them.
+type DocumentRecord = { collection:Arr u8 _,key:Arr u8 _,document:DocValue,key_at:i64,at:i64 }
+type DocumentEvent = { collection:Arr u8 _,key:Arr u8 _,before:DocValue,after:DocValue,operation:i64,sequence:i64,ordinal:i64,end:bool,key_at:i64,before_at:i64,after_at:i64 }
+fn document_event(collection:Arr u8 _,key:Arr u8 _,before:Json,after:Json,sequence:i64,ordinal:i64) -> DocumentEvent
+  = document_event_packed(collection,key,doc_value_pack(before),doc_value_pack(after),sequence,ordinal)
+fn document_event_packed(collection:Arr u8 _,key:Arr u8 _,before:DocValue,after:DocValue,sequence:i64,ordinal:i64) -> DocumentEvent
+  = DocumentEvent {collection=collection,key=key,before=before,after=after,operation=if after.kind==1 then 3 else if before.kind==1 then 1 else 2,sequence=sequence,ordinal=ordinal,end=false,key_at= -1,before_at= -1,after_at= -1}
+fn document_event_name(operation:i64) -> Arr u8 _
+  = if operation==1 then "insert" else if operation==2 then "replace" else if operation==3 then "delete" else if operation==4 then "reset" else "drop"
+fn document_event_json(event:DocumentEvent) -> Json = document_event_json_value(event,false,json_value_null())
+fn document_event_json_parts(event:DocumentEvent,borrow before:Arr u8 _,borrow after:Arr u8 _,include:bool,borrow value:Arr u8 _) -> Json
+  = json_parse(concat("{\"collection\":",json_quote(event.collection),",\"key\":",if len(event.key)==0 then "null" else json_quote(event.key),",\"before\":",before,
+      ",\"after\":",after,",\"operation\":\"",document_event_name(event.operation),"\",\"sequence\":",int_text(event.sequence),
+      ",\"ordinal\":",int_text(event.ordinal),",\"endOfCommit\":",if event.end then "true" else "false",if include then concat(",\"value\":",value) else "","}")).value
+fn document_event_json_value(event:DocumentEvent,include:bool,value:Json) -> Json
+  = document_event_json_parts(event,doc_value_text(event.before),doc_value_text(event.after),include,value.raw)
+fn document_event_json_selected(event:DocumentEvent) -> Json
+  = let before=doc_value_text(event.before) in let after=doc_value_text(event.after) in
+    document_event_json_parts(event,before,after,true,if event.after.kind==1 then before else after)
+fn document_events_json(borrow events:Arr DocumentEvent n) -> Arr Json _
+  = arr(i in 0..n) document_event_json(events[i])
+fn document_events_vector(vector:Vec<DocumentEvent>) -> Arr DocumentEvent _
+  = let n=vec_len(vector) in check n>=0 in arr(i in 0..n) match vec_get(vector,i) {Some(v)=>v,None=>document_event("","",json_value_null(),json_value_null(),0,0)}
+fn document_event_parse(value:Json) -> DocumentEvent
+  = let operation=doc_text(doc_field(value,"operation")) in let key=doc_field(value,"key") in
+    let code=if str_equal(operation,"insert") then 1 else if str_equal(operation,"replace") then 2 else if str_equal(operation,"delete") then 3 else if str_equal(operation,"reset") then 4 else if str_equal(operation,"drop") then 5 else 0 in
+    DocumentEvent {collection=doc_text(doc_field(value,"collection")),key=if key.kind==1 then "" else doc_text(key),before=doc_value_pack(doc_field(value,"before")),after=doc_value_pack(doc_field(value,"after")),
+      operation=if doc_field(value,"collection").kind!=4 || key.kind!=1 && key.kind!=4 then 0 else code,
+      sequence=json_int(doc_field(value,"sequence")).value,ordinal=json_int(doc_field(value,"ordinal")).value,end=json_bool(doc_field(value,"endOfCommit")).value,key_at= -1,before_at= -1,after_at= -1}
+fn document_events_parse(borrow values:Arr Json n) -> Arr DocumentEvent _
+  = arr(i in 0..n) document_event_parse(values[i])
+; Retained change history as immutable fixed-size chunks. Commits share every
+; full chunk with older snapshots and copy at most one partial chunk plus the
+; chunk table, so appending is O(delta + history/512) instead of O(history).
+; Expiry advances a logical skip offset and drops whole leading chunks.
+; Every chunk except the last holds exactly 512 events.
+type DocumentHistoryInsert = {key:Arr u8 _,value:DocValue,key_at:i64}
+sealed type DocumentHistoryChunk = {rows:Arr DocumentEvent _,inserts:Arr DocumentHistoryInsert _,
+  collection:Arr u8 _,sequence:i64,ordinal:i64,end:bool}
+sealed type DocumentHistory = {chunks:Arr DocumentHistoryChunk _,skip:i64,count:i64,bytes:i64}
+private fn document_history_chunk_empty() -> DocumentHistoryChunk
+  = DocumentHistoryChunk {rows=arr(i in 0..0) document_event_packed("","",doc_value_null(),doc_value_null(),0,0),
+    inserts=arr(i in 0..0) DocumentHistoryInsert {key="",value=doc_value_null(),key_at= -1},
+    collection="",sequence=0,ordinal=0,end=false}
+fn document_history_chunk_len(borrow chunk:DocumentHistoryChunk) -> i64 = len(chunk.rows)+len(chunk.inserts)
+fn document_history_chunk_collection(borrow chunk:DocumentHistoryChunk,index:i64) -> Arr u8 _
+  = if len(chunk.inserts)>0 then chunk.collection else check index>=0 && index<len(chunk.rows) in chunk.rows[index].collection
+fn document_history_chunk_at(borrow chunk:DocumentHistoryChunk,index:i64) -> DocumentEvent
+  = if len(chunk.inserts)==0 then check index>=0 && index<len(chunk.rows) in chunk.rows[index] else
+    check index>=0 && index<len(chunk.inserts) in let row=chunk.inserts[index] in
+    let before=if row.key_at<0 then -1 else row.key_at+len(row.key) in
+    DocumentEvent {collection=chunk.collection,key=row.key,before=doc_value_null(),after=row.value,operation=1,
+      sequence=chunk.sequence,ordinal=chunk.ordinal+index,end=chunk.end && index==len(chunk.inserts)-1,
+      key_at=row.key_at,before_at=before,after_at=if before<0 then -1 else before+1}
+private fn document_history_input(borrow tail:DocumentHistoryChunk,borrow delta:Arr DocumentEvent m,index:i64,partial:i64) -> DocumentEvent
+  = if index<partial then document_history_chunk_at(tail,index) else
+    let at=index-partial in check at>=0 && at<m in delta[at]
+; Bulk inserts share a collection, revision and implicit null before image.
+; Keep those fields once per chunk when all offsets can be reconstructed.
+private fn document_history_chunk_build(borrow tail:DocumentHistoryChunk,borrow delta:Arr DocumentEvent _,first:i64,size:i64,partial:i64) -> DocumentHistoryChunk
+  = check size>0 in let start=document_history_input(tail,delta,first,partial) in
+    let compact=start.operation==1 && loop(i=0,ok=true) while ok && i<size next(i+1,
+      let event=document_history_input(tail,delta,first+i,partial) in
+      event.operation==1 && event.sequence==start.sequence && event.ordinal==start.ordinal+i && (!event.end || i==size-1) &&
+      str_equal(event.collection,start.collection) && event.before.kind==1 && len(event.before.raw)==1 &&
+      (if event.key_at== -1 then event.before_at== -1 && event.after_at== -1
+       else event.key_at>=0 && event.before_at==event.key_at+len(event.key) && event.after_at==event.before_at+1)) yield ok in
+    let empty=document_history_chunk_empty() in
+    if !compact then empty with {rows=arr(i in 0..size) document_history_input(tail,delta,first+i,partial)} else
+    let last=document_history_input(tail,delta,first+size-1,partial) in
+    empty with {collection=start.collection,sequence=start.sequence,ordinal=start.ordinal,end=last.end,
+      inserts=arr(i in 0..size) let event=document_history_input(tail,delta,first+i,partial) in
+        DocumentHistoryInsert {key=event.key,value=event.after,key_at=event.key_at}}
+fn document_event_bytes(borrow event:DocumentEvent) -> i64
+  = len(event.collection)+len(event.key)+len(event.before.raw)+len(event.after.raw)+256
+fn document_history_empty() -> DocumentHistory
+  = DocumentHistory {chunks=arr(i in 0..0) document_history_chunk_empty(),skip=0,count=0,bytes=0}
+fn document_history_len(borrow history:DocumentHistory) -> i64 = history.count
+fn document_history_bytes(borrow history:DocumentHistory) -> i64 = history.bytes
+fn document_history_get(borrow history:DocumentHistory,index:i64) -> DocumentEvent
+  = let at=history.skip+index in let c=512 in
+    if index<0 || index>=history.count || at<0 then document_event_packed("","",doc_value_null(),doc_value_null(),0,0) else
+    let chunk=at/c in let offset=at%c in
+    if chunk<0 || chunk>=len(history.chunks) then document_event_packed("","",doc_value_null(),doc_value_null(),0,0) else check chunk>=0 && chunk<len(history.chunks) in
+    let events=history.chunks[chunk] in if offset<0 || offset>=document_history_chunk_len(events) then document_event_packed("","",doc_value_null(),doc_value_null(),0,0) else document_history_chunk_at(events,offset)
+fn document_history_append(borrow history:DocumentHistory,borrow delta:Arr DocumentEvent m) -> DocumentHistory
+  = document_history_append_sized(history,delta,sum(i in 0..m) document_event_bytes(delta[i]))
+fn document_history_append_sized(borrow history:DocumentHistory,borrow delta:Arr DocumentEvent m,added_bytes:i64) -> DocumentHistory
+  = if m==0 then history else let c=512 in let chunks=history.chunks in let k=len(chunks) in
+    let tail=if k==0 then 0 else check k-1>=0 && k-1<k in document_history_chunk_len(chunks[k-1]) in
+    let partial=if tail>0 && tail<c then 1 else 0 in let kept=k-partial in
+    let pending=(if partial==1 then tail else 0)+m in let added=(pending+c-1)/c in
+    check kept>=0 && added>=0 && kept+added>=0 && m>=0 && pending>=m in
+    let last=if k==0 then document_history_chunk_empty() else check k-1>=0 && k-1<k in chunks[k-1] in
+    let rebuilt=arr(i in 0..kept+added) if i<kept then check i>=0 && i<k in chunks[i] else
+      let first=(i-kept)*c in let size=if pending-first<c then pending-first else c in
+      document_history_chunk_build(last,delta,first,size,if partial==1 then tail else 0) in
+    DocumentHistory {chunks=rebuilt,skip=history.skip,count=history.count+m,bytes=history.bytes+added_bytes}
+; Drop events whose sequence is at most floor. Events are in sequence order.
+fn document_history_trim(borrow history:DocumentHistory,floor:i64) -> DocumentHistory
+  = let removed=loop(i=0) while i<history.count && document_history_get(history,i).sequence<=floor next(i+1) yield i in
+    if removed==0 then history else
+    let freed=sum(i in 0..removed) document_event_bytes(document_history_get(history,i)) in
+    let c=512 in let skip=history.skip+removed in let dropped=skip/c in let chunks=history.chunks in
+    let remaining=len(chunks)-dropped in check dropped>=0 && remaining>=0 in
+    DocumentHistory {chunks=arr(i in 0..remaining) check i+dropped>=0 && i+dropped<len(chunks) in chunks[i+dropped],skip=skip-dropped*c,count=history.count-removed,bytes=history.bytes-freed}
+fn document_history_from(borrow events:Arr DocumentEvent n) -> DocumentHistory
+  = document_history_append(document_history_empty(),events)
+; First index whose (sequence, ordinal) follows the resume position. Events
+; are ordered by sequence then ordinal, so a binary search skips the prefix.
+fn document_history_after(borrow history:DocumentHistory,after:i64,ordinal:i64) -> i64
+  = loop(low=0,high=history.count) while low<high
+      next(let mid=low+(high-low)/2 in let event=document_history_get(history,mid) in
+        if event.sequence>after || event.sequence==after && event.ordinal>ordinal then low else mid+1,
+        let mid=low+(high-low)/2 in let event=document_history_get(history,mid) in
+        if event.sequence>after || event.sequence==after && event.ordinal>ordinal then mid else high) yield low
+fn document_history_array(borrow history:DocumentHistory) -> Arr DocumentEvent _
+  = let n=history.count in check n>=0 in arr(i in 0..n) document_history_get(history,i)
+; record_bytes caches the resident estimate of records so commits can adjust
+; it by their changed rows instead of summing every record.
+; absent lists collections whose records a lazily opened state has not loaded,
+; as name -> [record count, total value bytes]. It is empty for complete states.
+fn document_index_refs_empty() -> Arr i64 _ = arr(i in 0..0) -1
+type DocumentState = { revision:i64, catalog:Json, records:Arr DocumentRecord _, deleted:BitSet, indexes:Arr Json _, index_bytes:i64, index_owners:Arr i64 _, events:DocumentHistory, floor:i64,lookup:BytesMap,read:DocumentReadCache,record_bytes:i64,absent:Json }
+fn document_state_complete(borrow state:DocumentState) -> bool = state.absent.count==0
+fn document_state_absent(borrow state:DocumentState,borrow collection:Arr u8 _) -> bool = state.absent.count>0 && json_get_atom(state.absent,collection).present
+fn document_record_bytes(borrow record:DocumentRecord) -> i64 = len(record.collection)+len(record.key)+len(record.document.raw)+128
+fn document_records_bytes(borrow records:Arr DocumentRecord n) -> i64 = sum(i in 0..n) document_record_bytes(records[i])
+sealed type DocumentSnapshot = { origin:Arr u8 _, state:DocumentState }
+sealed type DocumentTx = { origin:Arr u8 _, base:i64, catalog:Json, records:Arr DocumentRecord _, status:i64,needs_refresh:bool,full_refresh:bool,pending:Vec<DocChange>,positions:DocumentPositions,positions_valid:bool,prefix_preserved:bool,dirty:BitSet,base_count:i64,read:DocumentReadCache }
+fn document_empty() -> DocumentState
+  = DocumentState { revision=0,catalog=doc_object(),records=arr(i in 0..0) document_record_packed("","",doc_value_null()),deleted=bitset_empty(),indexes=arr(i in 0..0) json_value_null(),index_bytes=0,index_owners=document_index_refs_empty(),events=document_history_empty(),floor=0,lookup=bytesmap_empty(654721,943321),read=document_read_cache(arr(i in 0..0) document_record_packed("","",doc_value_null())),record_bytes=0,absent=doc_object() }
+fn document_read_cache(borrow records:Arr DocumentRecord n) -> DocumentReadCache
+  = document_read_cache_positions(records,document_primary_positions(records))
+fn document_collection_run(borrow records:Arr DocumentRecord n,at:i64) -> i64
+  = if at<0 || at>=n then n else loop(end=at+1) while end<n && (check end>=0 && end<n in str_equal(records[end].collection,records[at].collection)) next(end+1) yield end
+; Each run of one collection is measured once: end is where the run at i stops.
+fn document_read_cache_positions(borrow records:Arr DocumentRecord n,positions:DocumentPositions) -> DocumentReadCache
+  = let counted=loop(i=0,end=document_collection_run(records,0),state=DocumentCollectionCounts {counts=hashmap_empty::<Arr u8 _,i64>(65171,23261),names=vec_empty::<Arr u8 _>()}) while i<n
+      next(end,document_collection_run(records,end),check i>=0 && i<n in let name=records[i].collection in let found=hashmap_get(state.counts,name) in let old=match found {Some(v)=>v,None=>0} in
+        DocumentCollectionCounts {counts=hashmap_put(state.counts,name,old+end-i),names=match found {Some(v)=>state.names,None=>vec_push(state.names,name)}}) yield state in
+    let ranges=loop(i=0,start=0,out=hashmap_empty::<Arr u8 _,DocumentCollectionRange>(65171,23261)) while i<vec_len(counted.names)
+      next(i+1,match vec_get(counted.names,i) {None=>start,Some(name)=>start+match hashmap_get(counted.counts,name) {None=>0,Some(v)=>v}},
+        match vec_get(counted.names,i) {None=>out,Some(name)=>hashmap_put(out,name,DocumentCollectionRange {start=start,count=match hashmap_get(counted.counts,name) {None=>0,Some(v)=>v},cached=arr(j in 0..0) document_cached_empty()})}) yield out in
+    let slots=loop(i=0,end=document_collection_run(records,0),cursors=hashmap_empty::<Arr u8 _,i64>(65171,23261),out=arr(j in 0..n) 0) while i<n
+      next(end,document_collection_run(records,end),check i>=0 && i<n in let name=records[i].collection in let at=match hashmap_get(cursors,name) {None=>0,Some(v)=>v} in hashmap_put(cursors,name,at+end-i),
+        check i>=0 && i<n in let name=records[i].collection in let at=match hashmap_get(cursors,name) {None=>0,Some(v)=>v} in
+        match hashmap_get(ranges,name) {None=>out,Some(range)=>
+          loop(j=i,slots=out) while j<end next(j+1,let target=range.start+at+j-i in check target>=0 && target<len(slots) in set(slots,target,j)) yield slots}) yield out in
+    let names_count=if vec_len(counted.names)>64 then 0 else vec_len(counted.names) in check names_count>=0 in
+    document_read_cache_refresh(DocumentReadCache {positions=positions,primary_filter=document_primary_filter(records),collections=ranges,slots=slots,names=arr(j in 0..names_count) match vec_get(counted.names,j) {None=>"",Some(v)=>v}},records)
+; Cache only small collections and at most 64 collection names. Cached
+; values retain the exact typed value so even a manually stale read cache must
+; pass byte equality before its JSON fragment can be used.
+fn document_cached_empty() -> DocumentCachedValue
+  = DocumentCachedValue {document=doc_value_null(),encoded=json_fragment(json_value_null())}
+type DocumentCachedBuild = {changed:bool,rows:Arr DocumentCachedValue _}
+fn document_cached_collection(borrow records:Arr DocumentRecord _,borrow slots:Arr i64 _,range:DocumentCollectionRange) -> DocumentCachedBuild
+  = let n=range.count in
+    let used=if n<1 || n>64 then 8193 else sum(i in 0..n) let position=range.start+i in check position>=0 && position<len(slots) in let row=slots[position] in check row>=0 && row<len(records) in len(records[row].document.raw) in
+    if used>8192 then DocumentCachedBuild {changed=len(range.cached)!=0,rows=arr(i in 0..0) document_cached_empty()} else
+    check n>=0 in let cached=range.cached in
+    let same=len(cached)==n && loop(i=0,valid=true) while valid && i<n next(i+1,
+      let position=range.start+i in check position>=0 && position<len(slots) in let row=slots[position] in check row>=0 && row<len(records) && i>=0 && i<len(cached) in
+      str_equal(records[row].document.raw,cached[i].document.raw)) yield valid in
+    if same then DocumentCachedBuild {changed=false,rows=cached} else
+    DocumentCachedBuild {changed=true,rows=arr(i in 0..n) let position=range.start+i in check position>=0 && position<len(slots) in let row=slots[position] in check row>=0 && row<len(records) in
+      if i<len(cached) && (check i>=0 && i<len(cached) in str_equal(records[row].document.raw,cached[i].document.raw)) then check i>=0 && i<len(cached) in cached[i] else
+      DocumentCachedValue {document=doc_value_detached(records[row].document),encoded=doc_value_fragment(records[row].document)}}
+fn document_read_cache_refresh(borrow cache:DocumentReadCache,borrow records:Arr DocumentRecord _) -> DocumentReadCache
+  = let names=cache.names in
+    let collections=loop(i=0,out=cache.collections) while i<len(names) next(i+1,check i>=0 && i<len(names) in
+      match hashmap_get(out,names[i]) {None=>out,Some(range)=>let built=document_cached_collection(records,cache.slots,range) in
+        if !built.changed then out else hashmap_put(out,names[i],range with {cached=built.rows})}) yield out in
+    cache with {collections=collections}
+fn document_read_cache_clear(borrow cache:DocumentReadCache) -> DocumentReadCache
+  = let names=cache.names in
+    let collections=loop(i=0,out=cache.collections) while i<len(names) next(i+1,check i>=0 && i<len(names) in
+      match hashmap_get(out,names[i]) {None=>out,Some(range)=>hashmap_put(out,names[i],range with {cached=arr(j in 0..0) document_cached_empty()})}) yield out in
+    cache with {collections=collections,primary_filter=arr(i in 0..0) 0,names=arr(i in 0..0) str_slice("",0,0)}
+fn document_read_cache_bytes(borrow cache:DocumentReadCache) -> i64
+  = let names=cache.names in 8*len(cache.primary_filter)+32*len(names)+sum(i in 0..len(names)) check i>=0 && i<len(names) in
+    match hashmap_get(cache.collections,names[i]) {None=>0,Some(range)=>let rows=range.cached in
+      192*len(rows)+(sum(j in 0..len(rows)) check j>=0 && j<len(rows) in len(rows[j].document.raw)+len(rows[j].encoded.raw))}
+fn document_cached_json(borrow value:DocValue,borrow cached:Arr DocumentCachedValue _,index:i64) -> Json
+  = if index>=0 && index<len(cached) && (check index>=0 && index<len(cached) in str_equal(value.raw,cached[index].document.raw)) then
+      check index>=0 && index<len(cached) in json_fragment_json(cached[index].encoded) else doc_value_json(value)
+fn document_same_layout(borrow before:Arr DocumentRecord n,borrow after:Arr DocumentRecord m) -> bool
+  = n==m && loop(i=0,equal=true) while equal && i<n next(i+1,check i>=0 && i<n && i<m in
+      str_equal(before[i].collection,after[i].collection) && str_equal(before[i].key,after[i].key)) yield equal
+type DocumentLiveRange = {range:DocumentCollectionRange,slots:Arr i64 _}
+fn document_live_range(borrow state:DocumentState,borrow collection:Arr u8 _) -> DocumentLiveRange
+  = let range=match hashmap_get(state.read.collections,collection) {
+      None=>DocumentCollectionRange {start=0,count=0,cached=arr(i in 0..0) document_cached_empty()},Some(value)=>value} in
+    let slots=state.read.slots in
+    if bitset_len(state.deleted)==0 || range.count==0 then DocumentLiveRange {range=range,slots=slots} else
+    let live=loop(i=0,out=vec_with_capacity::<i64>(range.count)) while i<range.count next(i+1,
+      let at=range.start+i in check at>=0 && at<len(slots) in
+      if bitset_has(state.deleted,slots[at]) then out else vec_push(out,slots[at])) yield out in
+    let count=vec_len(live) in check count>=0 in
+    if count==range.count then DocumentLiveRange {range=range,slots=slots} else
+    DocumentLiveRange {range=DocumentCollectionRange {start=0,count=count,cached=arr(i in 0..0) document_cached_empty()},
+      slots=arr(i in 0..count) match vec_get(live,i) {None=> -1,Some(at)=>at}}
+fn document_snapshot_rows(borrow snapshot:DocumentSnapshot,collection:Arr u8 _) -> Arr Json _
+  = let live=document_live_range(snapshot.state,collection) in let range=live.range in
+    let count=range.count in check count>=0 in arr(i in 0..count)
+      let position=range.start+i in check position>=0 && position<len(live.slots) in let at=live.slots[position] in
+      check at>=0 && at<len(snapshot.state.records) in document_cached_json(snapshot.state.records[at].document,range.cached,i)
+fn document_primary_key(borrow collection:Arr u8 _,borrow key:Arr u8 _) -> Arr u8 _ = let c=len(collection) in let k=len(key) in check c<=4294967295 && c+k+4>=0 in
+    byte_copy(byte_copy(byte_write_le(arr(i in 0..4+c+k) u8(0),0,c,4),4,collection),4+c,key)
+fn document_scalar_key(value:Json) -> Arr u8 _
+  = if value.kind!=3 then json_compact(value.raw) else let integer=json_int(value) in
+    if integer.ok then int_text(integer.value) else let number=json_float(value).value in
+    if number>= -9223372036854775808.0 && number<9223372036854775808.0 then
+      let rounded=i64(number) in if number==f64(rounded) then int_text(rounded) else json_value_float(number).value.raw
+    else json_value_float(number).value.raw
+fn document_bucket_key(borrow collection:Arr u8 _,borrow index:Arr u8 _,value:Json) -> Arr u8 _
+  = concat("i",json_quote(collection),json_quote(index),document_scalar_key(value))
+fn document_lookup_build(borrow records:Arr DocumentRecord _,borrow indexes:Arr Json _,catalog:Json) -> BytesMap
+  = loop(i=0,out=bytesmap_empty(654721,943321)) while i<len(indexes) next(i+1,check i>=0 && i<len(indexes) in
+      let entry=indexes[i] in let collection=doc_text(doc_field(entry,"collection")) in let name=doc_text(doc_field(entry,"index")) in
+      let definition=doc_field(doc_field(doc_field(catalog,collection),"indexes"),name) in let fields=json_object_keys(doc_field(definition,"fields")) in
+      if len(fields)==0 then out else check len(fields)>0 in
+      let key=document_bucket_key(collection,name,doc_field(doc_field(entry,"tuple"),fields[0])) in let found=bytesmap_get(out,key) in
+      let previous=if found.present then json_array_values(json_parse(found.value).value) else arr(j in 0..0) json_value_null() in
+      bytesmap_put(out,key,doc_list(doc_append(previous,doc_field(entry,"key"))).raw)) yield out
+
+fn document_index_owners(borrow indexes:Arr Json _,borrow records:Arr DocumentRecord _,borrow positions:DocumentPositions) -> Arr i64 _
+  = arr(i in 0..len(indexes)) check i>=0 && i<len(indexes) in
+    let entry=indexes[i] in
+    let collection=json_view_text(json_get_view(entry,"collection")).value in
+    let key=json_view_text(json_get_view(entry,"key")).value in
+    match document_positions_get(positions,records,collection,key) {Some(at)=>at,None=> -1}
+
+fn document_indexes_bytes(borrow rows:Arr Json n) -> i64
+  = sum(i in 0..n) check i>=0 && i<n in len(rows[i].raw)+128
+fn document_index_owners_complete(borrow state:DocumentState) -> bool
+  = len(state.index_owners)==len(state.indexes) &&
+    (loop(i=0,ok=true) while ok && i<len(state.index_owners) next(i+1,
+      check i>=0 && i<len(state.index_owners) in state.index_owners[i]>=0 && state.index_owners[i]<len(state.records)) yield ok)
+fn document_live_count(borrow state:DocumentState) -> i64 = len(state.records)-bitset_len(state.deleted)
+fn document_live_position(borrow state:DocumentState,borrow collection:Arr u8 _,borrow key:Arr u8 _) -> Option<i64>
+  = match document_positions_get(state.read.positions,state.records,collection,key) {
+      None=>None::<i64>(),Some(at)=>if bitset_has(state.deleted,at) then None::<i64>() else Some::<i64>(at)}
+; The first two words bound the key prefixes. Keys outside the bounds need
+; no hash or random access to the Bloom words.
+fn document_primary_may_contain(borrow words:Arr i64 _,borrow key:Arr u8 _) -> bool
+  = let width=len(words)-2 in
+    if width<=0 then true else check len(words)>2 in
+    let prefix=document_primary_key_prefix(key) in
+    if prefix<words[0] || prefix>words[1] then false else
+    let hash=document_primary_filter_hash(key) in
+    let at=2+bit_and(hash,width-1) in check at>=2 && at<len(words) in
+    let bits=document_primary_filter_bits(hash) in
+    bit_and(words[at],bits)==bits
+fn document_point_position(borrow state:DocumentState,borrow collection:Arr u8 _,borrow key:Arr u8 _) -> Option<i64>
+  = if document_primary_may_contain(state.read.primary_filter,key) then document_live_position(state,collection,key) else None::<i64>()
+fn document_live_records(borrow state:DocumentState) -> Arr DocumentRecord _
+  = if bitset_len(state.deleted)==0 then state.records else document_records_without(state.records,state.deleted)
+
+
+fn document_state_index_refs(borrow state:DocumentState) -> DocumentState
+  = if len(state.index_owners)>0 || len(state.indexes)==0 then state else
+    state with {index_owners=document_index_owners(state.indexes,state.records,state.read.positions)}
+
+fn document_delete_positions(borrow state:DocumentState,borrow events:Arr DocumentEvent _) -> BitSet
+  = loop(i=0,deleted=bitset_empty()) while i<len(events) next(i+1,
+    check i>=0 && i<len(events) in let event=events[i] in
+    match document_live_position(state,event.collection,event.key) {
+      Some(at)=>bitset_insert(deleted,at),None=>deleted}) yield deleted
+
+fn document_deleted_add(move deleted:BitSet,borrow added:BitSet) -> BitSet
+  = loop(position=bitset_next(added,0),out=deleted) while option_is_some::<i64>(position)
+      next(match position {None=>None::<i64>(),Some(at)=>bitset_next(added,at+1)},
+        match position {None=>out,Some(at)=>bitset_insert(out,at)}) yield out
+
+; Dense snapshots are needed when building a new layout or writing a full
+; checkpoint. Reads, replay and subsequent delete commits share old arrays.
+fn document_state_dense(borrow state:DocumentState) -> DocumentState
+  = if bitset_len(state.deleted)==0 then state else
+    let state=document_state_index_refs(state) in
+    let records=document_live_records(state) in let read=document_read_cache(records) in
+    let kept=loop(i=0,out=vec_empty::<Json>()) while i<len(state.indexes)
+      next(i+1,check i>=0 && i<len(state.indexes) && i<len(state.index_owners) in
+        if bitset_has(state.deleted,state.index_owners[i]) then out else vec_push(out,state.indexes[i])) yield out in
+    let indexes=doc_vec(kept) in
+    state with {records=records,read=read,indexes=indexes,index_bytes=document_indexes_bytes(indexes),
+      index_owners=document_index_owners(indexes,records,read.positions),
+      lookup=document_lookup_build(records,indexes,state.catalog),
+      record_bytes=document_records_bytes(records),deleted=bitset_empty()}
+
+fn document_snapshot(origin:Arr u8 _,move state:DocumentState) -> DocumentSnapshot = DocumentSnapshot { origin=origin,state=state }
+fn document_begin(snapshot:DocumentSnapshot) -> DocumentTx
+  = document_begin_state(snapshot.origin,document_state_dense(snapshot.state))
+fn document_begin_state(origin:Arr u8 _,borrow state:DocumentState) -> DocumentTx
+  = DocumentTx { origin=origin,base=state.revision,catalog=state.catalog,records=state.records,status=0,needs_refresh=false,full_refresh=false,pending=vec_empty::<DocChange>(),positions=state.read.positions,positions_valid=true,prefix_preserved=true,dirty=bitset_empty(),base_count=len(state.records),read=state.read }
+fn document_import_transaction(snapshot:DocumentSnapshot,dump:Json,options:DocumentOptions) -> DocumentTx
+  = let tx=document_begin(snapshot) in
+    if len(snapshot.state.records)!=0 || len(json_object_keys(snapshot.state.catalog))!=0 then document_tx_error(tx,17) else
+    if json_int(doc_field(dump,"format")).value!=1 || doc_field(dump,"catalog").kind!=6 || doc_field(dump,"records").kind!=5 then document_tx_error(tx,22) else
+    let records=json_array_values(doc_field(dump,"records")) in let parsed=document_records_parse(records) in let catalog=doc_field(dump,"catalog") in
+    if document_positions_len(document_primary_positions(parsed))!=len(records) then document_tx_error(tx,17) else
+    let status=loop(i=0,code=0) while code==0 && i<len(records) next(i+1,check i>=0 && i<len(records) in let row=records[i] in
+      if doc_field(row,"collection").kind!=4 || doc_field(row,"key").kind!=4 || doc_field(row,"document").kind!=6 || !json_get_atom(catalog,doc_text(doc_field(row,"collection"))).present then 22 else
+      let valid=doc_validate(doc_field(row,"document"),0) in
+      let key=doc_text(doc_field(row,"key")) in if valid!=0 then valid else if len(key)==0 || len(key)>4032 || !utf8_valid(key) then 22 else 0) yield code in
+    if status!=0 then document_tx_error(tx,status) else document_refresh(tx with { catalog=catalog,records=parsed,positions_valid=false,prefix_preserved=false,needs_refresh=true,full_refresh=true },options)
+fn document_tx_error(move tx:DocumentTx,status:i64) -> DocumentTx = tx with { status=if tx.status!=0 then tx.status else status }
+fn document_record(collection:Arr u8 _,key:Arr u8 _,move value:Json) -> DocumentRecord
+  = document_record_packed(collection,key,doc_value_pack(value))
+fn document_record_packed(collection:Arr u8 _,key:Arr u8 _,move value:DocValue) -> DocumentRecord
+  = DocumentRecord {collection=collection,key=key,document=value,key_at= -1,at= -1}
+fn document_record_json(record:DocumentRecord) -> Json
+  = json_parse(concat("{\"collection\":",json_quote(record.collection),",\"key\":",json_quote(record.key),",\"document\":",doc_value_json(record.document).raw,"}")).value
+fn document_records_json(borrow records:Arr DocumentRecord n) -> Arr Json _
+  = arr(i in 0..n) document_record_json(records[i])
+fn document_records_parse(borrow values:Arr Json n) -> Arr DocumentRecord _
+  = arr(i in 0..n) document_record(doc_text(doc_field(values[i],"collection")),doc_text(doc_field(values[i],"key")),doc_field(values[i],"document"))
+fn document_records_vector(vector:Vec<DocumentRecord>) -> Arr DocumentRecord _
+  = let n=vec_len(vector) in check n>=0 in arr(i in 0..n)
+      match vec_get(vector,i) {Some(value)=>value,None=>document_record_packed("","",doc_value_null())}
+fn document_record_at(records:Arr DocumentRecord n,collection:Arr u8 _,key:Arr u8 _) -> i64
+  = loop(i=0,at= -1) while at<0 && i<n next(i+1,check i>=0 && i<n in
+      if str_equal(records[i].collection,collection) && str_equal(records[i].key,key) then i else -1) yield at
+fn document_records_set(records:Arr DocumentRecord n,collection:Arr u8 _,key:Arr u8 _,value:Json,deletion:bool) -> Arr DocumentRecord _
+  = let at=document_record_at(records,collection,key) in
+    if !deletion && at<0 then (arr(i in 0..n+1) if i==n then document_record(collection,key,value) else check i>=0 && i<n in records[i]) else
+    if !deletion then check at>=0 && at<n in set(records,at,document_record(collection,key,value)) else
+    loop(i=0,out=vec_empty::<DocumentRecord>()) while i<n next(i+1,check i>=0 && i<n in if i==at then out else vec_push(out,records[i])) yield document_records_vector(out)
+fn document_collection_rows(borrow records:Arr DocumentRecord n,borrow collection:Arr u8 _) -> Arr Json _
+  = let count=sum(i in 0..n) if str_equal(records[i].collection,collection) then 1 else 0 in check count>=0 in
+    loop(i=0,at=0,out=arr(j in 0..count) json_value_null()) while i<n next(i+1,
+      check i>=0 && i<n in at+(if str_equal(records[i].collection,collection) then 1 else 0),
+      check i>=0 && i<n in if !str_equal(records[i].collection,collection) then out else check at>=0 && at<count in set(out,at,doc_value_json(records[i].document))) yield out
+; Row positions of one collection in a transaction. While the base prefix is
+; preserved, the base snapshot's collection ranges locate its rows without a
+; full scan; only rows appended by this transaction are scanned. Every cached
+; position is re-checked, and any mismatch falls back to the complete scan.
+fn document_collection_slots_scan(borrow records:Arr DocumentRecord n,borrow collection:Arr u8 _,start:i64) -> Arr i64 _
+  = let first=if start<0 then 0 else start in
+    let count=sum(i in first..n) check i>=0 && i<n in if str_equal(records[i].collection,collection) then 1 else 0 in check count>=0 in
+    loop(i=first,at=0,out=arr(j in 0..count) 0) while i<n next(i+1,
+      check i>=0 && i<n in at+(if str_equal(records[i].collection,collection) then 1 else 0),
+      check i>=0 && i<n in if !str_equal(records[i].collection,collection) then out else check at>=0 && at<count in set(out,at,i)) yield out
+fn document_tx_collection_slots(borrow tx:DocumentTx,borrow collection:Arr u8 _) -> Arr i64 _
+  = let n=len(tx.records) in
+    if !tx.prefix_preserved || tx.base_count>n || tx.base_count<0 then document_collection_slots_scan(tx.records,collection,0) else
+    match hashmap_get(tx.read.collections,collection) {
+      None=>document_collection_slots_scan(tx.records,collection,tx.base_count),
+      Some(range)=>let k=range.count in let slots=tx.read.slots in
+        let valid=k>=0 && range.start>=0 && range.start+k<=len(slots) && loop(i=0,ok=true) while ok && i<k next(i+1,
+          let position=range.start+i in check position>=0 && position<len(slots) in let row=slots[position] in
+          row>=0 && row<tx.base_count && (check row>=0 && row<n in str_equal(tx.records[row].collection,collection))) yield ok in
+        if !valid then document_collection_slots_scan(tx.records,collection,0) else check k>=0 in
+        let base=arr(i in 0..k) let position=range.start+i in check position>=0 && position<len(slots) in slots[position] in
+        let extra=document_collection_slots_scan(tx.records,collection,tx.base_count) in
+        let e=len(extra) in if e==0 then base else check e>=0 in arr(i in 0..k+e) if i<k then check i>=0 && i<k in base[i] else check i-k>=0 && i-k<e in extra[i-k] }
+fn document_collection_rows_at(borrow records:Arr DocumentRecord n,borrow slots:Arr i64 m) -> Arr Json _
+  = arr(i in 0..m) let at=slots[i] in check at>=0 && at<n in doc_value_json(records[at].document)
+fn document_collections(borrow records:Arr DocumentRecord _,catalog:Json) -> Json
+  = let names=json_object_keys(catalog) in
+    loop(i=0,out=doc_object()) while i<len(names) next(i+1,check i>=0 && i<len(names) in
+      doc_set(out,names[i],doc_list(document_collection_rows(records,names[i])))) yield out
+fn document_tx_get(tx:DocumentTx,collection:Arr u8 _,key:Arr u8 _) -> DocResult
+  = if tx.status!=0 then doc_error(tx.status) else if !json_get_atom(tx.catalog,collection).present then doc_error(404) else
+    let at=document_record_at(tx.records,collection,key) in
+    if at<0 then doc_error(404) else check at>=0 && at<len(tx.records) in doc_ok(doc_value_json(tx.records[at].document))
+fn document_value_at(borrow snapshot:DocumentSnapshot,borrow collection:Arr u8 _,position:Option<i64>) -> Option<DocValue>
+  = match position {
+      None=>None::<DocValue>(),Some(at)=>check at>=0 && at<len(snapshot.state.records) in
+        if json_get_atom(snapshot.state.catalog,collection).present then Some::<DocValue>(snapshot.state.records[at].document) else None::<DocValue>()
+    }
+fn document_get_value(borrow snapshot:DocumentSnapshot,borrow collection:Arr u8 _,borrow key:Arr u8 _) -> Option<DocValue>
+  = document_value_at(snapshot,collection,document_point_position(snapshot.state,collection,key))
+fn document_get(borrow snapshot:DocumentSnapshot,borrow collection:Arr u8 _,borrow key:Arr u8 _) -> DocResult
+  = match document_get_value(snapshot,collection,key) {None=>doc_error(404),Some(value)=>doc_ok(doc_value_json(value))}
+
+type DocumentGetBytes = {status:i64,raw:Arr u8 _}
+fn document_value_bytes(value:Option<DocValue>) -> DocumentGetBytes
+  = match value {
+      None=>DocumentGetBytes {status=404,raw="null"},
+      Some(value)=>DocumentGetBytes {status=0,raw=doc_value_text(value)}
+    }
+fn document_get_bytes(borrow snapshot:DocumentSnapshot,borrow collection:Arr u8 _,borrow key:Arr u8 _) -> DocumentGetBytes
+  = document_value_bytes(document_get_value(snapshot,collection,key))
+; Used after the caller's membership test has accepted the key.
+fn document_get_possible_bytes(borrow snapshot:DocumentSnapshot,borrow collection:Arr u8 _,borrow key:Arr u8 _) -> DocumentGetBytes
+  = document_value_bytes(document_value_at(snapshot,collection,document_live_position(snapshot.state,collection,key)))
+; The caller has already checked the collection against this snapshot.
+fn document_get_known_collection_bytes(borrow snapshot:DocumentSnapshot,borrow collection:Arr u8 _,borrow key:Arr u8 _,collection_hash:i64) -> DocumentGetBytes
+  = let missing=DocumentGetBytes {status=404,raw="null"} in
+    match document_positions_get_hashed(snapshot.state.read.positions,snapshot.state.records,collection,key,collection_hash) {
+      None=>missing,
+      Some(at)=>check at>=0 && at<len(snapshot.state.records) in
+        if bitset_has(snapshot.state.deleted,at) then missing else
+          DocumentGetBytes {status=0,raw=doc_value_text(snapshot.state.records[at].document)}}
+fn document_create_collection(move tx:DocumentTx,name:Arr u8 _) -> DocumentTx
+  = if tx.status!=0 then tx else if len(name)>255 || len(name)==0 || str_find(name,"\0").present then document_tx_error(tx,22)
+    else if json_get_atom(tx.catalog,name).present then document_tx_error(tx,17) else
+    let definition=doc_set(doc_set(doc_set(doc_set(doc_object(),"fields",doc_object()),"indexes",doc_object()),"source",json_value_null()),"pipeline",doc_array()) in
+    tx with { catalog=doc_set(tx.catalog,name,definition) }
+fn document_drop_collection(move tx:DocumentTx,name:Arr u8 _) -> DocumentTx
+  = let names=json_object_keys(tx.catalog) in
+    let dependent=loop(i=0,found=false) while !found && i<len(names) next(i+1,check i>=0 && i<len(names) in
+      str_equal(doc_text(doc_field(doc_field(tx.catalog,names[i]),"source")),name)) yield found in
+    if tx.status!=0 then tx else if !json_get_atom(tx.catalog,name).present then document_tx_error(tx,404) else if dependent then document_tx_error(tx,409) else
+    tx with { catalog=doc_remove(tx.catalog,name),positions_valid=false,prefix_preserved=false,records=loop(i=0,out=vec_empty::<DocumentRecord>()) while i<len(tx.records)
+      next(i+1,check i>=0 && i<len(tx.records) in if str_equal(tx.records[i].collection,name) then out else vec_push(out,tx.records[i])) yield document_records_vector(out) }
+fn document_define_fields(move tx:DocumentTx,name:Arr u8 _,definitions:Json) -> DocumentTx
+  = if tx.status!=0 then tx else if !json_get_atom(tx.catalog,name).present then document_tx_error(tx,404) else
+    let metadata=doc_field(tx.catalog,name) in
+    if definitions.kind!=6 || doc_field(metadata,"source").kind!=1 || len(document_collection_rows(tx.records,name))!=0 then document_tx_error(tx,22) else
+    let keys=json_object_keys(definitions) in
+    let valid=loop(i=0,status=0) while status==0 && i<len(keys) next(i+1,check i>=0 && i<len(keys) in doc_expression_validate(doc_field(definitions,keys[i]),0)) yield status in
+    if valid!=0 then document_tx_error(tx,valid) else
+    let resolved=loop(done=0,seen=doc_object(),status=0) while status==0 && done<len(keys)
+      next(done+1,
+        let at=loop(i=0,found= -1) while found<0 && i<len(keys) next(i+1,check i>=0 && i<len(keys) in
+          if !json_get_atom(seen,keys[i]).present && doc_dependencies_ready(doc_field(definitions,keys[i]),definitions,seen,0) then i else -1) yield found in
+        if at<0 then seen else check at>=0 && at<len(keys) in doc_set(seen,keys[at],json_value_bool(true)),
+        let available=loop(i=0,found=false) while !found && i<len(keys) next(i+1,check i>=0 && i<len(keys) in
+          !json_get_atom(seen,keys[i]).present && doc_dependencies_ready(doc_field(definitions,keys[i]),definitions,seen,0)) yield found in if available then 0 else 22) yield status in
+    if resolved!=0 then document_tx_error(tx,resolved) else tx with { catalog=doc_set(tx.catalog,name,doc_set(metadata,"fields",definitions)) }
+fn document_derive(move tx:DocumentTx,name:Arr u8 _,source:Arr u8 _,pipeline:Json) -> DocumentTx
+  = if tx.status!=0 then tx else if !json_get_atom(tx.catalog,source).present then document_tx_error(tx,404) else
+    if doc_field(doc_field(tx.catalog,source),"source").kind!=1 || pipeline.kind!=5 then document_tx_error(tx,22) else
+    let stages=json_array_values(pipeline) in
+    let valid=loop(i=0,ok=true,finished=false) while ok && i<len(stages) next(i+1,
+      check i>=0 && i<len(stages) in let keys=json_object_keys(stages[i]) in
+      if finished || len(keys)!=1 then false else check len(keys)==1 in str_equal(keys[0],"$match") || str_equal(keys[0],"$project") || str_equal(keys[0],"$group"),
+      check i>=0 && i<len(stages) in !json_get_atom(stages[i],"$match").present) yield ok in
+    if !valid then document_tx_error(tx,22) else
+    let created=document_create_collection(tx,name) in if created.status!=0 then created else
+    created with { needs_refresh=true,full_refresh=true,catalog=doc_set(created.catalog,name,doc_set(doc_set(doc_field(created.catalog,name),"source",doc_string(source)),"pipeline",pipeline)) }
+fn document_replace_derived(move tx:DocumentTx,borrow name:Arr u8 _,borrow replacement:Arr DocumentRecord m) -> DocumentTx
+  = let count=len(document_tx_collection_slots(tx,name)) in
+    let same=count==m && tx.positions_valid && loop(i=0,ok=true) while ok && i<m next(i+1,check i>=0 && i<m in
+      match document_positions_get(tx.positions,tx.records,name,replacement[i].key) {None=>false,Some(at)=>true}) yield ok in
+    if same then tx with {dirty=if !tx.prefix_preserved then tx.dirty else loop(i=0,out=tx.dirty) while i<m next(i+1,check i>=0 && i<m in
+      match document_positions_get(tx.positions,tx.records,name,replacement[i].key) {None=>out,Some(at)=>if at>=tx.base_count then out else bitset_insert(out,at)}) yield out,records=loop(i=0,out=tx.records) while i<m next(i+1,check i>=0 && i<m in
+      match document_positions_get(tx.positions,tx.records,name,replacement[i].key) {None=>out,Some(at)=>check at>=0 && at<len(out) in set(out,at,replacement[i])}) yield out} else
+    if count==0 then
+      let n=len(tx.records) in let records=arr(i in 0..n+m) if i<n then check i>=0 && i<n in tx.records[i] else check i-n>=0 && i-n<m in replacement[i-n] in
+      let positions=loop(i=0,out=if tx.positions_valid then document_positions_reserve(tx.positions,records,n+m) else tx.positions) while tx.positions_valid && i<m next(i+1,check i>=0 && i<m in document_positions_put(out,records,name,replacement[i].key,n+i)) yield out in
+      tx with {records=records,positions=positions,dirty=tx.dirty} else
+    let kept=loop(i=0,out=vec_empty::<i64>()) while i<len(tx.records) next(i+1,check i>=0 && i<len(tx.records) in
+      if str_equal(tx.records[i].collection,name) then out else vec_push(out,i)) yield out in
+    let n=vec_len(kept) in check n>=0 in tx with {positions_valid=false,prefix_preserved=false,records=arr(i in 0..n+m) if i>=n then check i-n>=0 && i-n<m in replacement[i-n] else
+      match vec_get(kept,i) {None=>document_record_packed("","",doc_value_null()),Some(at)=>check at>=0 && at<len(tx.records) in tx.records[at]}}
+fn document_refresh_one(move tx:DocumentTx,name:Arr u8 _,options:DocumentOptions) -> DocumentTx
+  = let metadata=doc_field(tx.catalog,name) in let source=doc_text(doc_field(metadata,"source")) in
+    if tx.status!=0 || doc_field(metadata,"source").kind==1 then tx else
+    let pipeline=doc_field(metadata,"pipeline") in let stages=json_array_values(pipeline) in
+    let grouped=loop(i=0,found=false) while !found && i<len(stages) next(i+1,check i>=0 && i<len(stages) in json_get_atom(stages[i],"$group").present) yield found in
+    if grouped then
+      let delta=if tx.full_refresh then doc_rows_error( -1) else doc_delta_rows(document_collection_rows_at(tx.records,document_tx_collection_slots(tx,name)),tx.pending,source,pipeline) in
+      let results=if delta.status!= -1 then delta else doc_pipeline_packed(document_collection_values(tx.records,source),pipeline,doc_object(),options.max_memory,options.max_records) in
+      if results.status!=0 then document_tx_error(tx,results.status) else
+      document_replace_derived(tx,name,arr(i in 0..len(results.rows)) check i>=0 && i<len(results.rows) in
+        document_record(name,json_compact(doc_field(results.rows[i],"_id").raw),results.rows[i]))
+    else
+    let remaining=loop(i=0,out=vec_empty::<DocumentRecord>()) while i<len(tx.records) next(i+1,check i>=0 && i<len(tx.records) in
+      if str_equal(tx.records[i].collection,name) then out else vec_push(out,tx.records[i])) yield out in
+    loop(i=0,out=remaining,status=0) while status==0 && i<len(tx.records)
+      next(i+1,check i>=0 && i<len(tx.records) in let record=tx.records[i] in
+        if !str_equal(record.collection,source) then out else
+        let results=doc_pipeline(arr(j in 0..1) doc_value_json(record.document),pipeline,doc_object(),options.max_memory,options.max_records) in
+        if results.status!=0 || len(results.rows)==0 then out else check len(results.rows)>0 in
+        vec_push(out,document_record(name,record.key,results.rows[0])),
+        check i>=0 && i<len(tx.records) in let record=tx.records[i] in
+        if !str_equal(record.collection,source) then 0 else
+        doc_pipeline(arr(j in 0..1) doc_value_json(record.document),pipeline,doc_object(),options.max_memory,options.max_records).status)
+      yield if status!=0 then document_tx_error(tx,status) else tx with { records=document_records_vector(out),positions_valid=false,prefix_preserved=false }
+fn document_refresh(move tx:DocumentTx,options:DocumentOptions) -> DocumentTx
+  = if !tx.needs_refresh || tx.status!=0 then tx else let names=json_object_keys(tx.catalog) in
+    let updated=loop(i=0,result=tx) while result.status==0 && i<len(names) next(i+1,check i>=0 && i<len(names) in document_refresh_one(result,names[i],options)) yield result in
+    updated with { needs_refresh=false,full_refresh=false,pending=vec_empty::<DocChange>() }
+fn document_refresh_all(move tx:DocumentTx,options:DocumentOptions) -> DocumentTx
+  = document_refresh(tx with { needs_refresh=true,full_refresh=true },options)
+fn document_write_source(move tx:DocumentTx,collection:Arr u8 _,key:Arr u8 _,value:Json,mode:Arr u8 _,options:DocumentOptions) -> DocumentTx
+  = if tx.status!=0 then tx else if !json_get_atom(tx.catalog,collection).present then document_tx_error(tx,404) else
+    let metadata=doc_field(tx.catalog,collection) in
+    if doc_field(metadata,"source").kind!=1 then document_tx_error(tx,30) else
+    if len(key)==0 || len(key)>4032 || !utf8_valid(key) then document_tx_error(tx,22) else
+    let at=document_record_at(tx.records,collection,key) in
+    if str_equal(mode,"insert") && at>=0 then document_tx_error(tx,17) else if str_equal(mode,"replace") && at<0 then document_tx_error(tx,404) else
+    if !str_equal(mode,"insert") && !str_equal(mode,"upsert") && !str_equal(mode,"replace") && !str_equal(mode,"delete") then document_tx_error(tx,22) else
+    let prior=if at<0 then doc_value_null() else check at>=0 && at<len(tx.records) in tx.records[at].document in
+    if str_equal(mode,"delete") then tx with { pending=if document_has_dependents(tx.catalog,collection) then vec_push(tx.pending,DocChange {collection=collection,key=key,before=prior,after=doc_value_null()}) else tx.pending,needs_refresh=true,positions_valid=false,prefix_preserved=false,records=document_records_set(tx.records,collection,key,json_value_null(),true) } else
+    let checked=doc_validate(value,0) in if len(value.raw)>16777216 then document_tx_error(tx,27) else if value.kind!=6 || checked!=0 then document_tx_error(tx,if checked!=0 then checked else 22) else
+    let computed=doc_computed(value,doc_field(metadata,"fields")) in
+    if computed.status!=0 then document_tx_error(tx,computed.status) else
+    tx with { pending=if document_has_dependents(tx.catalog,collection) then vec_push(tx.pending,DocChange {collection=collection,key=key,before=prior,after=doc_value_pack(computed.value)}) else tx.pending,needs_refresh=true,positions_valid=false,dirty=if !tx.prefix_preserved || at<0 || at>=tx.base_count then tx.dirty else bitset_insert(tx.dirty,at),records=document_records_set(tx.records,collection,key,computed.value,false) }
+fn document_write(move tx:DocumentTx,collection:Arr u8 _,key:Arr u8 _,value:Json,mode:Arr u8 _,options:DocumentOptions) -> DocumentTx
+  = document_refresh(document_write_source(tx,collection,key,value,mode,options),options)
+type DocumentBulk = { status:i64,rows:DocumentRows,positions:DocumentPositions,catalog:Json,pending:Vec<DocChange>,prefix_preserved:bool,dirty:BitSet,base_count:i64 }
+fn document_has_dependents(catalog:Json,source:Arr u8 _) -> bool
+  = let names=json_object_keys(catalog) in loop(i=0,found=false) while !found && i<len(names) next(i+1,check i>=0 && i<len(names) in
+      str_equal(doc_text(doc_field(doc_field(catalog,names[i]),"source")),source)) yield found
+type DocumentWriteSchema = { name:Arr u8 _,writable:bool,tracked:bool,plan:DocComputedPlan,hash:i64 }
+fn document_write_schemas(catalog:Json) -> Arr DocumentWriteSchema _
+  = let names=json_object_keys(catalog) in arr(i in 0..len(names)) check i>=0 && i<len(names) in let definition=doc_field(catalog,names[i]) in
+    DocumentWriteSchema {name=names[i],writable=doc_field(definition,"source").kind==1,tracked=document_has_dependents(catalog,names[i]),plan=doc_computed_prepare(doc_field(definition,"fields")),hash=document_positions_collection_hash(names[i])}
+fn document_primary_positions(borrow records:Arr DocumentRecord _) -> DocumentPositions
+  = document_positions_build(records)
+; Bulk commands are read straight from the validated text of the operations
+; array. One pass over an operation finds where its mode, collection, key and
+; document are; a text is taken, and a document packed, only for a write that
+; goes ahead. Duplicate envelope keys keep the usual last-member-wins rule;
+; mixed batches retain the general interpreter.
+; mode: 1 insert, 2 upsert, 3 replace, 4 delete, 0 anything else. A text
+; position is -1 when the member is missing or is not a string.
+type DocumentRawCommand = {object:bool,end:i64,mode:i64,collection_at:i64,collection_end:i64,key_at:i64,key_end:i64,document_at:i64,document_end:i64}
+type DocumentRawMember = {command:DocumentRawCommand,at:i64}
+private fn document_raw_mode(borrow raw:Arr u8 _,at:i64,end:i64) -> i64
+  = if str_byte(raw,at)!=34 then 0 else
+    if json_key_equal(raw,at,end,"upsert") then 2 else if json_key_equal(raw,at,end,"insert") then 1 else
+    if json_key_equal(raw,at,end,"replace") then 3 else if json_key_equal(raw,at,end,"delete") then 4 else 0
+private fn document_raw_member(move state:DocumentRawMember,borrow raw:Arr u8 _) -> DocumentRawMember
+  = let at=state.at in let plain=json_plain_end(raw,at+1) in let escaped=str_byte(raw,plain)!=34 in
+    let name_end=if escaped then json_skip_string(raw,at) else plain+1 in let width=name_end-at-2 in
+    let from=json_space(raw,json_space(raw,name_end)+1) in let text=str_byte(raw,from)==34 in
+    let to=if text then json_skip_string(raw,from) else json_skip(raw,from) in
+    let after=json_space(raw,to) in let following=if str_byte(raw,after)==44 then json_space(raw,after+1) else after in
+    let command=state.command in
+    let updated=
+      if (escaped || width==2) && json_key_equal(raw,at,name_end,"op") then command with {mode=document_raw_mode(raw,from,to)} else
+      if (escaped || width==10) && json_key_equal(raw,at,name_end,"collection") then command with {collection_at=if text then from else -1,collection_end=to} else
+      if (escaped || width==3) && json_key_equal(raw,at,name_end,"key") then command with {key_at=if text then from else -1,key_end=to} else
+      if (escaped || width==8) && json_key_equal(raw,at,name_end,"document") then command with {document_at=from,document_end=to} else command in
+    DocumentRawMember {command=if str_byte(raw,at)!=34 || following<=at then updated with {object=false} else updated,at=following}
+fn document_raw_command(borrow raw:Arr u8 _,start:i64) -> DocumentRawCommand
+  = let empty=DocumentRawCommand {object=str_byte(raw,start)==123,end=start,mode=0,collection_at= -1,collection_end= -1,key_at= -1,key_end= -1,document_at= -1,document_end= -1} in
+    if !empty.object then empty else
+    let scanned=loop(state=DocumentRawMember {command=empty,at=json_space(raw,start+1)})
+      while state.command.object && state.at<len(raw) && str_byte(raw,state.at)!=125 next(document_raw_member(state,raw)) yield state in
+    scanned.command with {end=scanned.at+1}
+; Where the next operation starts, or the array's closing bracket.
+private fn document_raw_following(borrow raw:Arr u8 _,end:i64) -> i64
+  = let after=json_space(raw,end) in if str_byte(raw,after)==44 then json_space(raw,after+1) else after
+; The text of a string token; "" stands for a value that is not a string.
+private fn document_raw_text(borrow raw:Arr u8 _,at:i64,end:i64) -> Arr u8 _
+  = if at<0 then "" else if json_plain_end(raw,at+1)==end-1 then byte_slice(raw,at+1,end-1) else
+    json_text(json_parse(byte_slice(raw,at,end)).value).value
+private fn document_raw_schema(borrow raw:Arr u8 _,borrow command:DocumentRawCommand,borrow schemas:Arr DocumentWriteSchema _) -> i64
+  = loop(i=0,found= -1) while found<0 && i<len(schemas) next(i+1,check i>=0 && i<len(schemas) in
+      if (if command.collection_at<0 then len(schemas[i].name)==0 else json_key_equal(raw,command.collection_at,command.collection_end,schemas[i].name)) then i else -1) yield found
+; A flat document is packed from its text; any other takes the indexed path.
+private fn document_raw_pack(borrow raw:Arr u8 _,borrow command:DocumentRawCommand,borrow plan:DocComputedPlan) -> DocComputedPacked
+  = if command.document_at<0 then doc_computed_checked_pack(json_none().value,plan) else
+    let direct=doc_computed_pack_text(raw,command.document_at,command.document_end,plan) in if direct.status!= -1 then direct else
+    doc_computed_checked_pack(json_parse(byte_slice(raw,command.document_at,command.document_end)).value,plan)
+private fn document_raw_bulk_step(move state:DocumentBulk,borrow raw:Arr u8 _,borrow command:DocumentRawCommand,borrow schemas:Arr DocumentWriteSchema _,detach:bool) -> DocumentBulk
+  = let mode=command.mode in if !command.object || mode==0 then state with { status= -2 } else
+    let schema=document_raw_schema(raw,command,schemas) in
+    if schema<0 then state with { status=404 } else check schema>=0 && schema<len(schemas) in if !schemas[schema].writable then state with { status=30 } else
+    ; A string without escapes is as long as its token's content, and the
+    ; parser has already checked that it is UTF-8.
+    let text=document_raw_text(raw,command.key_at,command.key_end) in
+    if len(text)==0 || len(text)>4032 || (len(text)!=command.key_end-command.key_at-2 && !utf8_valid(text)) then state with { status=22 } else
+    let collection=schemas[schema].name in
+    let existing=document_positions_get_vector_hashed(state.positions,state.rows,collection,text,schemas[schema].hash) in
+    let position=match existing {Some(at)=>at,None=> -1} in
+    if mode==1 && position>=0 then state with { status=17 } else if mode==3 && position<0 then state with { status=404 } else
+    if mode==4 then
+      if position<0 then state else let prior=document_rows_document(state.rows,position) in
+      let positions=document_positions_delete_vector(state.positions,state.rows,collection,text) in
+      state with { pending=if schemas[schema].tracked then vec_push(state.pending,DocChange {collection=collection,key=text,before=prior,after=doc_value_null()}) else state.pending,prefix_preserved=false,rows=document_rows_set(state.rows,position,document_record_packed("","",doc_value_null())),positions=positions }
+    else
+      let computed=document_raw_pack(raw,command,schemas[schema].plan) in
+      if computed.status!=0 then state with { status=computed.status } else
+      let size=len(text) in check size>=0 in
+      let key=if detach then arr(i in 0..size) text[i] else text in
+      let record=document_record_packed(collection,key,computed.value) in
+      let at=if position>=0 then position else document_rows_len(state.rows) in
+      let prior=document_rows_document(state.rows,position) in
+      let rows=if position>=0 then document_rows_set(state.rows,position,record) else document_rows_push(state.rows,record) in
+      let positions=if position>=0 then state.positions else document_positions_put_vector_hashed(state.positions,rows,collection,key,at,schemas[schema].hash) in
+      DocumentBulk { status=0,catalog=state.catalog,prefix_preserved=state.prefix_preserved,dirty=if !state.prefix_preserved || at>=state.base_count then state.dirty else bitset_insert(state.dirty,at),base_count=state.base_count,pending=if schemas[schema].tracked then vec_push(state.pending,DocChange {collection=collection,key=key,before=prior,after=computed.value}) else state.pending,rows=rows,
+        positions=positions }
+type DocumentRawBulk = {bulk:DocumentBulk,at:i64}
+private fn document_raw_bulk_next(move state:DocumentRawBulk,borrow raw:Arr u8 _,borrow schemas:Arr DocumentWriteSchema _,detach:bool) -> DocumentRawBulk
+  = let command=document_raw_command(raw,state.at) in
+    DocumentRawBulk {bulk=document_raw_bulk_step(state.bulk,raw,command,schemas,detach),at=document_raw_following(raw,command.end)}
+fn document_bulk_applicable(operations:Arr Json n) -> bool
+  = loop(i=0,valid=true) while valid && i<n next(i+1,check i>=0 && i<n in let op=doc_text(doc_field(operations[i],"op")) in
+      str_equal(op,"insert") || str_equal(op,"upsert") || str_equal(op,"replace") || str_equal(op,"delete")) yield valid
+type DocumentBulkAttempt = {applicable:bool,tx:DocumentTx}
+fn document_bulk_finish(move tx:DocumentTx,move built:DocumentBulk) -> DocumentTx
+  = if built.status!=0 then document_tx_error(tx,built.status) else
+    let records=if document_positions_len(built.positions)==document_rows_len(built.rows) then document_rows_records(built.rows) else loop(i=0,out=vec_empty::<DocumentRecord>()) while i<document_rows_len(built.rows) next(i+1,match document_rows_get(built.rows,i) { Some(value)=>if value.document.kind==1 then out else vec_push(out,value),None=>out }) yield document_records_vector(out) in
+    tx with { records=records,needs_refresh=true,pending=built.pending,positions=built.positions,positions_valid=document_positions_len(built.positions)==document_rows_len(built.rows),prefix_preserved=built.prefix_preserved,dirty=built.dirty }
+fn document_records_without(borrow records:Arr DocumentRecord n,borrow deleted:BitSet) -> Arr DocumentRecord _
+  = let count=n-bitset_len(deleted) in check count>=0 in
+    let result=loop(i=0,j=0,rows=arr(k in 0..count) document_record_packed("","",doc_value_null())) while i<n
+      next(i+1,j+(if bitset_has(deleted,i) then 0 else 1),
+        if bitset_has(deleted,i) then rows else check i>=0 && i<n && j>=0 && j<count in set(rows,j,records[i]))
+      yield rows in result
+
+; Keys keep their old hash slots. Only the row offsets change after stable
+; compaction. Rebuild once the tombstone ratio makes probing expensive.
+fn document_delete_remap(n:i64,borrow deleted:BitSet) -> Arr i64 _
+  = check n>=0 in
+    loop(i=0,next_at=0,out=arr(j in 0..n) -1) while i<n next(i+1,
+      next_at+(if bitset_has(deleted,i) then 0 else 1),
+      check i>=0 && i<n in if bitset_has(deleted,i) then out else set(out,i,next_at)) yield out
+fn document_positions_after_delete(borrow prior:DocumentPositions,borrow records:Arr DocumentRecord _,borrow deleted:BitSet) -> DocumentPositions
+  = let n=len(prior.slots) in let dead=prior.tombstones+bitset_len(deleted) in
+    if len(records)==0 then document_positions_empty(0) else
+    if dead*4>=n then document_primary_positions(records) else
+    let remap=document_delete_remap(prior.count,deleted) in
+    let slots=arr(i in 0..n) check i>=0 && i<n in let old=prior.slots[i] in
+      if old<=0 then old else check old-1>=0 && old-1<len(remap) in
+      let at=remap[old-1] in if at<0 then -1 else at+1 in
+    prior with {slots=slots,count=len(records),tombstones=dead}
+
+type DocumentDeleteScan = {at:i64,deleted:BitSet,valid:bool}
+fn document_scan_delete(move state:DocumentDeleteScan,borrow raw:Arr u8 _,borrow records:Arr DocumentRecord _,borrow positions:DocumentPositions,borrow prior:BitSet,borrow schemas:Arr DocumentWriteSchema _) -> DocumentDeleteScan
+  = let command=document_raw_command(raw,state.at) in let schema=document_raw_schema(raw,command,schemas) in
+    let key=document_raw_text(raw,command.key_at,command.key_end) in
+    let valid=command.object && command.mode==4 && len(key)>0 && len(key)<=4032 && utf8_valid(key) && schema>=0 in
+    let deleted=if !valid then state.deleted else check schema>=0 && schema<len(schemas) in
+      match document_positions_get(positions,records,schemas[schema].name,key) {
+        None=>state.deleted,Some(at)=>if bitset_has(prior,at) then state.deleted else bitset_insert(state.deleted,at)} in
+    DocumentDeleteScan {at=document_raw_following(raw,command.end),deleted=deleted,valid=valid}
+
+fn document_bulk_delete_attempt(borrow tx:DocumentTx,borrow schemas:Arr DocumentWriteSchema _,borrow raw:Arr u8 _,first:i64,borrow sample:DocumentRawCommand) -> DocumentBulkAttempt
+  = let fallback=DocumentBulkAttempt {applicable=false,tx=tx} in
+    if !tx.positions_valid || tx.needs_refresh || !tx.prefix_preserved || len(tx.records)!=tx.base_count || bitset_len(tx.dirty)!=0 ||
+      !(loop(i=0,plain=true) while plain && i<len(schemas) next(i+1,check i>=0 && i<len(schemas) in schemas[i].writable) yield plain)
+      then fallback else
+    if !sample.object || sample.mode!=4 then fallback else
+    let scanned=loop(state=DocumentDeleteScan {at=first,deleted=bitset_empty(),valid=true})
+      while state.valid && state.at<len(raw) && str_byte(raw,state.at)!=93 next(document_scan_delete(state,raw,tx.records,tx.positions,bitset_empty(),schemas)) yield state in
+    if !scanned.valid || str_byte(raw,scanned.at)!=93 then fallback else
+    if bitset_len(scanned.deleted)==0 then DocumentBulkAttempt {applicable=true,tx=tx} else
+    let records=document_records_without(tx.records,scanned.deleted) in
+    let positions=document_positions_after_delete(tx.positions,records,scanned.deleted) in
+    DocumentBulkAttempt {applicable=true,tx=tx with {records=records,positions=positions,prefix_preserved=false}}
+
+type DocumentReplacement = {position:i64,value:DocValue,tracked:bool}
+type DocumentReplacementStage = {at:i64,rows:Vec<DocumentReplacement>,status:i64}
+private fn document_stage_replacement(move state:DocumentReplacementStage,borrow raw:Arr u8 _,borrow tx:DocumentTx,
+    borrow schemas:Arr DocumentWriteSchema _) -> DocumentReplacementStage
+  = let command=document_raw_command(raw,state.at) in let schema=document_raw_schema(raw,command,schemas) in
+    let key=document_raw_text(raw,command.key_at,command.key_end) in
+    if !command.object || (command.mode!=3 && command.mode!=2) ||
+       schema<0 || len(key)==0 || len(key)>4032 then state with {status= -2} else
+    check schema>=0 && schema<len(schemas) in let definition=schemas[schema] in
+    if !definition.writable then state with {status= -2} else
+    match document_positions_get_hashed(tx.positions,tx.records,definition.name,key,definition.hash) {
+      None=>state with {status= -2},
+      Some(position)=>let value=document_raw_pack(raw,command,definition.plan) in
+        if value.status!=0 then state with {status=value.status} else
+        DocumentReplacementStage {at=document_raw_following(raw,command.end),status=0,
+          rows=vec_push(state.rows,DocumentReplacement {position=position,value=value.value,tracked=definition.tracked})}
+    }
+private fn document_apply_replacement(move tx:DocumentTx,borrow patch:DocumentReplacement) -> DocumentTx
+  = let at=patch.position in check at>=0 && at<len(tx.records) in let previous=tx.records[at] in
+    let pending=if !patch.tracked then tx.pending else vec_push(tx.pending,
+      DocChange {collection=previous.collection,key=previous.key,before=previous.document,after=patch.value}) in
+    let dirty=if tx.prefix_preserved && at<tx.base_count then bitset_insert(tx.dirty,at) else tx.dirty in
+    tx with {records=set(tx.records,at,previous with {document=patch.value,at= -1,key_at= -1}),
+      needs_refresh=true,pending=pending,dirty=dirty}
+private fn document_bulk_replace_attempt(borrow tx:DocumentTx,borrow schemas:Arr DocumentWriteSchema _,borrow raw:Arr u8 _,first:i64,borrow sample:DocumentRawCommand) -> DocumentBulkAttempt
+  = let fallback=DocumentBulkAttempt {applicable=false,tx=tx} in
+    if !tx.positions_valid || len(tx.records)==0 then fallback else
+    if !sample.object || (sample.mode!=3 && sample.mode!=2) then fallback else
+    let stage=loop(state=DocumentReplacementStage {at=first,rows=vec_empty::<DocumentReplacement>(),status=0})
+      while state.status==0 && state.at<len(raw) && str_byte(raw,state.at)!=93
+      next(document_stage_replacement(state,raw,tx,schemas)) yield state in
+    if stage.status== -2 then fallback else if stage.status!=0 || str_byte(raw,stage.at)!=93 then
+      DocumentBulkAttempt {applicable=true,tx=document_tx_error(tx,if stage.status!=0 then stage.status else 22)} else
+    let patched=loop(i=0,out=tx) while i<vec_len(stage.rows) next(i+1,
+      match vec_get(stage.rows,i) {None=>out,Some(patch)=>document_apply_replacement(out,patch)}) yield out in
+    DocumentBulkAttempt {applicable=true,tx=patched}
+
+; An empty table is sized from the first operation: a bulk load repeats one
+; shape, so its length divides the batch closely, and counting the operations
+; would be another pass over the whole batch. A table that turns out too large
+; is cut to its rows when the batch is done.
+fn document_bulk_views(move tx:DocumentTx,borrow operations:JsonView) -> DocumentBulkAttempt
+  = if tx.status!=0 then DocumentBulkAttempt {applicable=true,tx=tx} else
+    let schemas=document_write_schemas(tx.catalog) in let raw=operations.raw in
+    let first=json_space(raw,1) in let sample=document_raw_command(raw,first) in
+    let deleted=document_bulk_delete_attempt(tx,schemas,raw,first,sample) in
+    if deleted.applicable then deleted else
+    let replaced=document_bulk_replace_attempt(tx,schemas,raw,first,sample) in
+    if replaced.applicable then replaced else
+    let width=sample.end-first+1 in let even=if width>1 then len(raw)/width else 0 in
+    let n=if len(tx.records)==0 && even>0 then even+even/16+1 else len(raw)/64+1 in check n>=0 in
+    let rows=loop(i=0,out=document_rows_with_capacity(if len(tx.records)==0 then n else len(tx.records))) while i<len(tx.records) next(i+1,check i>=0 && i<len(tx.records) in document_rows_push(out,tx.records[i])) yield out in
+    let initial_positions=if tx.positions_valid then tx.positions else document_primary_positions(tx.records) in
+    let wanted=len(tx.records)+n in let reserve=if wanted<=32768 then wanted else if len(tx.records)>32768 then len(tx.records) else 32768 in
+    let positions=document_positions_reserve_vector(initial_positions,rows,reserve) in
+    let final=loop(state=DocumentRawBulk {bulk=DocumentBulk {status=0,rows=rows,positions=positions,catalog=tx.catalog,pending=tx.pending,prefix_preserved=tx.prefix_preserved,dirty=tx.dirty,base_count=tx.base_count},at=first})
+      while state.bulk.status==0 && state.at<len(raw) && str_byte(raw,state.at)!=93
+      next(document_raw_bulk_next(state,raw,schemas,len(raw)>8388608)) yield state in
+    let built=if final.bulk.status==0 && str_byte(raw,final.at)!=93 then final.bulk with {status=22} else final.bulk in
+    if built.status== -2 then DocumentBulkAttempt {applicable=false,tx=tx} else DocumentBulkAttempt {applicable=true,tx=document_bulk_finish(tx,built)}
+fn document_create_index(move tx:DocumentTx,collection:Arr u8 _,name:Arr u8 _,fields:Json,unique:bool,sparse:bool,nulls_distinct:bool) -> DocumentTx
+  = if tx.status!=0 then tx else if !json_get_atom(tx.catalog,collection).present then document_tx_error(tx,404) else
+    let metadata=doc_field(tx.catalog,collection) in let indexes=doc_field(metadata,"indexes") in let names=json_object_keys(fields) in
+    let valid=fields.kind==6 && len(names)>0 && len(names)<=8 && loop(i=0,ok=true) while ok && i<len(names) next(i+1,check i>=0 && i<len(names) in
+      let direction=json_int(doc_field(fields,names[i])) in len(names[i])>0 && direction.ok && (direction.value==1 || direction.value== -1)) yield ok in
+    if !valid || len(name)==0 || len(name)>255 then document_tx_error(tx,22) else if json_get_atom(indexes,name).present then document_tx_error(tx,17) else
+    let definition=doc_set(doc_set(doc_set(doc_set(doc_object(),"fields",fields),"unique",json_value_bool(unique)),"sparse",json_value_bool(sparse)),"nullsDistinct",json_value_bool(nulls_distinct)) in
+    tx with { catalog=doc_set(tx.catalog,collection,doc_set(metadata,"indexes",doc_set(indexes,name,definition))) }
+fn document_drop_index(move tx:DocumentTx,collection:Arr u8 _,name:Arr u8 _) -> DocumentTx
+  = let metadata=doc_field(tx.catalog,collection) in let indexes=doc_field(metadata,"indexes") in
+    if tx.status!=0 then tx else if !json_get_atom(indexes,name).present then document_tx_error(tx,404) else
+      tx with { catalog=doc_set(tx.catalog,collection,doc_set(metadata,"indexes",doc_remove(indexes,name))) }
+fn document_index_tuple(value:Json,fields:Json) -> DocResult
+  = let names=json_object_keys(fields) in
+    loop(i=0,out=doc_ok(doc_object())) while out.status==0 && i<len(names) next(i+1,check i>=0 && i<len(names) in
+      let part=doc_path(value,names[i]) in
+      if part.kind>=5 then doc_error(22) else doc_ok(doc_set(out.value,names[i],if part.kind==0 then json_value_null() else part))) yield out
+; Encode equal scalars identically, with unambiguous component boundaries.
+; Keep exact int64 values, and merge an integral float only if it equals
+; that integer. Quoting decoded strings normalizes JSON escape spellings.
+fn document_index_component(value:Json) -> Arr u8 _
+  = if value.kind<=1 then "n"
+    else if value.kind==2 then (if json_bool(value).value then "t" else "f")
+    else if value.kind==4 then json_quote(doc_text(value))
+    else
+      let integer=json_int(value) in
+      if integer.ok then byte_write_le("i........",1,integer.value,8) else
+      let number=json_float(value).value in
+      let in_range=number>= -9223372036854775808.0 && number<9223372036854775808.0 in
+      let rounded=if in_range then i64(number) else 0 in
+      if in_range && number==f64(rounded) then byte_write_le("i........",1,rounded,8)
+      else byte_write_le("d........",1,float_bits(number),8)
+fn document_index_variants(value:Json,fields:Json,borrow names:Arr Arr u8 _ _) -> DocRows
+  = if len(names)!=1 then let tuple=document_index_tuple(value,fields) in
+      if tuple.status!=0 then doc_rows_error(tuple.status) else doc_rows(arr(i in 0..1) tuple.value)
+    else check len(names)==1 in let name=names[0] in let part=doc_path(value,name) in
+      if part.kind==0 then doc_rows(arr(i in 0..0) json_value_null()) else
+      if part.kind!=5 then let tuple=document_index_tuple(value,fields) in
+        if tuple.status!=0 then doc_rows_error(tuple.status) else doc_rows(arr(i in 0..1) tuple.value)
+      else let values=json_array_values(part) in
+        doc_rows(loop(i=0,out=vec_empty::<Json>()) while i<len(values) next(i+1,check i>=0 && i<len(values) in
+          let exists=loop(j=0,found=false) while !found && j<i next(j+1,check j>=0 && j<len(values) in doc_equal(values[j],values[i])) yield found in
+          if exists || values[i].kind>=5 then out else vec_push(out,doc_set(doc_object(),name,values[i]))) yield doc_vec(out))
+type DocumentIndexRows = { status:i64, rows:Vec<Json> }
+type DocumentIndexOwner = { identity:Arr u8 _, key:Arr u8 _, check_unique:bool }
+
+fn document_index_record(borrow record:DocumentRecord,collection:Arr u8 _,name:Arr u8 _,fields:Json,
+    borrow names:Arr Arr u8 _ _,sparse:bool) -> DocRows
+  = if !str_equal(record.collection,collection) then doc_rows(arr(i in 0..0) json_value_null()) else
+    let value=doc_value_json(record.document) in
+    let missing=sparse && (loop(i=0,found=false) while !found && i<len(names)
+      next(i+1,check i>=0 && i<len(names) in doc_path(value,names[i]).kind==0) yield found) in
+    if missing then doc_rows(arr(i in 0..0) json_value_null()) else
+    let variants=document_index_variants(value,fields,names) in
+    if variants.status!=0 then variants else
+    let base=doc_set(doc_set(doc_set(doc_object(),"collection",doc_string(collection)),"index",doc_string(name)),"key",doc_string(record.key)) in
+    doc_rows(arr(i in 0..len(variants.rows)) check i>=0 && i<len(variants.rows) in doc_set(base,"tuple",variants.rows[i]))
+
+fn document_index_owner(entry:Json,borrow names:Arr Arr u8 _ _,nulls_distinct:bool) -> DocumentIndexOwner
+  = let tuple=doc_field(entry,"tuple") in
+    let nullable=nulls_distinct && (loop(i=0,found=false) while !found && i<len(names)
+      next(i+1,check i>=0 && i<len(names) in doc_field(tuple,names[i]).kind<=1) yield found) in
+    let identity=if nullable then "" else loop(i=0,key="") while i<len(names)
+      next(i+1,check i>=0 && i<len(names) in concat(key,document_index_component(doc_field(tuple,names[i])))) yield key in
+    DocumentIndexOwner {identity=identity,key=doc_text(doc_field(entry,"key")),check_unique= !nullable}
+
+fn document_index_has_duplicate(borrow rows:Vec<Json>,start:i64,borrow names:Arr Arr u8 _ _,nulls_distinct:bool) -> bool
+  = let end=vec_len(rows) in check start>=0 && start<=end in
+    let owners=arr(i in 0..end-start) match vec_get(rows,start+i) {
+      Some(entry)=>document_index_owner(entry,names,nulls_distinct),
+      None=>DocumentIndexOwner {identity="",key="",check_unique=false}
+    } in
+    loop(i=0,duplicate=false,seen=hashmap_empty::<Arr u8 _,Arr u8 _>(11271,171931)) while !duplicate && i<len(owners)
+      next(i+1,check i>=0 && i<len(owners) in let owner=owners[i] in
+        owner.check_unique && (match hashmap_get(seen,owner.identity) {None=>false,Some(key)=> !str_equal(key,owner.key)}),
+        check i>=0 && i<len(owners) in let owner=owners[i] in
+        if owner.check_unique then hashmap_put(seen,owner.identity,owner.key) else seen) yield duplicate
+
+; Pass the owned vector directly through the append loop. Carrying it in a
+; record at each append prevents the generated code from reusing its storage.
+fn document_index_append(move rows:Vec<Json>,borrow batch:Arr Json _) -> Vec<Json>
+  = loop(i=0,out=rows) while i<len(batch) next(i+1,check i>=0 && i<len(batch) in vec_push(out,batch[i])) yield out
+
+fn document_build_index(move prior:DocumentIndexRows,borrow records:Arr DocumentRecord _,collection:Arr u8 _,name:Arr u8 _,definition:Json) -> DocumentIndexRows
+  = let fields=doc_field(definition,"fields") in let names=json_object_keys(fields) in
+    let sparse=json_bool(doc_field(definition,"sparse")).value in
+    let batches=arr(i in 0..len(records)) check i>=0 && i<len(records) in
+      document_index_record(records[i],collection,name,fields,names,sparse) in
+    let prefix=loop(i=0) while i<len(batches) && (check i>=0 && i<len(batches) in batches[i].status==0)
+      next(i+1) yield i in
+    let status=if prefix==len(batches) then 0 else check prefix>=0 && prefix<len(batches) in batches[prefix].status in
+    let start=vec_len(prior.rows) in
+    let rows=loop(i=0,out=prior.rows) while i<prefix
+      next(i+1,check i>=0 && i<len(batches) in document_index_append(out,batches[i].rows)) yield out in
+    let duplicate=json_bool(doc_field(definition,"unique")).value &&
+      document_index_has_duplicate(rows,start,names,json_bool(doc_field(definition,"nullsDistinct")).value) in
+    DocumentIndexRows {status=if duplicate then 17 else status,rows=rows}
+
+fn document_index_entries(tx:DocumentTx) -> DocRows
+  = let names=json_object_keys(tx.catalog) in
+    let built=loop(c=0,out=DocumentIndexRows {status=0,rows=vec_empty::<Json>()}) while out.status==0 && c<len(names)
+      next(c+1,check c>=0 && c<len(names) in let collection=names[c] in
+        let indexes=doc_field(doc_field(tx.catalog,collection),"indexes") in let ids=json_object_keys(indexes) in
+        loop(x=0,entries=out) while entries.status==0 && x<len(ids)
+          next(x+1,check x>=0 && x<len(ids) in let name=ids[x] in
+            document_build_index(entries,tx.records,collection,name,doc_field(indexes,name))) yield entries) yield out in
+    if built.status!=0 then doc_rows_error(built.status) else doc_rows(doc_vec(built.rows))
+
+; The unfiltered feed writes complete before/after/value images directly into
+; one response buffer. Parse only the completed response, preserving the sealed
+; JSON boundary and all normal depth/UTF-8 validation.
+fn document_event_selected_size(event:DocumentEvent) -> i64
+  = 103+doc_value_quoted_size(event.collection,0,len(event.collection))+
+    (if len(event.key)==0 then 4 else doc_value_quoted_size(event.key,0,len(event.key)))+
+    doc_value_text_size(event.before)+doc_value_text_size(event.after)+
+    len(document_event_name(event.operation))+doc_value_integer_size(event.sequence)+doc_value_integer_size(event.ordinal)+
+    (if event.end then 4 else 5)+doc_value_text_size(if event.after.kind==1 then event.before else event.after)
+fn document_event_literal(move state:DocValueWrite,borrow text:Arr u8 _) -> DocValueWrite
+  = let at=state.end in DocValueWrite {bytes=byte_copy(state.bytes,at,text),end=at+len(text)}
+fn document_event_selected_write(move bytes:Arr u8 _,at:i64,event:DocumentEvent) -> DocValueWrite
+  = let state=DocValueWrite {bytes=bytes,end=at} in
+    let state=document_event_literal(state,"{\"collection\":") in
+    let end=state.end in let state=doc_value_quote_write(state.bytes,end,event.collection,0,len(event.collection)) in
+    let state=document_event_literal(state,",\"key\":") in
+    let end=state.end in let state=if len(event.key)==0 then document_event_literal(state,"null") else doc_value_quote_write(state.bytes,end,event.key,0,len(event.key)) in
+    let state=document_event_literal(state,",\"before\":") in
+    let end=state.end in let state=doc_value_text_write(state.bytes,end,event.before) in
+    let state=document_event_literal(state,",\"after\":") in
+    let end=state.end in let state=doc_value_text_write(state.bytes,end,event.after) in
+    let state=document_event_literal(state,",\"operation\":\"") in
+    let end=state.end in let state=document_event_literal(state,document_event_name(event.operation)) in
+    let state=document_event_literal(state,"\",\"sequence\":") in
+    let end=state.end in let state=doc_value_integer_write(state.bytes,end,event.sequence) in
+    let state=document_event_literal(state,",\"ordinal\":") in
+    let end=state.end in let state=doc_value_integer_write(state.bytes,end,event.ordinal) in
+    let state=document_event_literal(state,",\"endOfCommit\":") in
+    let end=state.end in let state=document_event_literal(state,if event.end then "true" else "false") in
+    let state=document_event_literal(state,",\"value\":") in
+    let end=state.end in let state=doc_value_text_write(state.bytes,end,if event.after.kind==1 then event.before else event.after) in
+    document_event_literal(state,"}")
+fn document_watch_selected(borrow event:DocumentEvent,after:i64,ordinal:i64,borrow collection:Arr u8 _) -> bool
+  = (event.sequence>after || event.sequence==after && event.ordinal>ordinal) && (len(collection)==0 || str_equal(event.collection,collection))
+type DocumentEventEncoder = {object:JsonObjectEncoder,shape:DocJsonShape,collection:Arr u8 _,encoded_collection:JsonEncodeValue,operations:Arr JsonEncodeValue _}
+fn document_event_encoder(borrow events:DocumentHistory,after:i64,ordinal:i64,borrow collection:Arr u8 _) -> DocumentEventEncoder
+  = let n=document_history_len(events) in
+    let seed=loop(i=document_history_after(events,after,ordinal),found=doc_value_null()) while found.kind!=6 && i<n next(i+1,let event=document_history_get(events,i) in
+      if document_watch_selected(event,after,ordinal,collection) then if event.after.kind==6 then event.after else if event.before.kind==6 then event.before else found else found) yield found in
+    let object=json_object_encoder(arr(i in 0..9) if i==0 then "collection" else if i==1 then "key" else if i==2 then "before" else if i==3 then "after" else if i==4 then "operation" else if i==5 then "sequence" else if i==6 then "ordinal" else if i==7 then "endOfCommit" else "value").value in
+    DocumentEventEncoder {object=object,shape=doc_json_shape(seed),collection=collection,encoded_collection=json_encode_string(collection),operations=arr(i in 0..5) json_encode_string(document_event_name(i+1))}
+fn document_event_stream(move writer:JsonWriter,borrow event:DocumentEvent,borrow encoder:DocumentEventEncoder) -> JsonWriter
+  = document_event_stream_values(writer,event,encoder,event.before,event.after)
+fn document_event_stream_values(move writer:JsonWriter,borrow event:DocumentEvent,borrow encoder:DocumentEventEncoder,
+    borrow before_value:DocValue,borrow after_value:DocValue) -> JsonWriter
+  = let before=doc_value_prepared_fragment(before_value,encoder.shape) in let after=doc_value_prepared_fragment(after_value,encoder.shape) in
+    let values=arr(i in 0..9) if i==0 then (if str_equal(event.collection,encoder.collection) then encoder.encoded_collection else json_encode_string(event.collection)) else
+      if i==1 then (if len(event.key)==0 then json_encode_null() else json_encode_string(event.key)) else
+      if i==2 then json_encode_fragment(before) else if i==3 then json_encode_fragment(after) else
+      if i==4 then let at=event.operation-1 in let operations=encoder.operations in check at>=0 && at<len(operations) in operations[at] else
+      if i==5 then json_encode_int(event.sequence) else if i==6 then json_encode_int(event.ordinal) else
+      if i==7 then json_encode_bool(event.end) else json_encode_fragment(if event.after.kind==1 then before else after) in
+    let encoded=json_encode_object(encoder.object,values) in json_writer_fragment(writer,encoded.value)
+type DocumentWatchPage = {following:i64,result:JsonResult}
+fn document_watch_page(borrow events:DocumentHistory,borrow encoder:DocumentEventEncoder,after:i64,ordinal:i64,
+    borrow collection:Arr u8 _,start:i64,limit:i64) -> DocumentWatchPage
+  = let n=document_history_len(events) in
+    ; Walk chunks directly; events are read in place, never copied out.
+    let chunks=events.chunks in let first=events.skip+start in
+    loop(i=start,c=first/512,j=first%512,count=0,writer=json_writer_begin_array(json_writer())) while i<n && count<limit && c>=0 && c<len(chunks) next(i+1,
+      check c>=0 && c<len(chunks) in if j+1>=document_history_chunk_len(chunks[c]) then c+1 else c,check c>=0 && c<len(chunks) in if j+1>=document_history_chunk_len(chunks[c]) then 0 else j+1,
+      check c>=0 && c<len(chunks) in let chunk=chunks[c] in if j<0 || j>=document_history_chunk_len(chunk) then count else check j>=0 && j<document_history_chunk_len(chunk) in
+        count+(if document_watch_selected(document_history_chunk_at(chunk,j),after,ordinal,collection) then 1 else 0),
+      check c>=0 && c<len(chunks) in let chunk=chunks[c] in if j<0 || j>=document_history_chunk_len(chunk) then writer else check j>=0 && j<document_history_chunk_len(chunk) in
+        if document_watch_selected(document_history_chunk_at(chunk,j),after,ordinal,collection) then document_event_stream(writer,document_history_chunk_at(chunk,j),encoder) else writer)
+      yield DocumentWatchPage {following=i,result=json_writer_finish(json_writer_end_array(writer))}
+fn document_watch_direct(borrow events:DocumentHistory,after:i64,ordinal:i64,borrow collection:Arr u8 _,limit:i64) -> DocResult
+  = let encoder=document_event_encoder(events,after,ordinal,collection) in
+    let page=document_watch_page(events,encoder,after,ordinal,collection,document_history_after(events,after,ordinal),limit) in
+    if page.result.ok then doc_ok(page.result.value) else doc_error(22)
+
+type DocumentWatchRows = { status:i64,rows:JsonArrayBuilder }
+fn document_watch_append(move state:DocumentWatchRows,event:DocumentEvent,filter:Json,projection:Json) -> DocumentWatchRows
+  = if len(json_object_keys(filter))==0 && len(json_object_keys(projection))==0 then
+      state with {rows=json_array_builder_push(state.rows,document_event_json_selected(event))} else
+    let after=doc_value_json(event.after) in let before=doc_value_json(event.before) in
+    let row=if after.kind==1 then before else after in
+    let matched=if len(json_object_keys(filter))==0 then doc_ok(json_value_bool(true)) else doc_match(row,filter,0) in
+    if matched.status!=0 then state with {status=matched.status} else if !json_bool(matched.value).value then state else
+    if len(json_object_keys(projection))==0 then state with {rows=json_array_builder_push(state.rows,document_event_json_value(event,true,row))} else
+    let projected=doc_project(row,projection) in let prior=if before.kind==1 then doc_ok(before) else doc_project(before,projection) in
+    let following=if after.kind==1 then doc_ok(after) else doc_project(after,projection) in
+    if projected.status!=0 || prior.status!=0 || following.status!=0 then
+      state with {status=if projected.status!=0 then projected.status else if prior.status!=0 then prior.status else following.status} else
+    state with {rows=json_array_builder_push(state.rows,document_event_json_value(event with {before=doc_value_pack(prior.value),after=doc_value_pack(following.value)},true,projected.value))}
+fn document_watch_status(borrow snapshot:DocumentSnapshot,after:i64,ordinal:i64,borrow filter:Json,limit:i64) -> i64
+  = if after<snapshot.state.floor || after==snapshot.state.floor && after>0 && ordinal!=9223372036854775807 then 410 else
+    if doc_validate_filter(filter,0)!=0 || after<0 || after>snapshot.state.revision || ordinal< -1 || limit<1 || limit>16777216 then 22 else 0
+fn document_watch(snapshot:DocumentSnapshot,after:i64,ordinal:i64,collection:Arr u8 _,filter:Json,projection:Json,limit:i64) -> DocResult
+  = let status=document_watch_status(snapshot,after,ordinal,filter,limit) in
+    if status!=0 then doc_error(status) else
+    if filter.count==0 && projection.count==0 then document_watch_direct(snapshot.state.events,after,ordinal,collection,limit) else
+    loop(i=document_history_after(snapshot.state.events,after,ordinal),state=DocumentWatchRows {status=0,rows=json_array_builder()}) while state.status==0 && state.rows.count<limit && i<document_history_len(snapshot.state.events)
+      next(i+1,let event=document_history_get(snapshot.state.events,i) in
+        let sequence=event.sequence in let order=event.ordinal in
+        if (sequence>after || sequence==after && order>ordinal) && (len(collection)==0 || str_equal(event.collection,collection)) then
+          document_watch_append(state,event,filter,projection) else state)
+      yield if state.status!=0 then doc_error(state.status) else let encoded=json_array_builder_finish(state.rows) in if encoded.ok then doc_ok(encoded.value) else doc_error(22)
+
+fn document_snapshot_values(snapshot:DocumentSnapshot,collection:Arr u8 _) -> Arr DocValue _
+  = let live=document_live_range(snapshot.state,collection) in let range=live.range in
+    let count=range.count in check count>=0 in arr(i in 0..count)
+      let position=range.start+i in check position>=0 && position<len(live.slots) in let at=live.slots[position] in
+      check at>=0 && at<len(snapshot.state.records) in snapshot.state.records[at].document
+
+fn document_collection_values(borrow records:Arr DocumentRecord n,borrow collection:Arr u8 _) -> Arr DocValue _
+  = let count=sum(i in 0..n) if str_equal(records[i].collection,collection) then 1 else 0 in check count>=0 in
+    loop(i=0,at=0,out=arr(j in 0..count) doc_value_null()) while i<n next(i+1,
+      check i>=0 && i<n in at+(if str_equal(records[i].collection,collection) then 1 else 0),
+      check i>=0 && i<n in if !str_equal(records[i].collection,collection) then out else check at>=0 && at<count in set(out,at,records[i].document)) yield out
+
+
+; Dense identity index. Slots refer to existing immutable record identities;
+; keys are never concatenated or copied into a second hash-map key allocation.
+sealed type DocumentPositions = {slots:Arr i64 _,count:i64,tombstones:i64,collisions:bool}
+fn document_positions_capacity(maximum:i64) -> i64
+  = check maximum>=0 && maximum<=288230376151711744 in
+    if maximum==0 then 0 else loop(capacity=8) while capacity<maximum*2 next(capacity*2) yield capacity
+private fn document_positions_new(maximum:i64,collisions:bool) -> DocumentPositions
+  = let capacity=document_positions_capacity(maximum) in check capacity>=0 in
+    DocumentPositions {slots=arr(i in 0..capacity) 0,count=0,tombstones=0,collisions=collisions}
+fn document_positions_empty(maximum:i64) -> DocumentPositions = document_positions_new(maximum,false)
+; Deterministic collision mode exercises the production probing and mutation
+; paths while keeping the hash policy attached to the sealed index.
+fn document_positions_collisions(maximum:i64) -> DocumentPositions = document_positions_new(maximum,true)
+fn document_positions_len(borrow index:DocumentPositions) -> i64 = index.count
+fn document_positions_collection_hash(borrow collection:Arr u8 _) -> i64 = hash_bytes(collection,654721,943321)
+private fn document_positions_hash(borrow index:DocumentPositions,borrow key:Arr u8 _,collection_hash:i64) -> i64
+  = if index.collisions then 0 else hash_bytes(key,collection_hash,493921)
+; A blocked membership filter rejects most misses with one compact random
+; read. It hashes just the key, since matches in any collection only create
+; extra positives. The exact primary table checks collection and key together.
+; Sparse deletes can leave extra positives. Value-only writes share the filter.
+fn document_primary_filter_hash(borrow key:Arr u8 _) -> i64
+  = let hash=document_checksum(key) in
+    let mixed=wrapping_mul(bit_xor(hash,shift_right(hash,33)),-49064778989728563) in
+    bit_xor(mixed,shift_right(mixed,33))
+fn document_primary_filter_bits(hash:i64) -> i64
+  = bit_or(bit_or(shift_left(1,bit_and(shift_right(hash,32),63)),shift_left(1,bit_and(shift_right(hash,38),63))),
+    shift_left(1,bit_and(shift_right(hash,44),63)))
+; Compare zero-padded prefixes in unsigned byte order using signed integers.
+; A short key and the same key with trailing zero bytes can share a prefix.
+private fn document_primary_key_prefix(borrow key:Arr u8 n) -> i64
+  = let prefix=if n>=8 then byte_swap64(bytes_le64(key,0)) else
+      loop(i=0,value=0) while i<n next(i+1,check i>=0 && i<n in
+        bit_or(value,shift_left(i64(key[i]),(7-i)*8))) yield value in
+    bit_xor(prefix,-9223372036854775808)
+type DocumentPrimaryFilterBuild = {words:Arr i64 _,lower:i64,upper:i64}
+fn document_primary_filter(borrow records:Arr DocumentRecord n) -> Arr i64 _
+  = let width=if n<16384 then 0 else document_positions_capacity(n)/16 in
+    if width==0 then arr(i in 0..0) 0 else check width>=0 in
+    let initial=DocumentPrimaryFilterBuild {words=arr(i in 0..width+2) 0,lower=9223372036854775807,upper= -9223372036854775808} in
+    let built=loop(i=0,state=initial) while i<n next(i+1,
+      check i>=0 && i<n in
+      let prefix=document_primary_key_prefix(records[i].key) in
+      let hash=document_primary_filter_hash(records[i].key) in
+      let at=2+bit_and(hash,width-1) in check at>=2 && at<len(state.words) in
+      let bits=bit_or(state.words[at],document_primary_filter_bits(hash)) in
+      DocumentPrimaryFilterBuild {words=set(state.words,at,bits),
+        lower=if prefix<state.lower then prefix else state.lower,
+        upper=if prefix>state.upper then prefix else state.upper}) yield state in
+    check len(built.words)>2 in set(set(built.words,0,built.lower),1,built.upper)
+private fn document_positions_slot_records(borrow index:DocumentPositions,borrow records:Arr DocumentRecord n,borrow collection:Arr u8 _,borrow key:Arr u8 _,hash:i64) -> i64
+  = let slots=index.slots in let capacity=len(slots) in if capacity==0 then -1 else
+    loop(i=0,at=bit_and(hash,capacity-1),tomb= -1,found= -1) while i<capacity && found<0 next(i+1,bit_and(at+1,capacity-1),
+      check at>=0 && at<capacity in if slots[at]== -1 && tomb<0 then at else tomb,
+      check at>=0 && at<capacity in let stored=slots[at] in
+      if stored==0 then (if tomb>=0 then tomb else at) else if stored<0 then -1 else let row=stored-1 in
+      if row>=0 && row<n && (check row>=0 && row<n in str_equal(records[row].collection,collection) && str_equal(records[row].key,key)) then at else -1)
+      yield if found>=0 then found else tomb
+private fn document_positions_slot_vector(borrow index:DocumentPositions,borrow records:DocumentRows,borrow collection:Arr u8 _,borrow key:Arr u8 _,hash:i64) -> i64
+  = let slots=index.slots in let capacity=len(slots) in if capacity==0 then -1 else
+    loop(i=0,at=bit_and(hash,capacity-1),tomb= -1,found= -1) while i<capacity && found<0 next(i+1,bit_and(at+1,capacity-1),
+      check at>=0 && at<capacity in if slots[at]== -1 && tomb<0 then at else tomb,
+      check at>=0 && at<capacity in let stored=slots[at] in
+      if stored==0 then (if tomb>=0 then tomb else at) else if stored<0 then -1 else let row=stored-1 in
+      if row>=0 && row<records.count && (check row>=0 && row<len(records.slots) in str_equal(records.slots[row].collection,collection) && str_equal(records.slots[row].key,key)) then at else -1)
+      yield if found>=0 then found else tomb
+fn document_positions_get(borrow index:DocumentPositions,borrow records:Arr DocumentRecord n,borrow collection:Arr u8 _,borrow key:Arr u8 _) -> Option<i64>
+  = document_positions_get_hashed(index,records,collection,key,document_positions_collection_hash(collection))
+private fn document_positions_get_hashed(borrow index:DocumentPositions,borrow records:Arr DocumentRecord n,borrow collection:Arr u8 _,borrow key:Arr u8 _,collection_hash:i64) -> Option<i64>
+  = let slots=index.slots in let capacity=len(slots) in
+    if capacity==0 then None::<i64>() else
+    let hash=document_positions_hash(index,key,collection_hash) in
+    let first=bit_and(hash,capacity-1) in
+    let row=loop(i=0,at=first,found= -2) while found== -2 && i<capacity next(i+1,bit_and(at+1,capacity-1),
+      check at>=0 && at<capacity in let stored=slots[at] in
+      if stored==0 then -1 else if stored<0 then -2 else let row=stored-1 in
+      if row<n && (check row>=0 && row<n in str_equal(records[row].key,key) && str_equal(records[row].collection,collection))
+        then row else -2) yield found in
+    if row<0 then None::<i64>() else Some::<i64>(row)
+fn document_positions_get_vector_hashed(borrow index:DocumentPositions,borrow records:DocumentRows,borrow collection:Arr u8 _,borrow key:Arr u8 _,collection_hash:i64) -> Option<i64>
+  = let at=document_positions_slot_vector(index,records,collection,key,document_positions_hash(index,key,collection_hash)) in
+    if at<0 then None::<i64>() else check at>=0 && at<len(index.slots) in let value=index.slots[at] in if value<=0 then None::<i64>() else Some::<i64>(value-1)
+fn document_positions_get_vector(borrow index:DocumentPositions,borrow records:DocumentRows,borrow collection:Arr u8 _,borrow key:Arr u8 _) -> Option<i64>
+  = document_positions_get_vector_hashed(index,records,collection,key,document_positions_collection_hash(collection))
+private fn document_positions_store(move index:DocumentPositions,at:i64,row:i64) -> DocumentPositions
+  = let slots=index.slots in check at>=0 && at<len(slots) && row>=0 in let previous=slots[at] in
+    DocumentPositions {slots=set(slots,at,row+1),count=index.count+(if previous<=0 then 1 else 0),tombstones=index.tombstones-(if previous== -1 then 1 else 0),collisions=index.collisions}
+private fn document_positions_raw_records(move index:DocumentPositions,borrow records:Arr DocumentRecord n,borrow collection:Arr u8 _,borrow key:Arr u8 _,row:i64,collection_hash:i64) -> DocumentPositions
+  = check row>=0 && row<n in let slot=document_positions_slot_records(index,records,collection,key,document_positions_hash(index,key,collection_hash)) in document_positions_store(index,slot,row)
+private fn document_positions_raw_vector(move index:DocumentPositions,borrow records:DocumentRows,borrow collection:Arr u8 _,borrow key:Arr u8 _,row:i64,collection_hash:i64) -> DocumentPositions
+  = check row>=0 && row<document_rows_len(records) in let slot=document_positions_slot_vector(index,records,collection,key,document_positions_hash(index,key,collection_hash)) in document_positions_store(index,slot,row)
+fn document_positions_reserve(move index:DocumentPositions,borrow records:Arr DocumentRecord n,minimum:i64) -> DocumentPositions
+  = let capacity=len(index.slots) in
+    if minimum*2<=capacity && (index.count+index.tombstones+1)*2<=capacity then index else
+    let maximum=if minimum>index.count then minimum else index.count in
+    loop(i=0,out=document_positions_new(maximum,index.collisions)) while i<capacity next(i+1,
+      check i>=0 && i<capacity in let stored=index.slots[i] in if stored<=0 then out else let at=stored-1 in check at>=0 && at<n in
+      document_positions_raw_records(out,records,records[at].collection,records[at].key,at,document_positions_collection_hash(records[at].collection))) yield out
+fn document_positions_reserve_vector(move index:DocumentPositions,borrow records:DocumentRows,minimum:i64) -> DocumentPositions
+  = let capacity=len(index.slots) in
+    if minimum*2<=capacity && (index.count+index.tombstones+1)*2<=capacity then index else
+    let maximum=if minimum>index.count then minimum else index.count in
+    loop(i=0,out=document_positions_new(maximum,index.collisions)) while i<capacity next(i+1,
+      check i>=0 && i<capacity in let stored=index.slots[i] in if stored<=0 then out else
+      match document_rows_get(records,stored-1) {None=>out,Some(row)=>document_positions_raw_vector(out,records,row.collection,row.key,stored-1,document_positions_collection_hash(row.collection))}) yield out
+fn document_positions_put(move index:DocumentPositions,borrow records:Arr DocumentRecord _,borrow collection:Arr u8 _,borrow key:Arr u8 _,row:i64) -> DocumentPositions
+  = document_positions_raw_records(document_positions_reserve(index,records,index.count+1),records,collection,key,row,document_positions_collection_hash(collection))
+fn document_positions_put_vector_hashed(move index:DocumentPositions,borrow records:DocumentRows,borrow collection:Arr u8 _,borrow key:Arr u8 _,row:i64,collection_hash:i64) -> DocumentPositions
+  = document_positions_raw_vector(document_positions_reserve_vector(index,records,index.count+1),records,collection,key,row,collection_hash)
+fn document_positions_put_vector(move index:DocumentPositions,borrow records:DocumentRows,borrow collection:Arr u8 _,borrow key:Arr u8 _,row:i64) -> DocumentPositions
+  = document_positions_put_vector_hashed(index,records,collection,key,row,document_positions_collection_hash(collection))
+fn document_positions_delete_vector(move index:DocumentPositions,borrow records:DocumentRows,borrow collection:Arr u8 _,borrow key:Arr u8 _) -> DocumentPositions
+  = let at=document_positions_slot_vector(index,records,collection,key,document_positions_hash(index,key,document_positions_collection_hash(collection))) in
+    if at<0 then index else let slots=index.slots in check at>=0 && at<len(slots) in if slots[at]<=0 then index else
+    DocumentPositions {slots=set(slots,at, -1),count=index.count-1,tombstones=index.tombstones+1,collisions=index.collisions}
+type DocumentPositionsBuild = {index:DocumentPositions,collection:Arr u8 _,hash:i64}
+fn document_positions_build(borrow records:Arr DocumentRecord n) -> DocumentPositions
+  = loop(i=0,state=DocumentPositionsBuild {index=document_positions_empty(n),collection="",hash=document_positions_collection_hash("")}) while i<n
+      next(i+1,check i>=0 && i<n in let name=records[i].collection in let hash=if str_equal(name,state.collection) then state.hash else document_positions_collection_hash(name) in
+        DocumentPositionsBuild {index=document_positions_raw_records(state.index,records,name,records[i].key,i,hash),collection=name,hash=hash}) yield state.index
+
+
+; All capacity slots contain a valid inert record. Only the live prefix is
+; visible; tombstones inside it are explicit null-document rows.
+sealed type DocumentRows = {slots:Arr DocumentRecord _,count:i64}
+fn document_rows_empty() -> DocumentRows = document_rows_with_capacity(0)
+fn document_rows_with_capacity(capacity:i64) -> DocumentRows
+  = check capacity>=0 in DocumentRows {slots=arr(i in 0..capacity) document_record_packed("","",doc_value_null()),count=0}
+fn document_rows_len(borrow rows:DocumentRows) -> i64 = rows.count
+fn document_rows_get(borrow rows:DocumentRows,index:i64) -> Option<DocumentRecord>
+  = if index<0 || index>=rows.count then None::<DocumentRecord>() else check index>=0 && index<len(rows.slots) in Some::<DocumentRecord>(rows.slots[index])
+fn document_rows_document(borrow rows:DocumentRows,index:i64) -> DocValue
+  = if index<0 || index>=rows.count then doc_value_null() else check index>=0 && index<len(rows.slots) in rows.slots[index].document
+fn document_rows_push(move rows:DocumentRows,value:DocumentRecord) -> DocumentRows
+  = let at=rows.count in let capacity=len(rows.slots) in check at>=0 && at<=capacity in
+    let slots=if at<capacity then rows.slots else let grown=if capacity<8 then 8 else capacity*2 in check grown>=capacity in
+      arr(i in 0..grown) if i<capacity then check i>=0 && i<capacity in rows.slots[i] else document_record_packed("","",doc_value_null()) in
+    check at>=0 && at<len(slots) in DocumentRows {slots=set(slots,at,value),count=at+1}
+fn document_rows_set(move rows:DocumentRows,index:i64,value:DocumentRecord) -> DocumentRows
+  = check index>=0 && index<rows.count && index<len(rows.slots) in DocumentRows {slots=set(rows.slots,index,value),count=rows.count}
+fn document_rows_records(borrow rows:DocumentRows) -> Arr DocumentRecord _
+  = let count=rows.count in check count>=0 in if count==len(rows.slots) then rows.slots else arr(i in 0..count) check i>=0 && i<len(rows.slots) in rows.slots[i]

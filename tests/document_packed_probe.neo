@@ -1,0 +1,20 @@
+import "../src/document/packed.neo"
+import "../src/document/checksum.neo"
+import "std:io"
+fn packed_hex_decode(text:Arr u8 n) -> Arr u8 _
+  = let size=n/2 in check size>=0 in arr(i in 0..size) u8(json_hex(str_byte(text,i*2))*16+json_hex(str_byte(text,i*2+1)))
+fn packed_hex_encode(text:Arr u8 n) -> Arr u8 _
+  = arr(i in 0..n*2) let b=str_byte(text,i/2) in let digit=if i%2==0 then b/16 else b%16 in u8(if digit<10 then 48+digit else 87+digit)
+fn packed_case(input:Json) -> Json
+  = let value=json_get(input,"value").value in let packed=doc_value_pack(value) in
+    let decoded=doc_value_decode(if json_get(input,"bytes").present then packed_hex_decode(json_text(json_get(input,"bytes").value).value) else packed.raw) in
+    let restored=doc_value_json(decoded.value) in let keys=json_object_keys(value) in
+    let fields=arr(j in 0..len(keys)) check j>=0 && j<len(keys) in doc_value_json(doc_value_field(decoded.value,keys[j])) in
+    json_value_object(arr(i in 0..5) if i==0 then "ok" else if i==1 then "value" else if i==2 then "fields" else if i==3 then "binary" else "hash",
+      arr(i in 0..5) if i==0 then json_value_bool(decoded.ok) else if i==1 then restored else if i==2 then json_value_array(fields).value else if i==3 then json_value_string(packed_hex_encode(packed.raw)).value else json_value_int(document_frame_hash(arr(j in 0..24) u8(j),packed.raw))).value
+effect(fs) fn main() -> unit
+  = let text=file_read(0,16777216).value in
+    let finished=loop(at=0) while at<len(text) next(
+      let line=str_find(str_slice(text,at,len(text)),"\n") in let end=if line.present then at+line.value else len(text) in
+      let input=json_parse(packed_hex_decode(str_slice(text,at,end))) in let result=packed_case(input.value) in
+      let shown=print_out(concat(result.raw,"\n")) in end+1) yield at in noop()

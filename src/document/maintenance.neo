@@ -1,0 +1,38 @@
+import "api.neo"
+
+fn document_verify(snapshot:DocumentSnapshot) -> i64
+  = let snapshot=document_snapshot(snapshot.origin,document_state_dense(snapshot.state)) in
+    let tx=document_begin_state(snapshot.origin,snapshot.state) in let indices=document_index_entries(tx) in
+    if indices.status!=0 then indices.status else if !str_equal(doc_list(indices.rows).raw,doc_list(snapshot.state.indexes).raw) then 84 else
+    let checked=loop(i=0,status=0) while status==0 && i<len(snapshot.state.records) next(i+1,check i>=0 && i<len(snapshot.state.records) in
+      let record=snapshot.state.records[i] in let collection=record.collection in let key=record.key in let value=doc_value_json(record.document) in
+      if len(key)==0 || len(key)>4032 || !json_get_atom(snapshot.state.catalog,collection).present || value.kind!=6 then 84 else
+      let valid=doc_validate(value,0) in if valid!=0 then valid else
+      let computed=doc_computed(value,doc_field(doc_field(snapshot.state.catalog,collection),"fields")) in
+      if computed.status!=0 then computed.status else if !str_equal(json_compact(value.raw),json_compact(computed.value.raw)) then 84 else 0) yield status in
+    if checked!=0 then checked else
+    let refreshed=document_refresh_all(tx,document_options()) in if refreshed.status!=0 then refreshed.status else
+    let changes=document_changes(snapshot.state.records,refreshed.records,snapshot.state.read.positions,document_primary_positions(refreshed.records),0) in if len(changes)!=0 then 84 else 0
+effect(fs,process,unsafe) fn document_backup(snapshot:DocumentSnapshot,path:Arr u8 _) -> i64
+  = let verified=document_verify(snapshot) in if verified!=0 then verified else
+    let made=fs_mkdir(path) in if !made.ok then if made.error.code==17 then 17 else made.error.code else
+    let marker=concat(path,"/.restore-incomplete") in let marked=fs_write(marker,"AXDOC restore in progress\n") in
+    if !marked.ok then marked.error.code else
+    let entropy=random_bytes(16) in let initial=concat("AXDOC001",document_le64(1),entropy.value) in
+    let header=concat(initial,document_le64(document_checksum(initial))) in
+    let body=document_binary_encode(document_state_dense(snapshot.state),document_history_array(snapshot.state.events),true) in
+    if !entropy.ok || len(body)>268435456 then 27 else
+    let prefix=concat("AXDSB003",document_le64(len(body)),document_le64(snapshot.state.revision)) in
+    let bytes=concat(header,prefix,document_le64(document_frame_hash(prefix,body)),body,document_le64(len(body)+48),"AXDONE01") in
+    let file=concat(path,"/documents.axdb") in let written=fs_write(file,bytes) in
+    if !written.ok then written.error.code else
+    let removed=fs_remove(marker) in let terminated=concat(path,"\0") in let fd=rt_open(data(terminated),0) in
+    let synced=if fd<0 then -1 else rt_fsync(fd) in let closed=if fd>=0 then rt_close(fd) else 0 in
+    if !removed.ok || synced<0 || closed<0 then 5 else 0
+effect(fs,process,unsafe) fn document_restore(source:Arr u8 _,destination:Arr u8 _,options:DocumentOptions) -> i64
+  = let original=document_open(source,options) in
+    let restored=if original.status!=0 then original.status else document_backup(document_view(original),destination) in
+    let closed=document_close(original) in
+    if restored!=0 then restored else if closed!=0 then closed else
+    let verification=document_open(destination,options) in let status=if verification.status!=0 then verification.status else document_verify(document_view(verification)) in
+    let final=document_close(verification) in if status!=0 then status else final

@@ -1,0 +1,162 @@
+import "model.neo"
+import "std:fs"
+
+; Binary framing stores typed identities and JSON document spans directly.
+; There is no enclosing JSON object/array to quote, serialize or parse again.
+; Every length is bounded by the checksummed frame before creating a slice.
+fn document_binary_u64(value:i64) -> Arr u8 _
+  = arr(i in 0..8) u8(bit_and(shift_right(value,i*8),255))
+fn document_binary_blob(borrow bytes:Arr u8 _) -> Arr u8 _
+  = concat(document_binary_u64(len(bytes)),bytes)
+fn document_binary_record_size(row:DocumentRecord) -> i64 = 24+len(row.collection)+len(row.key)+len(row.document.raw)
+fn document_binary_event_size(borrow event:DocumentEvent) -> i64 = 64+len(event.collection)+len(event.key)+len(event.before.raw)+len(event.after.raw)
+fn document_binary_write_record(move out:Arr u8 _,at:i64,row:DocumentRecord) -> Arr u8 _
+  = let c=len(row.collection) in let k=len(row.key) in let d=len(row.document.raw) in
+    byte_copy(byte_copy(byte_copy(byte_write_le(byte_write_le(byte_write_le(out,at,c,8),at+8,k,8),at+16,d,8),at+24,row.collection),at+24+c,row.key),at+24+c+k,row.document.raw)
+fn document_binary_write_event_header(move out:Arr u8 _,at:i64,borrow event:DocumentEvent) -> Arr u8 _
+  = let c=len(event.collection) in let k=len(event.key) in let b=len(event.before.raw) in let a=len(event.after.raw) in
+    let out=byte_write_le(byte_write_le(byte_write_le(byte_write_le(out,at,event.sequence,8),at+8,event.ordinal,8),at+16,event.operation,8),at+24,if event.end then 1 else 0,8) in
+    byte_write_le(byte_write_le(byte_write_le(byte_write_le(out,at+32,c,8),at+40,k,8),at+48,b,8),at+56,a,8)
+fn document_binary_write_event(move out:Arr u8 _,at:i64,borrow event:DocumentEvent) -> Arr u8 _
+  = let c=len(event.collection) in let k=len(event.key) in let b=len(event.before.raw) in
+    let out=document_binary_write_event_header(out,at,event) in
+    byte_copy(byte_copy(byte_copy(byte_copy(out,at+64,event.collection),at+64+c,event.key),at+64+c+k,event.before.raw),at+64+c+k+b,event.after.raw)
+
+; The previous revision already contains the deleted documents. Keep only
+; their identities and one packed null shared by all of the after images.
+fn document_binary_delete_size(borrow event:DocumentEvent) -> i64
+  = 16+len(event.collection)+len(event.key)
+fn document_binary_delete_encode(floor:i64,borrow events:Arr DocumentEvent n) -> Arr u8 _
+  = let size=17+sum(i in 0..n) document_binary_delete_size(events[i]) in
+    check size>=17 in
+    let body=byte_write_le(byte_write_le(byte_write_le(arr(i in 0..size) u8(0),0,floor,8),8,n,8),16,1,1) in
+    loop(i=0,at=17,out=body) while i<n next(i+1,
+      check i>=0 && i<n in at+document_binary_delete_size(events[i]),
+      check i>=0 && i<n in let event=events[i] in let c=len(event.collection) in let k=len(event.key) in
+      let headed=byte_write_le(byte_write_le(out,at,c,8),at+8,k,8) in
+      byte_copy(byte_copy(headed,at+16,event.collection),at+16+c,event.key)) yield out
+
+fn document_binary_encode(state:DocumentState,borrow events:Arr DocumentEvent n,snapshot:bool) -> Arr u8 _
+  = document_binary_encode_span(state,events,0,n,snapshot)
+
+fn document_binary_index_size(borrow indexes:Arr Json _) -> i64
+  = 2+(if len(indexes)==0 then 0 else len(indexes)-1)+
+      (sum(i in 0..len(indexes)) check i>=0 && i<len(indexes) in len(indexes[i].raw))
+fn document_binary_event_start(catalog_bytes:i64,index_bytes:i64) -> i64 = 40+catalog_bytes+index_bytes
+
+; Index entries are already sealed JSON values. Write the same compact array
+; bytes directly into the frame without assembling or validating it again.
+fn document_binary_write_indexes(move out:Arr u8 _,at:i64,borrow indexes:Arr Json _) -> Arr u8 _
+  = loop(i=0,position=at+1,bytes=byte_write_le(out,at,91,1)) while i<len(indexes)
+    next(i+1,check i>=0 && i<len(indexes) in position+len(indexes[i].raw)+(if i==0 then 0 else 1),
+      check i>=0 && i<len(indexes) in
+      if i==0 then byte_copy(bytes,position,indexes[i].raw)
+      else byte_copy(byte_write_le(bytes,position,44,1),position+1,indexes[i].raw))
+    yield byte_write_le(bytes,position,93,1)
+
+fn document_binary_encode_span(state:DocumentState,borrow events:Arr DocumentEvent n,first:i64,count:i64,snapshot:bool) -> Arr u8 _
+  = check first>=0 && count>=0 && first<=n && count<=n-first in let catalog=state.catalog.raw in
+    let index_bytes=document_binary_index_size(state.indexes) in
+    let header=32+len(catalog)+index_bytes in
+    let record_bytes=if snapshot then sum(i in 0..len(state.records)) check i>=0 && i<len(state.records) in document_binary_record_size(state.records[i]) else 0 in
+    let event_bytes=sum(i in first..first+count) check i>=0 && i<len(events) in document_binary_event_size(events[i]) in
+    let total=header+record_bytes+8+event_bytes in check total>=0 in
+    let out=byte_write_le(byte_copy(byte_write_le(byte_write_le(arr(i in 0..total) u8(0),0,state.floor,8),8,len(catalog),8),16,catalog),16+len(catalog),index_bytes,8) in
+    let out=document_binary_write_indexes(out,24+len(catalog),state.indexes) in
+    let out=byte_write_le(out,24+len(catalog)+index_bytes,if snapshot then len(state.records) else 0,8) in
+    let records=loop(i=0,at=header,out=out) while snapshot && i<len(state.records) next(i+1,
+      check i>=0 && i<len(state.records) in at+document_binary_record_size(state.records[i]),
+      check i>=0 && i<len(state.records) in document_binary_write_record(out,at,state.records[i])) yield out in
+    let out=byte_write_le(records,header+record_bytes,count,8) in
+    loop(i=first,at=header+record_bytes+8,out=out) while i<first+count next(i+1,
+      check i>=0 && i<len(events) in at+document_binary_event_size(events[i]),
+      check i>=0 && i<len(events) in document_binary_write_event(out,at,events[i])) yield out
+
+type DocumentBinarySpan = {status:i64,end:i64,bytes:Arr u8 _}
+fn document_binary_span(borrow source:Arr u8 n,at:i64) -> DocumentBinarySpan
+  = if at<0 || at>n || n-at<8 then DocumentBinarySpan {status=84,end=n,bytes=""} else
+    let size=bytes_le64(source,at) in if size<0 || size>n-at-8 then DocumentBinarySpan {status=84,end=n,bytes=""} else
+    DocumentBinarySpan {status=0,end=at+8+size,bytes=str_slice(source,at+8,at+8+size)}
+type DocumentBinaryCount = {status:i64,end:i64,value:i64}
+fn document_binary_count(borrow source:Arr u8 n,at:i64,minimum:i64,maximum:i64) -> DocumentBinaryCount
+  = if at<0 || at>n || n-at<8 || minimum<1 then DocumentBinaryCount {status=84,end=n,value=0} else
+    let count=bytes_le64(source,at) in if count<0 || count>maximum || count>(n-at-8)/minimum then DocumentBinaryCount {status=84,end=n,value=0} else
+    DocumentBinaryCount {status=0,end=at+8,value=count}
+type DocumentBinaryRecords = {status:i64,end:i64,rows:Arr DocumentRecord _}
+fn document_binary_record_step(move result:DocumentBinaryRecords,index:i64,borrow bytes:Arr u8 _,catalog:Json,packed:bool,base:i64) -> DocumentBinaryRecords
+  = let at=result.end in let n=len(bytes) in if at<0 || at>n || n-at<24 then result with {status=84} else
+    let c=bytes_le64(bytes,at) in let k=bytes_le64(bytes,at+8) in let d=bytes_le64(bytes,at+16) in
+    if c<1 || c>255 || k<1 || k>4032 || d<1 || d>(if packed then 268435456 else 16777216) || c>n-at-24 || k>n-at-24-c || d>n-at-24-c-k then result with {status=84} else
+    let collection=str_slice(bytes,at+24,at+24+c) in let key=str_slice(bytes,at+24+c,at+24+c+k) in let document=document_binary_value(str_slice(bytes,at+24+c+k,at+24+c+k+d),packed) in
+    if !document.ok || document.value.kind!=6 || !utf8_valid(collection) || !json_get_atom(catalog,collection).present || !utf8_valid(key) then result with {status=84} else
+    check index>=0 && index<len(result.rows) in DocumentBinaryRecords {status=0,end=at+24+c+k+d,rows=set(result.rows,index,document_record_packed(collection,key,document.value) with {key_at=if packed && base>=0 then base+at+24+c else -1,at=if packed && base>=0 then base+at+24+c+k else -1})}
+type DocumentBinaryEvents = {status:i64,end:i64,rows:Arr DocumentEvent _}
+fn document_event_valid(event:DocumentEvent,revision:i64) -> bool
+  = event.sequence>0 && event.sequence<=revision && event.ordinal>=0 && event.operation>=1 && event.operation<=5 &&
+    len(event.collection)>0 && len(event.collection)<=255 && utf8_valid(event.collection) && len(event.key)<=4032 && utf8_valid(event.key) &&
+    (if event.operation>=4 then len(event.key)==0 && event.before.kind==1 && event.after.kind==1 else len(event.key)>0 &&
+      (if event.operation==1 then event.before.kind==1 && event.after.kind==6 else if event.operation==2 then event.before.kind==6 && event.after.kind==6 else event.before.kind==6 && event.after.kind==1))
+fn document_binary_event_step(move result:DocumentBinaryEvents,index:i64,borrow bytes:Arr u8 n,revision:i64,packed:bool,base:i64) -> DocumentBinaryEvents
+  = let at=result.end in if at<0 || at>n || n-at<64 then result with {status=84} else
+    let sequence=bytes_le64(bytes,at) in let ordinal=bytes_le64(bytes,at+8) in let operation=bytes_le64(bytes,at+16) in let ending=bytes_le64(bytes,at+24) in
+    let c=bytes_le64(bytes,at+32) in let k=bytes_le64(bytes,at+40) in let b=bytes_le64(bytes,at+48) in let a=bytes_le64(bytes,at+56) in
+    if c<1 || c>255 || k<0 || k>4032 || b<1 || b>(if packed then 268435456 else 16777216) || a<1 || a>(if packed then 268435456 else 16777216) || c>n-at-64 || k>n-at-64-c || b>n-at-64-c-k || a>n-at-64-c-k-b then result with {status=84} else
+    let collection=str_slice(bytes,at+64,at+64+c) in let key=str_slice(bytes,at+64+c,at+64+c+k) in
+    let before=document_binary_value(str_slice(bytes,at+64+c+k,at+64+c+k+b),packed) in let after=document_binary_value(str_slice(bytes,at+64+c+k+b,at+64+c+k+b+a),packed) in
+    let event=DocumentEvent {collection=collection,key=key,before=before.value,after=after.value,sequence=sequence,ordinal=ordinal,operation=operation,end=ending==1,
+      key_at=if packed && base>=0 then base+at+64+c else -1,before_at=if packed && base>=0 then base+at+64+c+k else -1,after_at=if packed && base>=0 then base+at+64+c+k+b else -1} in
+    if !before.ok || !after.ok || ending<0 || ending>1 || !document_event_valid(event,revision) then
+      result with {status=84} else check index>=0 && index<len(result.rows) in DocumentBinaryEvents {status=0,end=at+64+c+k+b+a,rows=set(result.rows,index,event)}
+type DocumentBinary = {status:i64,catalog:Json,indexes:Arr Json _,records:Arr DocumentRecord _,events:Arr DocumentEvent _,floor:i64}
+fn document_binary_error() -> DocumentBinary
+  = DocumentBinary {status=84,catalog=doc_object(),indexes=arr(i in 0..0) json_value_null(),records=arr(i in 0..0) document_record("","",json_value_null()),events=arr(i in 0..0) document_event("","",json_value_null(),json_value_null(),0,0),floor=0}
+
+fn document_binary_delete_step(move state:DocumentBinaryEvents,index:i64,borrow body:Arr u8 n,
+    borrow previous:DocumentState,sequence:i64,base:i64) -> DocumentBinaryEvents
+  = let at=state.end in
+    if at<0 || at>n || n-at<16 then state with {status=84} else
+    let c=bytes_le64(body,at) in let k=bytes_le64(body,at+8) in
+    if c<1 || c>255 || k<1 || k>4032 || c>n-at-16 || k>n-at-16-c then state with {status=84} else
+    let collection=byte_slice(body,at+16,at+16+c) in let key=byte_slice(body,at+16+c,at+16+c+k) in
+    match document_live_position(previous,collection,key) {
+      None=>state with {status=84},
+      Some(row)=>check row>=0 && row<len(previous.records) && index>=0 && index<len(state.rows) in
+        let record=previous.records[row] in
+        let event=document_event_packed(collection,key,record.document,doc_value_null(),sequence,index) with
+          {end=index==len(state.rows)-1,key_at=base+at+16+c,before_at=record.at,after_at=base+16} in
+        DocumentBinaryEvents {status=0,end=at+16+c+k,rows=set(state.rows,index,event)}
+    }
+
+fn document_binary_delete_decode(borrow body:Arr u8 n,borrow previous:DocumentState,sequence:i64,base:i64) -> DocumentBinary
+  = let invalid=document_binary_error() in
+    if n<17 || (check n>=17 in body[16]!=u8(1)) then invalid else
+    let floor=bytes_le64(body,0) in let count=document_binary_count(body,8,18,16777216) in
+    if floor<0 || floor>sequence || count.status!=0 || count.value<1 then invalid else
+    let size=count.value in check size>=0 in
+    let rows=arr(i in 0..size) document_event_packed("","",doc_value_null(),doc_value_null(),0,0) in
+    let events=loop(i=0,state=DocumentBinaryEvents {status=0,end=17,rows=rows}) while state.status==0 && i<size
+      next(i+1,document_binary_delete_step(state,i,body,previous,sequence,base)) yield state in
+    if events.status!=0 || events.end!=n then invalid else
+    invalid with {status=0,events=events.rows,floor=floor}
+
+; base is the absolute file offset of this body, or -1 when it is not file-backed.
+fn document_binary_decode(borrow bytes:Arr u8 n,revision:i64,options:DocumentOptions,snapshot:bool,packed:bool,base:i64) -> DocumentBinary
+  = if n<8 then document_binary_error() else let floor=bytes_le64(bytes,0) in
+    let catalog_span=document_binary_span(bytes,8) in let index_span=document_binary_span(bytes,catalog_span.end) in
+    let catalog=json_parse(catalog_span.bytes) in let indexes=json_parse(index_span.bytes) in
+    if floor<0 || floor>revision || catalog_span.status!=0 || index_span.status!=0 || !catalog.ok || catalog.value.kind!=6 || !indexes.ok || indexes.value.kind!=5 then document_binary_error() else
+    let records_count=document_binary_count(bytes,index_span.end,24,if snapshot then options.max_records else 0) in
+    if records_count.status!=0 then document_binary_error() else
+    let count=records_count.value in check count>=0 in
+    let records=loop(i=0,state=DocumentBinaryRecords {status=0,end=records_count.end,rows=arr(i in 0..count) document_record_packed("","",doc_value_null())}) while state.status==0 && i<records_count.value
+      next(i+1,document_binary_record_step(state,i,bytes,catalog.value,packed,base)) yield state in
+    let events_count=document_binary_count(bytes,records.end,64,16777216) in
+    if records.status!=0 || events_count.status!=0 then document_binary_error() else
+    let count=events_count.value in check count>=0 in
+    let events=loop(i=0,state=DocumentBinaryEvents {status=0,end=events_count.end,rows=arr(i in 0..count) document_event_packed("","",doc_value_null(),doc_value_null(),0,0)}) while state.status==0 && i<events_count.value
+      next(i+1,document_binary_event_step(state,i,bytes,revision,packed,base)) yield state in
+    if events.status!=0 || events.end!=n then document_binary_error() else
+    DocumentBinary {status=0,catalog=catalog.value,indexes=json_array_values(indexes.value),records=records.rows,events=events.rows,floor=floor}
+
+fn document_binary_value(borrow bytes:Arr u8 _,packed:bool) -> DocValueResult
+  = if packed then doc_value_decode(bytes) else let parsed=json_parse(bytes) in DocValueResult {ok=parsed.ok,value=doc_value_pack(parsed.value)}

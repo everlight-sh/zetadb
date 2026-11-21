@@ -1,0 +1,17 @@
+import "../../src/document/computed.neo"
+import "std:io"
+fn scalar_probe_hex(bytes:Arr u8 n) -> Arr u8 _
+  = arr(i in 0..n*2) check i/2>=0 && i/2<n in json_hex_digit(if i%2==0 then i64(bytes[i/2])/16 else i64(bytes[i/2])%16)
+effect(fs,env) fn main() -> unit
+  = let path=cli_arg(1) in let source=fs_read(path.value) in let cases=json_array_values(json_parse(source.value).value) in
+    let ran=loop(i=0,done=0) while i<len(cases) next(i+1,check i>=0 && i<len(cases) in
+      let text=doc_field(cases[i],"rowRaw") in let row=if text.kind==4 then json_parse(doc_text(text)).value else doc_field(cases[i],"row") in
+      let plan=doc_computed_prepare(doc_field(cases[i],"schema")) in let valid=doc_validate(row,0) in
+      let old=if row.kind!=6 || valid!=0 then DocComputedPacked {status=if valid!=0 then valid else 22,value=doc_value_null()} else if len(row.raw)>16777216 then DocComputedPacked {status=27,value=doc_value_null()} else doc_computed_pack(row,plan) in
+      let direct=doc_computed_pack_scalars(row,plan) in let text=doc_computed_pack_text(row.raw,0,len(row.raw),plan) in let actual=doc_computed_checked_pack(row,plan) in let again=doc_computed_checked_pack(row,plan) in
+      check old.status==actual.status && again.status==actual.status && (actual.status!=0 || str_equal(old.value.raw,actual.value.raw) && str_equal(again.value.raw,actual.value.raw) && doc_value_decode(actual.value.raw).ok) in
+      ; The packer that reads text either declines or writes the same bytes.
+      check text.status== -1 || (text.status==0 && actual.status==0 && str_equal(text.value.raw,actual.value.raw)) in
+      let response=json_value_object(arr(j in 0..5) if j==0 then "status" else if j==1 then "direct" else if j==2 then "value" else if j==3 then "bytes" else "text",
+        arr(j in 0..5) if j==0 then json_value_int(actual.status) else if j==1 then json_value_bool(direct.status!= -1) else if j==2 then (if actual.status==0 then doc_value_json(actual.value) else json_value_null()) else if j==3 then doc_string(if actual.status==0 then scalar_probe_hex(actual.value.raw) else "") else json_value_bool(text.status!= -1)).value in
+      let written=print_out(concat(response.raw,"\n")) in done+1) yield done in noop()

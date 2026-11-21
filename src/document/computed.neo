@@ -1,0 +1,135 @@
+import "value.neo"
+import "packed.neo"
+
+; Prepare schema work once per batch. The plan is independent of document values
+; and preserves the interpreter for expressions without a scalar fast path.
+type DocComputedOperand = { valid:bool,direct:bool,path:Arr u8 _,number:i64 }
+type DocComputedField = { name:Arr u8 _,expression:Json,code:i64,left:DocComputedOperand,right:DocComputedOperand }
+; names repeats the field names in order; text says that every field is integer
+; arithmetic under a valid UTF-8 name, so a flat document can be packed straight
+; from its text.
+type DocComputedPlan = { status:i64,fields:Arr DocComputedField _,integer:bool,growth:i64,names:Arr Arr u8 _ _,text:bool }
+type DocComputedOrder = { status:i64,seen:Json,fields:Vec<DocComputedField> }
+fn doc_computed_operand(expression:Json) -> DocComputedOperand
+  = let text=if expression.kind==4 then doc_text(expression) else "" in
+    let direct=str_starts(text,"$") && !str_find(text,".").present in let number=json_int(expression) in
+    DocComputedOperand {valid=direct || number.ok,direct=direct,path=if direct then str_slice(text,1,len(text)) else "",number=number.value}
+fn doc_computed_field(name:Arr u8 _,expression:Json) -> DocComputedField
+  = let keys=json_object_keys(expression) in let op=if len(keys)==1 then check len(keys)==1 in keys[0] else "" in
+    let code=if str_equal(op,"$add") then 1 else if str_equal(op,"$subtract") then 2 else if str_equal(op,"$multiply") then 3 else if str_equal(op,"$divide") then 4 else 0 in
+    let args=if code>0 then json_array_values(doc_field(expression,op)) else arr(i in 0..0) json_value_null() in
+    let left=doc_computed_operand(if len(args)==2 then check len(args)==2 in args[0] else json_value_null()) in
+    let right=doc_computed_operand(if len(args)==2 then check len(args)==2 in args[1] else json_value_null()) in
+    DocComputedField {name=name,expression=expression,code=if left.valid && right.valid then code else 0,left=left,right=right}
+fn doc_computed_prepare_step(move state:DocComputedOrder,definitions:Json,borrow keys:Arr Arr u8 _ n) -> DocComputedOrder
+  = let at=loop(i=0,found= -1) while found<0 && i<n next(i+1,check i>=0 && i<n in
+      if !json_get_atom(state.seen,keys[i]).present && doc_dependencies_ready(doc_field(definitions,keys[i]),definitions,state.seen,0) then i else -1) yield found in
+    if at<0 then state with {status=22} else check at>=0 && at<n in let expression=doc_field(definitions,keys[at]) in
+    let valid=doc_expression_validate(expression,0) in if valid!=0 then state with {status=valid} else
+    DocComputedOrder {status=0,seen=doc_set(state.seen,keys[at],json_value_bool(true)),fields=vec_push(state.fields,doc_computed_field(keys[at],expression))}
+fn doc_computed_prepare(definitions:Json) -> DocComputedPlan
+  = let keys=json_object_keys(definitions) in
+    let built=loop(i=0,state=DocComputedOrder {status=if definitions.kind==6 then 0 else 22,seen=doc_object(),fields=vec_empty::<DocComputedField>()}) while state.status==0 && i<len(keys)
+      next(i+1,doc_computed_prepare_step(state,definitions,keys)) yield state in
+    let count=vec_len(built.fields) in check count>=0 in
+    let fields=arr(i in 0..count) match vec_get(built.fields,i) {Some(value)=>value,None=>doc_computed_field("",json_value_null())} in
+    DocComputedPlan {status=built.status,fields=fields,
+      integer=loop(i=0,ok=true) while ok && i<count next(i+1,check i>=0 && i<count in fields[i].code>=1 && fields[i].code<=3) yield ok,
+      growth=sum(i in 0..count) len(json_quote(fields[i].name))+22,
+      names=arr(i in 0..count) fields[i].name,
+      text=built.status==0 && count<=64 && (loop(i=0,ok=true) while ok && i<count next(i+1,check i>=0 && i<count in fields[i].code>=1 && fields[i].code<=3 && utf8_valid(fields[i].name)) yield ok)}
+fn doc_computed_number(row:Json,operand:DocComputedOperand) -> JsonAtom
+  = if operand.direct then json_get_atom(row,operand.path) else JsonAtom {present=true,kind=3,integer=true,value=operand.number}
+fn doc_computed_evaluate(row:Json,field:DocComputedField) -> DocResult
+  = if field.code==0 then doc_expression(row,field.expression,0) else
+    let left=doc_computed_number(row,field.left) in let right=doc_computed_number(row,field.right) in
+    if !left.integer || !right.integer then doc_error(22) else
+    if field.code==1 then doc_checked_add(left.value,right.value) else
+    if field.code==2 then if right.value== -9223372036854775808 then
+      if left.value>=0 then doc_error(34) else doc_ok(json_value_int(left.value-right.value)) else doc_checked_add(left.value,0-right.value) else
+    if field.code==3 then doc_checked_mul(left.value,right.value) else
+    if right.value==0 then doc_error(34) else let value=json_value_float(f64(left.value)/f64(right.value)) in if value.ok then doc_ok(value.value) else doc_error(34)
+fn doc_computed_apply(row:Json,plan:DocComputedPlan) -> DocResult
+  = if plan.status!=0 then doc_error(plan.status) else
+    loop(i=0,result=doc_ok(row)) while result.status==0 && i<len(plan.fields) next(i+1,check i>=0 && i<len(plan.fields) in
+      let value=doc_computed_evaluate(result.value,plan.fields[i]) in
+      if value.status!=0 then value else if len(result.value.raw)+len(value.value.raw)>16777216 then doc_error(27) else
+      doc_ok(doc_set(result.value,plan.fields[i].name,value.value))) yield result
+
+type DocComputedInt = {status:i64,value:i64}
+type DocComputedPacked = {status:i64,value:DocValue}
+fn doc_computed_int(code:i64,a:i64,b:i64) -> DocComputedInt
+  = if code==1 then if (b>0 && a>9223372036854775807-b) || (b<0 && a< -9223372036854775808-b) then DocComputedInt {status=34,value=0} else DocComputedInt {status=0,value=a+b} else
+    if code==2 then if (b<0 && a>9223372036854775807+b) || (b>0 && a< -9223372036854775808+b) then DocComputedInt {status=34,value=0} else DocComputedInt {status=0,value=a-b} else
+    if a==0 || b==0 then DocComputedInt {status=0,value=0} else
+    if (a== -9223372036854775808 && b== -1) || (b== -9223372036854775808 && a== -1) then DocComputedInt {status=34,value=0} else
+    let value=wrapping_mul(a,b) in if value/b!=a then DocComputedInt {status=34,value=0} else DocComputedInt {status=0,value=value}
+fn doc_computed_packed_step(move state:DocComputedPacked,field:DocComputedField) -> DocComputedPacked
+  = let left=if field.left.direct then doc_value_get_atom(state.value,field.left.path) else JsonAtom {present=true,kind=3,integer=true,value=field.left.number} in
+    let right=if field.right.direct then doc_value_get_atom(state.value,field.right.path) else JsonAtom {present=true,kind=3,integer=true,value=field.right.number} in
+    if !left.integer || !right.integer then state with {status=22} else let result=doc_computed_int(field.code,left.value,right.value) in
+    if result.status!=0 then state with {status=result.status} else DocComputedPacked {status=0,value=doc_value_set_int(state.value,field.name,result.value)}
+fn doc_computed_pack(row:Json,plan:DocComputedPlan) -> DocComputedPacked
+  = if plan.status!=0 then DocComputedPacked {status=plan.status,value=doc_value_null()} else
+    if row.kind!=6 || !plan.integer || len(row.raw)>16777216-plan.growth then let result=doc_computed_apply(row,plan) in
+      DocComputedPacked {status=result.status,value=if result.status==0 then doc_value_pack(result.value) else doc_value_null()} else
+    loop(i=0,state=DocComputedPacked {status=0,value=doc_value_pack(row)}) while state.status==0 && i<len(plan.fields)
+      next(i+1,check i>=0 && i<len(plan.fields) in doc_computed_packed_step(state,plan.fields[i])) yield state
+
+type DocComputedScalars = {status:i64,count:i64,fields:Arr DocScalarField _}
+fn doc_computed_scalar_at(borrow fields:Arr DocScalarField n,count:i64,borrow name:Arr u8 _) -> i64
+  = loop(i=count-1,found= -1) while i>=0 && found<0 next(i-1,check i>=0 && i<n in if str_equal(fields[i].name,name) then i else -1) yield found
+fn doc_computed_scalar_number(borrow fields:Arr DocScalarField n,count:i64,borrow operand:DocComputedOperand) -> DocComputedInt
+  = if !operand.direct then DocComputedInt {status=0,value=operand.number} else
+    let at=doc_computed_scalar_at(fields,count,operand.path) in if at<0 then DocComputedInt {status=22,value=0} else check at>=0 && at<n in
+    DocComputedInt {status=if fields[at].kind==3 then 0 else 22,value=fields[at].number}
+fn doc_computed_scalar_step(move state:DocComputedScalars,borrow field:DocComputedField) -> DocComputedScalars
+  = let left=doc_computed_scalar_number(state.fields,state.count,field.left) in let right=doc_computed_scalar_number(state.fields,state.count,field.right) in
+    if left.status!=0 || right.status!=0 then state with {status=22} else
+    let result=doc_computed_int(field.code,left.value,right.value) in if result.status!=0 then state with {status=result.status} else
+    let old=doc_computed_scalar_at(state.fields,state.count,field.name) in let at=if old<0 then state.count else old in
+    let value=doc_scalar_integer(field.name,result.value) in if value.kind==0 then state with {status=22} else check at>=0 && at<len(state.fields) in
+    DocComputedScalars {status=0,count=state.count+(if old<0 then 1 else 0),fields=set(state.fields,at,value)}
+fn doc_computed_pack_scalars(borrow row:Json,borrow plan:DocComputedPlan) -> DocComputedPacked
+  = let count=row.count in let extra=len(plan.fields) in
+    if row.kind!=6 || count>64 || extra>64 || plan.status!=0 || !plan.integer || len(row.raw)>16777216-plan.growth then DocComputedPacked {status= -1,value=doc_value_null()} else
+    check count>=0 && extra>=0 in
+    let fields=arr(i in 0..count+extra) if i<count then doc_scalar_member(row,i) else doc_scalar_empty() in
+    let supported=loop(i=0,ok=true) while ok && i<count next(i+1,check i>=0 && i<len(fields) in fields[i].kind>0) yield ok in
+    if !supported then DocComputedPacked {status= -1,value=doc_value_null()} else
+    let duplicate=loop(i=0,found=false) while !found && i<count next(i+1,check i>=0 && i<len(fields) in
+      loop(j=0,found=false) while !found && j<i next(j+1,check j>=0 && j<len(fields) in str_equal(fields[j].name,fields[i].name)) yield found) yield found in
+    if duplicate then DocComputedPacked {status=22,value=doc_value_null()} else
+    let built=loop(i=0,state=DocComputedScalars {status=0,count=count,fields=fields}) while state.status==0 && i<extra
+      next(i+1,check i>=0 && i<len(plan.fields) in doc_computed_scalar_step(state,plan.fields[i])) yield state in
+    DocComputedPacked {status=built.status,value=if built.status!=0 then doc_value_null() else doc_scalar_pack(built.fields,built.count)}
+; The value doc_computed_pack_scalars builds, written straight from the
+; validated text raw[start..end) of a flat object. -1 leaves the document to
+; the general path, which also reports every error: a member the scan does not
+; take, a duplicate name, a computed name the document already has, a missing
+; or non-integer operand, or an overflow.
+type DocComputedText = {ok:bool,scan:DocTextScan}
+private fn doc_computed_text_operand(borrow raw:Arr u8 _,borrow scan:DocTextScan,borrow plan:DocComputedPlan,borrow operand:DocComputedOperand,done:i64) -> DocTextInt
+  = if !operand.direct then DocTextInt {ok=true,end=0,value=operand.number} else
+    let earlier=loop(j=done-1,found= -1) while j>=0 && found<0 next(j-1,check j>=0 && j<len(plan.names) in
+      if str_equal(plan.names[j],operand.path) then j else -1) yield found in
+    doc_text_integer(scan,if earlier>=0 then scan.count+earlier else doc_text_find(raw,scan,operand.path))
+private fn doc_computed_text_step(move state:DocComputedText,borrow raw:Arr u8 _,borrow plan:DocComputedPlan,borrow field:DocComputedField,index:i64) -> DocComputedText
+  = let left=doc_computed_text_operand(raw,state.scan,plan,field.left,index) in
+    let right=doc_computed_text_operand(raw,state.scan,plan,field.right,index) in
+    if !left.ok || !right.ok || doc_text_find(raw,state.scan,field.name)>=0 then state with {ok=false} else
+    let result=doc_computed_int(field.code,left.value,right.value) in
+    if result.status!=0 then state with {ok=false} else DocComputedText {ok=true,scan=doc_text_with_integer(state.scan,index,result.value)}
+fn doc_computed_pack_text(borrow raw:Arr u8 _,start:i64,end:i64,borrow plan:DocComputedPlan) -> DocComputedPacked
+  = let extra=len(plan.fields) in
+    if !plan.text || end-start>16777216-plan.growth then DocComputedPacked {status= -1,value=doc_value_null()} else
+    let scan=doc_text_scan(raw,start,end,extra) in
+    if scan.count<0 || doc_text_duplicate(raw,scan) then DocComputedPacked {status= -1,value=doc_value_null()} else
+    let built=loop(i=0,state=DocComputedText {ok=true,scan=scan}) while state.ok && i<extra
+      next(i+1,check i>=0 && i<len(plan.fields) in doc_computed_text_step(state,raw,plan,plan.fields[i],i)) yield state in
+    if !built.ok then DocComputedPacked {status= -1,value=doc_value_null()} else
+    DocComputedPacked {status=0,value=doc_text_pack(raw,built.scan,plan.names)}
+fn doc_computed_checked_pack(borrow row:Json,borrow plan:DocComputedPlan) -> DocComputedPacked
+  = let direct=doc_computed_pack_scalars(row,plan) in if direct.status!= -1 then direct else
+    let valid=doc_validate(row,0) in if row.kind!=6 || valid!=0 then DocComputedPacked {status=if valid!=0 then valid else 22,value=doc_value_null()} else
+    if len(row.raw)>16777216 then DocComputedPacked {status=27,value=doc_value_null()} else doc_computed_pack(row,plan)

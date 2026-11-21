@@ -1,0 +1,22 @@
+import "../../src/document/session.neo"
+effect(fs,env,process,unsafe) fn main() -> unit
+  = let source=fs_read(cli_arg(2).value) in let commands=json_array_values(json_parse(source.value).value) in
+    let final=loop(i=0,db=document_open(cli_arg(1).value,document_options() with {history=7})) while i<len(commands) next(i+1,
+      check i>=0 && i<len(commands) in let before=db.snapshot.state in let staged=document_apply(document_begin(document_view(db)),commands[i],db.options,0) in
+      let tx=document_refresh(staged,db.options) in
+      let dense=document_changes(before.records,tx.records,before.read.positions,if tx.positions_valid then tx.positions else document_primary_positions(tx.records),before.revision+1) in
+      let sparse=if tx.status==0 && tx.prefix_preserved then document_dirty_changes(before.records,tx.records,tx.dirty,before.revision+1) else dense in
+      check tx.status!=0 || str_equal(doc_list(document_events_json(sparse)).raw,doc_list(document_events_json(dense)).raw) in
+      let sequence=before.revision+1 in let floor=if sequence>db.options.history then sequence-db.options.history else 0 in
+      let delta=document_catalog_events(before.catalog,tx.catalog,dense,sequence) in
+      let original=document_history(document_history_array(before.events),delta,floor) in
+      let combined=document_commit_history(before,tx,if tx.positions_valid then tx.positions else document_primary_positions(tx.records),sequence,floor) in
+      check str_equal(doc_list(document_events_json(original)).raw,doc_list(document_events_json(document_history_array(document_history_extend(before.events,combined.delta,floor)))).raw) in
+      check document_history_len(document_history_extend(before.events,combined.delta,floor))==len(original) && document_history_bytes(document_history_extend(before.events,combined.delta,floor))==(sum(i in 0..len(original)) document_event_bytes(original[i])) in
+      let empty=before with {revision=sequence,catalog=tx.catalog,floor=floor} in
+      check str_equal(document_binary_encode(empty,delta,false),document_binary_encode(empty,combined.delta,false)) in
+      let next_db=document_commit(db,tx) in
+      check next_db.snapshot.state.record_bytes==document_records_bytes(next_db.snapshot.state.records) in
+      let changed=if next_db.status!=0 then doc_array() else document_watch(next_db.snapshot,before.revision,9223372036854775807,"orders",doc_object(),doc_object(),10000).value in
+      let shown=print_out(concat("{\"status\":",int_text(next_db.status),",\"prefix\":",if tx.prefix_preserved then "true" else "false",",\"dirty\":",int_text(bitset_len(tx.dirty)),",\"events\":",changed.raw,"}\n")) in next_db) yield db in
+    let closed=document_close(final) in noop()

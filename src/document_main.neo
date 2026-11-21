@@ -1,0 +1,232 @@
+import "document/session.neo"
+import "document/watch.neo"
+import "std:time"
+
+effect(fs) fn document_cli_show(status:i64,borrow raw:Arr u8 _,timed:bool,elapsed:i64) -> unit
+  = let prefix=if status==0 then "{\"status\":0,\"value\":" else if status==404 then "{\"status\":404,\"value\":" else concat("{\"status\":",int_text(status),",\"value\":") in
+    let suffix=if timed then concat(",\"elapsed_ns\":",int_text(elapsed),"}\n") else "}\n" in
+    let written=file_write_parts(1,arr(i in 0..3) if i==0 then prefix else if i==1 then raw else suffix) in noop()
+effect(fs,time,process,unsafe) fn document_cli_watch(borrow db:DocumentDB,borrow command:Json,borrow filter:Json,
+    limit:i64,timed:bool,started:i64) -> unit
+  = let after=document_integer(command,"after",0) in
+    let ordinal=document_integer(command,"ordinal",9223372036854775807) in
+    let status=document_watch_status(db.snapshot,after,ordinal,filter,limit) in
+    if status!=0 then document_cli_show(status,"null",timed,if timed then rt_clock_ns()-started else 0) else
+    let collection=json_view_text(json_get_view(command,"collection")).value in
+    let events=db.snapshot.state.events in
+    let cursor=document_watch_cursor(events,after,ordinal,limit) in
+    let fits=document_watch_cursor_fits(events,collection,cursor) in
+    let encoder=document_event_encoder(events,after,ordinal,collection) in
+    let elapsed=if timed then rt_clock_ns()-started else 0 in
+    if !fits then document_cli_show(22,"null",timed,elapsed) else
+    let header=print_out("{\"status\":0,\"value\":[") in
+    if !header.ok then process_exit(2) else
+    let elapsed=loop(state=DocumentCLIWatch {cursor=cursor,elapsed=elapsed,emitted=false})
+      while state.cursor.at<events.count && state.cursor.left>0 next(document_cli_watch_batch(db,encoder,collection,state,timed)) yield state.elapsed in
+    let end=print_out(if timed then concat("],\"elapsed_ns\":",int_text(elapsed),"}\n") else "]}\n") in
+    if end.ok then noop() else process_exit(2)
+type DocumentCLIWatch = {cursor:DocumentWatchCursor,elapsed:i64,emitted:bool}
+effect(fs,time,process,unsafe) fn document_cli_watch_batch(borrow db:DocumentDB,borrow encoder:DocumentEventEncoder,
+    borrow collection:Arr u8 _,move state:DocumentCLIWatch,timed:bool) -> DocumentCLIWatch
+  = let started=if timed then rt_clock_ns() else 0 in
+    let batch=document_watch_cursor_next(db,encoder,collection,state.cursor) in
+    let elapsed=state.elapsed+(if timed then rt_clock_ns()-started else 0) in
+    let raw=batch.result.value.raw in
+    let has_events=batch.result.value.count>0 in
+    let written=if !batch.result.ok then process_exit(2) else if !has_events then noop() else
+      let part=byte_slice(raw,1,len(raw)-1) in
+      let output=file_write_parts(1,arr(i in 0..2) if i==0 then (if state.emitted then "," else "") else part) in
+      if output.ok then noop() else process_exit(2) in
+    DocumentCLIWatch {cursor=batch.cursor,elapsed=elapsed,emitted=state.emitted || has_events}
+type DocumentCLIGet = {valid:bool,collection:Arr u8 _,key:Arr u8 _,timed:bool}
+type DocumentCLIString = {start:i64,end:i64,following:i64}
+fn document_cli_member(borrow raw:Arr u8 _,at:i64,borrow name:Arr u8 _) -> i64
+  = let begin=json_space(raw,at) in let end=begin+len(name)+2 in
+    if str_byte(raw,begin)!=34 || str_byte(raw,end-1)!=34 || !json_key_equal(raw,begin,end,name) then -1 else
+    let colon=json_space(raw,end) in if str_byte(raw,colon)!=58 then -1 else json_space(raw,colon+1)
+fn document_cli_string(borrow raw:Arr u8 _,at:i64,borrow name:Arr u8 _) -> DocumentCLIString
+  = let quote=document_cli_member(raw,at,name) in
+    if quote<0 || str_byte(raw,quote)!=34 then DocumentCLIString {start=0,end=0,following= -1} else
+    let start=quote+1 in let end=json_plain_end(raw,start) in
+    if str_byte(raw,end)!=34 then DocumentCLIString {start=0,end=0,following= -1} else
+    DocumentCLIString {start=start,end=end,following=json_space(raw,end+1)}
+; Plain point reads can be decoded directly from the validated command span.
+; Other envelopes still get the normal JSON member index and last-key rules.
+fn document_cli_get(borrow command:JsonView) -> DocumentCLIGet
+  = let empty=DocumentCLIGet {valid=false,collection="",key="",timed=false} in
+    if command.kind!=6 then empty else let raw=command.raw in
+    let op=document_cli_string(raw,1,"op") in
+    if op.end-op.start!=3 || !json_key_equal(raw,op.start-1,op.end+1,"get") || str_byte(raw,op.following)!=44 then empty else
+    let collection=document_cli_string(raw,op.following+1,"collection") in
+    if collection.following<0 || str_byte(raw,collection.following)!=44 then empty else
+    let key=document_cli_string(raw,collection.following+1,"key") in
+    if key.following<0 then empty else
+    let extra=str_byte(raw,key.following)==44 in
+    let benchmark=if extra then document_cli_member(raw,key.following+1,"benchmark") else -1 in
+    let flag=if benchmark<0 then 0 else str_byte(raw,benchmark) in
+    let close=if flag==116 then json_space(raw,benchmark+4) else if flag==102 then json_space(raw,benchmark+5) else key.following in
+    if (extra && flag!=116 && flag!=102) || str_byte(raw,close)!=125 then empty else
+    DocumentCLIGet {valid=true,collection=byte_slice(raw,collection.start,collection.end),
+      key=byte_slice(raw,key.start,key.end),timed=flag==116}
+type DocumentCLIHint = {collection:Arr u8 _,hash:i64}
+type DocumentCLIState = {session:DocumentSession,hint:DocumentCLIHint}
+fn document_cli_no_hint() -> DocumentCLIHint = DocumentCLIHint {collection="",hash=0}
+; Borrow the snapshot and reuse collection resolution between successful
+; point reads. A miss or a command that can change the snapshot clears it.
+effect(fs,time,unsafe) fn document_cli_point(borrow snapshot:DocumentSnapshot,borrow collection:Arr u8 _,borrow key:Arr u8 _,
+    borrow hint:DocumentCLIHint,timed:bool,begin:i64) -> DocumentCLIHint
+  = let started=if timed && begin==0 then rt_clock_ns() else begin in
+    let known=len(hint.collection)>0 && str_equal(hint.collection,collection) in
+    if !known && !document_primary_may_contain(snapshot.state.read.primary_filter,key) then
+      let elapsed=if timed then rt_clock_ns()-started else 0 in
+      let output=document_cli_show(404,"null",timed,elapsed) in document_cli_no_hint()
+    else
+    let result=if known then document_get_known_collection_bytes(snapshot,collection,key,hint.hash)
+      else document_get_possible_bytes(snapshot,collection,key) in
+    let elapsed=if timed then rt_clock_ns()-started else 0 in
+    let output=document_cli_show(result.status,result.raw,timed,elapsed) in
+    if result.status!=0 then document_cli_no_hint() else if known then hint else
+      DocumentCLIHint {collection=collection,hash=document_positions_collection_hash(collection)}
+effect(fs,time,process,unsafe) fn document_cli_step(move state:DocumentCLIState,borrow view:JsonView) -> DocumentCLIState
+  = let direct=document_cli_get(view) in
+    if direct.valid && document_state_complete(state.session.db.snapshot.state) then
+      let hint=document_cli_point(state.session.db.snapshot,direct.collection,direct.key,state.hint,direct.timed,0) in
+      state with {hint=hint}
+    else document_cli_command(state,json_view_json(view))
+effect(fs,time,process,unsafe) fn document_cli_command(move state:DocumentCLIState,command:Json) -> DocumentCLIState
+  = let timed=document_bool(command,"benchmark") in
+    let started=if timed then rt_clock_ns() else 0 in
+    let op=json_view_text(json_get_view(command,"op")).value in
+    if str_equal(op,"get") && document_state_complete(state.session.db.snapshot.state) &&
+      !json_get_atom(command,"snapshot").present && !json_get_atom(command,"transaction").present then
+      let collection=json_view_text(json_get_view(command,"collection")).value in
+      let key=json_view_text(json_get_view(command,"key")).value in
+      let hint=document_cli_point(state.session.db.snapshot,collection,key,state.hint,timed,started) in
+      state with {hint=hint}
+    else
+      let limit=if str_equal(op,"watch") then document_integer(command,"limit",1000) else 0 in
+      let filter=if limit>4096 then document_default(command,"filter",doc_object()) else json_none().value in
+      if limit>4096 && filter.count==0 && document_default(command,"project",doc_object()).count==0 &&
+        !json_get_atom(command,"snapshot").present then
+        let session=state.session in
+        let complete=document_state_complete(session.db.snapshot.state) in
+        let session=if complete then session else
+          let loaded=document_materialize(session.db) in session with {db=loaded,point_file="",point_reads=0} in
+        let output=if !complete && session.db.poison!=0 then document_cli_show(session.db.poison,"null",timed,if timed then rt_clock_ns()-started else 0)
+          else document_cli_watch(session.db,command,filter,limit,timed,started) in
+        DocumentCLIState {session=session,hint=document_cli_no_hint()}
+      else
+      let step=document_session_command(state.session,command) in let elapsed=if timed then rt_clock_ns()-started else 0 in
+      let raw=if step.result.value.kind==0 then "null" else step.result.value.raw in
+      let output=document_cli_show(step.result.status,raw,timed,elapsed) in
+      DocumentCLIState {session=step.session,hint=document_cli_no_hint()}
+effect(fs,process) fn document_cli_fail(message:Arr u8 _) -> unit
+  = let shown=print_error(concat("zetadb: ",message,"\n")) in process_exit(2)
+; Read regular files directly into managed storage. Keep the stream path
+; for inputs without a file size and check the tail if a file grew.
+effect(fs,unsafe) fn document_cli_read(borrow path:Arr u8 _,limit:i64) -> BytesResult
+  = let opened=file_open(path,0) in
+    if !opened.ok then bytes_error(opened.error.code,opened.error.message,0) else
+    let fd=opened.value in let size=rt_file_size(fd) in
+    let result=if size>limit then bytes_error(27,"file exceeds size limit",0) else
+      if size<=0 then file_read(fd,if limit<67108864 then limit else 67108864) else
+      let positioned=file_seek(fd,0) in
+      if !positioned.ok then bytes_error(positioned.error.code,positioned.error.message,0) else
+      let head=document_read_bytes(fd,size) in
+      if !head.ok || len(head.value)<size then head else
+      let remaining=limit-size in let tail=file_read(fd,if remaining<67108864 then remaining else 67108864) in
+      if !tail.ok then tail else if len(tail.value)==0 then head else bytes_ok(concat(head.value,tail.value)) in
+    let closed=file_close(fd) in result
+
+type DocumentCLISpan = {start:i64,end:i64}
+type DocumentCLIInput = {status:i64,fd:i64,commands:Json,spans:Vec<DocumentCLISpan>}
+private fn document_cli_span(borrow raw:Arr u8 _,at:i64) -> DocumentCLISpan
+  = DocumentCLISpan {start=at,end=json_skip(raw,at)}
+private fn document_cli_spans(borrow raw:Arr u8 _) -> Vec<DocumentCLISpan>
+  = loop(span=document_cli_span(raw,json_space(raw,1)),out=vec_empty::<DocumentCLISpan>())
+    while span.start<len(raw) && str_byte(raw,span.start)!=93 next(
+      let end=json_space(raw,span.end) in document_cli_span(raw,if str_byte(raw,end)==44 then json_space(raw,end+1) else end),
+      vec_push(out,span)) yield out
+
+; Validate the complete command array before any write. Large scripts use an
+; unlinked copy so rereads see the same bytes even if the source changes.
+private effect(fs,process,unsafe) fn document_cli_input(borrow path:Arr u8 _,borrow directory:Arr u8 _,limit:i64) -> DocumentCLIInput
+  = let source=document_cli_read(path,limit) in let parsed=json_parse(source.value) in
+    let commands=parsed.value in let valid=source.ok && parsed.ok && commands.kind==5 in
+    let buffered=DocumentCLIInput {status=if valid then 0 else 22,fd= -1,commands=commands,spans=vec_empty::<DocumentCLISpan>()} in
+    if !valid || len(commands.raw)<=8388608 then buffered else
+    let entropy=random_bytes(16) in if !entropy.ok then buffered else
+    let name=concat(directory,"/.commands-",document_hex(entropy.value),"\0") in
+    let fd=rt_open(data(name),rt_open_exclusive()) in
+    if fd<0 then buffered else
+    let removed=rt_unlink(data(name)) in
+    let written=if removed<0 then int_error(5,"could not unlink command scratch file",0) else file_write(fd,commands.raw) in
+    if !written.ok then let closed=file_close(fd) in buffered else
+    DocumentCLIInput {status=0,fd=fd,commands=json_none().value,spans=document_cli_spans(commands.raw)}
+
+type DocumentCLIPrepared = {command:Json,staged:Option<DocumentTx>,timed:bool,started:i64}
+private effect(fs,time,process,unsafe) fn document_cli_prepare_span(borrow db:DocumentDB,fd:i64,span:DocumentCLISpan) -> DocumentCLIPrepared
+  = let seek=rt_seek(fd,span.start) in
+    let bytes=if seek!=span.start then bytes_error(5,"command seek failed",0) else document_read_bytes(fd,span.end-span.start) in
+    let parsed=json_parse(bytes.value) in
+    if !bytes.ok || !parsed.ok then
+      let failed=document_cli_fail("cannot read command scratch file") in
+      DocumentCLIPrepared {command=json_none().value,staged=None::<DocumentTx>(),timed=false,started=0} else
+    let command=parsed.value in
+    if len(command.raw)<=8388608 || len(db.snapshot.state.indexes)>0 || !document_state_complete(db.snapshot.state) ||
+       !str_equal(doc_text(doc_field(command,"op")),"batch") then
+      DocumentCLIPrepared {command=command,staged=None::<DocumentTx>(),timed=false,started=0} else
+    ; Staging can retain packed values and small owned keys. Drop the input
+    ; span before the commit allocates its event delta and writes the journal.
+    let timed=document_bool(command,"benchmark") in let started=if timed then rt_clock_ns() else 0 in
+    let staged=document_apply(document_begin(db.snapshot),command,db.options,0) in
+    DocumentCLIPrepared {command=json_none().value,staged=Some::<DocumentTx>(staged),timed=timed,started=started}
+
+private effect(fs,time,process,unsafe) fn document_cli_spooled_step(move state:DocumentCLIState,fd:i64,span:DocumentCLISpan) -> DocumentCLIState
+  = let prepared=document_cli_prepare_span(state.session.db,fd,span) in
+    match prepared.staged {
+      None=>document_cli_step(state,json_view(prepared.command)),
+      Some(tx)=>let db=document_commit(state.session.db,tx) in
+        let elapsed=if prepared.timed then rt_clock_ns()-prepared.started else 0 in
+        let output=document_cli_show(db.status,int_text(db.snapshot.state.revision),prepared.timed,elapsed) in
+        DocumentCLIState {session=state.session with {db=db},hint=document_cli_no_hint()}
+    }
+
+; A batch is indexed in the pass that finds its end, instead of being skipped
+; first and walked again. Other commands keep the view, which a point read
+; answers without an index.
+type DocumentCLIRun = {state:DocumentCLIState,cursor:JsonTokens}
+private fn document_cli_batch_ahead(borrow raw:Arr u8 _,start:i64) -> bool
+  = let name=json_space(raw,start+1) in let colon=json_space(raw,name+4) in let value=json_space(raw,colon+1) in
+    str_byte(raw,start)==123 && bytes_match_at(raw,name,"\"op\"") && str_byte(raw,colon)==58 && bytes_match_at(raw,value,"\"batch\"")
+private effect(fs,time,process,unsafe) fn document_cli_run_next(move run:DocumentCLIRun) -> DocumentCLIRun
+  = let cursor=run.cursor in
+    if cursor.kind==6 && document_cli_batch_ahead(cursor.raw,cursor.start) then
+      let taken=json_tokens_take_json(cursor) in DocumentCLIRun {state=document_cli_command(run.state,taken.value),cursor=taken.cursor} else
+    let taken=json_tokens_take(cursor) in DocumentCLIRun {state=document_cli_step(run.state,taken.value),cursor=taken.cursor}
+private effect(fs,time,process,unsafe) fn document_cli_run_input(move state:DocumentCLIState,move input:DocumentCLIInput) -> DocumentCLIState
+  = if input.fd<0 then loop(run=DocumentCLIRun {state=state,cursor=json_tokens_next(json_tokens(input.commands))})
+      while run.cursor.present && run.cursor.kind!= -5 next(document_cli_run_next(run)) yield run.state else
+    let fd=input.fd in let spans=input.spans in
+    let out=loop(i=0,out=state) while i<vec_len(spans) next(i+1,
+      match vec_get(spans,i) {
+        None=>out,
+        Some(span)=>document_cli_spooled_step(out,fd,span)
+      }) yield out in
+    let closed=file_close(fd) in out
+
+effect(fs,time,env,process,unsafe) fn main() -> unit
+  = let path=cli_arg(1) in let input=cli_arg(2) in
+    if !path.present || !input.present then document_cli_fail("usage: DIRECTORY COMMANDS.json") else
+    if str_equal(path.value,"restore") then
+      let destination=cli_arg(3) in if !destination.present then document_cli_fail("usage: restore SOURCE DESTINATION") else
+      let status=document_restore(input.value,destination.value,document_options()) in
+      let output=print_out(concat(document_response_bytes(DocResult { status=status,value=json_value_null() }),"\n")) in
+      if status!=0 then process_exit(2) else noop() else
+    let opened=document_open_lazy(path.value,document_options()) in
+    if opened.status!=0 then let closed=document_close(opened) in document_cli_fail(concat("open failed: ",int_text(opened.status))) else
+    let commands=document_cli_input(input.value,path.value,16777216) in
+    if commands.status!=0 then let closed=document_close(opened) in document_cli_fail("invalid command array") else
+    let initial=DocumentCLIState {session=document_session(opened),hint=document_cli_no_hint()} in
+    let final=document_cli_run_input(initial,commands) in
+    let closed=document_close_handles(final.session.db) in if closed!=0 then document_cli_fail(concat("close failed: ",int_text(closed))) else process_exit(0)

@@ -1,0 +1,25 @@
+import "cli.neo"
+
+effect(fs,process) fn kv_cli_fail(message: Arr u8 n) -> unit
+  = let shown = print_error(concat("zetadb-kv: ",message,"\n")) in process_exit(2)
+
+effect(fs,env,process,time,unsafe) fn main() -> unit
+  = let path = cli_arg(1) in let command = cli_arg(2) in let input = cli_arg(3) in
+    if !path.present || !command.present || !input.present then kv_cli_fail("usage: DIRECTORY script COMMANDS.json | DIRECTORY put KEY VALUE | DIRECTORY get KEY | DIRECTORY delete KEY") else
+    let opened = kv_open(path.value,true) in
+    if opened.status != 0 then kv_cli_fail(concat("open failed: ",int_text(opened.status))) else
+      let status = if str_equal(command.value,"script") then
+        let source = fs_read(input.value) in let parsed = json_parse(source.value) in
+        if !source.ok || !parsed.ok || parsed.value.kind != 5 then 22 else
+          loop(i = 0, result = 0) while result == 0 && i < json_array_len(parsed.value)
+            next(i + 1, let output = kv_cli_command(opened.db,json_array_get(parsed.value,i).value) in
+                 let shown = print_out(concat(output,"\n")) in if shown.ok then 0 else 5) yield result
+      else if str_equal(command.value,"get") then
+        let result = kv_get(opened.db,input.value) in if result.status != 0 then result.status else if !result.found then 2 else
+          let shown = print_out(concat(result.value,"\n")) in if shown.ok then 0 else 5
+      else if str_equal(command.value,"put") || str_equal(command.value,"delete") then
+        let value = cli_arg(4) in if str_equal(command.value,"put") && !value.present then 22 else
+          let batch = kv_batch() in let added = if str_equal(command.value,"put") then kv_put(batch,input.value,value.value) else kv_delete(batch,input.value) in
+          if added != 0 then let aborted = kv_abort(batch) in added else kv_commit(opened.db,batch)
+      else 22 in
+      let closed = kv_close(opened.db) in if status != 0 || closed != 0 then kv_cli_fail(concat("operation failed: ",int_text(if status != 0 then status else closed))) else noop()

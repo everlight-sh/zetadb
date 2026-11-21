@@ -1,0 +1,13 @@
+import "../../src/document/computed.neo"
+import "std:io"
+effect(fs,env) fn main() -> unit
+  = let path=cli_arg(1) in let source=fs_read(path.value) in let cases=json_array_values(json_parse(source.value).value) in
+    let ran=loop(i=0,done=0) while i<len(cases) next(i+1,check i>=0 && i<len(cases) in
+      let row=doc_field(cases[i],"row") in let schema=doc_field(cases[i],"schema") in
+      let original=doc_computed(row,schema) in let plan=doc_computed_prepare(schema) in let prepared=doc_computed_apply(row,plan) in
+      let packed=doc_computed_pack(row,plan) in
+      let checked=doc_computed_checked_pack(row,plan) in check checked.status==packed.status && (packed.status!=0 || str_equal(checked.value.raw,packed.value.raw)) in
+      check packed.status==prepared.status && (prepared.status!=0 || str_equal(packed.value.raw,doc_value_pack(prepared.value).raw)) in
+      let response=json_value_object(arr(j in 0..4) if j==0 then "oldStatus" else if j==1 then "status" else if j==2 then "old" else "value",
+        arr(j in 0..4) if j==0 then json_value_int(original.status) else if j==1 then json_value_int(prepared.status) else if j==2 then original.value else prepared.value).value in
+      let written=print_out(concat(response.raw,"\n")) in done+1) yield done in noop()

@@ -1,0 +1,146 @@
+[
+  {
+    "rows": 1000,
+    "engine": "native",
+    "whole_ms": 12.198064,
+    "reopen_ms": 2.030825,
+    "phases_ms": {
+      "create_collection": 0.311671,
+      "define_fields": 0.146301,
+      "ingest": 3.186469,
+      "create_computed": 0.757612,
+      "source_aggregate": 0.054,
+      "maintained_aggregate": 0.00635,
+      "replace_10_percent": 0.877182,
+      "updated_maintained_aggregate": 0.00791,
+      "watch": 1.176693,
+      "checkpoint": 0.805033
+    }
+  },
+  {
+    "rows": 1000,
+    "engine": "sqlite",
+    "whole_ms": 23.888367,
+    "reopen_ms": 7.122901,
+    "phases_ms": {
+      "create_collection": 2.418927,
+      "define_fields": 0.540692,
+      "ingest": 5.482935,
+      "create_computed": 1.612634,
+      "source_aggregate": 0.930523,
+      "maintained_aggregate": 0.03266,
+      "replace_10_percent": 1.307924,
+      "updated_maintained_aggregate": 0.03362,
+      "watch": 3.098829,
+      "checkpoint": 0.998333
+    }
+  },
+  {
+    "rows": 1000,
+    "engine": "postgres",
+    "whole_ms": 74.244266,
+    "reopen_ms": 12.521055,
+    "phases_ms": {
+      "create_collection": 7.084149,
+      "define_fields": 3.070759,
+      "ingest": 11.830792,
+      "create_computed": 2.593758,
+      "source_aggregate": 0.494651,
+      "maintained_aggregate": 0.21032,
+      "replace_10_percent": 2.029516,
+      "updated_maintained_aggregate": 0.06196,
+      "watch": 3.182978,
+      "checkpoint": 29.309351
+    }
+  },
+  {
+    "rows": 1000,
+    "engine": "mongo",
+    "whole_ms": 140.518398,
+    "reopen_ms": 9.281746,
+    "phases_ms": {
+      "create_collection": 6.178018,
+      "define_fields": 0.0002,
+      "ingest": 78.251027,
+      "create_computed": 5.945596,
+      "source_aggregate": 1.086872,
+      "maintained_aggregate": 0.309981,
+      "replace_10_percent": 12.461934,
+      "updated_maintained_aggregate": 0.342222,
+      "watch": 13.203867,
+      "checkpoint": 12.134644
+    }
+  },
+  {
+    "rows": 10000,
+    "engine": "native",
+    "whole_ms": 65.004109,
+    "reopen_ms": 2.959219,
+    "phases_ms": {
+      "create_collection": 0.37888,
+      "define_fields": 0.17257,
+      "ingest": 26.626534,
+      "create_computed": 3.049349,
+      "source_aggregate": 0.066649,
+      "maintained_aggregate": 0.00657,
+      "replace_10_percent": 3.853211,
+      "updated_maintained_aggregate": 0.01006,
+      "watch": 10.169227,
+      "checkpoint": 3.70023
+    }
+  },
+  {
+    "rows": 10000,
+    "engine": "sqlite",
+    "whole_ms": 113.491734,
+    "reopen_ms": 14.1175,
+    "phases_ms": {
+      "create_collection": 2.720327,
+      "define_fields": 0.519441,
+      "ingest": 50.107147,
+      "create_computed": 6.874459,
+      "source_aggregate": 6.175498,
+      "maintained_aggregate": 0.03768,
+      "replace_10_percent": 7.167649,
+      "updated_maintained_aggregate": 0.05464,
+      "watch": 26.018082,
+      "checkpoint": 4.063721
+    }
+  },
+  {
+    "rows": 10000,
+    "engine": "postgres",
+    "whole_ms": 248.104536,
+    "reopen_ms": 17.045457,
+    "phases_ms": {
+      "create_collection": 8.890315,
+      "define_fields": 3.707379,
+      "ingest": 130.1176,
+      "create_computed": 5.707766,
+      "source_aggregate": 3.014188,
+      "maintained_aggregate": 0.313101,
+      "replace_10_percent": 13.651958,
+      "updated_maintained_aggregate": 0.11262,
+      "watch": 29.202211,
+      "checkpoint": 33.168781
+    }
+  },
+  {
+    "rows": 10000,
+    "engine": "mongo",
+    "whole_ms": 1077.071823,
+    "reopen_ms": 13.326677,
+    "phases_ms": {
+      "create_collection": 6.278207,
+      "define_fields": 0.0002,
+      "ingest": 785.7113,
+      "create_computed": 12.912066,
+      "source_aggregate": 3.810621,
+      "maintained_aggregate": 0.407991,
+      "replace_10_percent": 80.963204,
+      "updated_maintained_aggregate": 0.393511,
+      "watch": 122.601578,
+      "checkpoint": 29.555762
+    }
+  }
+]

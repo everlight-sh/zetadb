@@ -1,0 +1,12 @@
+import "../../src/aggregate.neo"
+effect(fs,env,unsafe) fn main() -> i64
+  = let path = env_get("ZETADB_DIR") in let opened = kv_open(path.value,true) in
+    if opened.status != 0 then 1 else
+    let p = kv_memory(14) in let name = store_u8(p,0,u8(1)) in let x = store_u8(p,1,u8(120)) in let kind = store_u8(p,2,u8(3)) in
+    let value = store_i64(p,3,42) in let count = store_u8(p,13,u8(1)) in
+    let batch = kv_batch() in let staged = kv_put(batch,"key",view(p,14)) in let freed = kv_memory_free(p,14) in let committed = kv_commit(opened.db,batch) in
+    let result = kv_aggregate_i64(opened.db,KvAggregatePlan { group = "", value = "x", filter = "", minimum = 0, max_groups = 8 }) in
+    let closed = kv_close(opened.db) in
+    if result.status != 0 || result.count != 1 then let freed = kv_aggregate_release(result) in 1 else
+    let row = kv_aggregate_row(result,0) in let freed = kv_aggregate_release(result) in
+    if staged == 0 && committed == 0 && closed == 0 && row.null_id && row.count == 1 && row.numeric_count == 1 && row.total == 42 && row.minimum == 42 && row.maximum == 42 && row.average == 42.0 then 0 else 1

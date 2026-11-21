@@ -1,0 +1,351 @@
+import "value.neo"
+import "packed.neo"
+import "std:hashmap"
+
+; Immutable execution: a query never borrows a live KV mapping.
+type DocRows = { status:i64, rows:Arr Json _ }
+fn doc_rows(rows:Arr Json _) -> DocRows = DocRows { status=0,rows=rows }
+fn doc_rows_error(status:i64) -> DocRows = DocRows { status=status,rows=arr(i in 0..0) json_value_null() }
+fn doc_filter(rows:Arr Json n,filter:Json) -> DocRows
+  = let checked=doc_validate_filter(filter,0) in
+    if checked!=0 then doc_rows_error(checked) else
+    loop(i=0,out=vec_empty::<Json>(),status=0) while status==0 && i<n
+      next(i+1,check i>=0 && i<n in let result=doc_match(rows[i],filter,0) in
+        if result.status==0 && json_bool(result.value).value then vec_push(out,rows[i]) else out,
+        check i>=0 && i<n in doc_match(rows[i],filter,0).status)
+      yield if status!=0 then doc_rows_error(status) else doc_rows(doc_vec(out))
+fn doc_project(row:Json,plan:Json) -> DocResult
+  = if plan.kind!=6 then doc_error(22) else
+    let fields=json_object_keys(plan) in
+    let include=loop(i=0,yes=false) while i<len(fields) next(i+1,check i>=0 && i<len(fields) in
+      let v=doc_field(plan,fields[i]) in yes || (!str_equal(v.raw,"0") && !str_equal(v.raw,"false"))) yield yes in
+    loop(i=0,result=doc_ok(if include then doc_object() else row)) while result.status==0 && i<len(fields)
+      next(i+1,check i>=0 && i<len(fields) in let key=fields[i] in let spec=doc_field(plan,key) in
+        if str_equal(spec.raw,"0") || str_equal(spec.raw,"false") then
+          if include && !str_equal(key,"_id") then doc_error(22) else doc_ok(doc_remove(result.value,key))
+        else if str_equal(spec.raw,"1") || str_equal(spec.raw,"true") then
+          let value=doc_path(row,key) in doc_ok(if value.kind==0 then result.value else doc_set(result.value,key,value))
+        else let value=doc_expression(row,spec,0) in if value.status!=0 then value else doc_ok(doc_set(result.value,key,value.value))) yield result
+fn doc_project_rows(rows:Arr Json n,plan:Json) -> DocRows
+  = loop(i=0,out=vec_empty::<Json>(),status=0) while status==0 && i<n
+      next(i+1,check i>=0 && i<n in let r=doc_project(rows[i],plan) in if r.status!=0 then out else vec_push(out,r.value),
+        check i>=0 && i<n in doc_project(rows[i],plan).status)
+      yield if status!=0 then doc_rows_error(status) else doc_rows(doc_vec(out))
+type DocSortField = {path:Arr u8 _,direction:i64}
+fn doc_sort_compare_prepared(a:Json,b:Json,borrow fields:Arr DocSortField n) -> i64
+  = let order=loop(i=0,result=0) while result==0 && i<n
+      next(i+1,check i>=0 && i<n in doc_compare(doc_path(a,fields[i].path),doc_path(b,fields[i].path))*fields[i].direction) yield result in
+    if order!=0 then order else doc_compare_bytes(a.raw,b.raw)
+type DocSortState = {rows:Arr Json _,at:i64,done:bool}
+fn doc_sort_heap_step(move state:DocSortState,limit:i64,original:Json,borrow fields:Arr DocSortField _) -> DocSortState
+  = let at=state.at in let n=len(state.rows) in let left=at*2+1 in let right=left+1 in
+    check at>=0 && at<n && left>=0 && left<n in
+    let child=if right<limit then (check right>=0 && right<n in if doc_sort_compare_prepared(state.rows[left],state.rows[right],fields)<0 then right else left) else left in
+    check child>=0 && child<n in
+    if doc_sort_compare_prepared(original,state.rows[child],fields)>=0 then state with {done=true} else
+      DocSortState {rows=set(state.rows,at,state.rows[child]),at=child,done=false}
+fn doc_sort_down_prepared(move rows:Arr Json n,limit:i64,root:i64,borrow fields:Arr DocSortField _) -> Arr Json _
+  = if root<0 || root>=limit || limit>n then rows else check root>=0 && root<n in
+    let original=rows[root] in
+    let state=loop(state=DocSortState {rows=rows,at=root,done=false}) while !state.done && state.at*2+1<limit
+      next(doc_sort_heap_step(state,limit,original,fields)) yield state in
+    let at=state.at in check at>=0 && at<len(state.rows) in set(state.rows,at,original)
+fn doc_sort(rows:Arr Json n,plan:Json) -> DocRows
+  = let names=json_object_keys(plan) in let valid=plan.kind==6 && loop(i=0,ok=true) while ok && i<len(names)
+      next(i+1,check i>=0 && i<len(names) in let direction=json_int(doc_field(plan,names[i])) in direction.ok && (direction.value==1 || direction.value== -1)) yield ok in
+    if !valid then doc_rows_error(22) else
+    let fields=arr(i in 0..len(names)) check i>=0 && i<len(names) in DocSortField {path=names[i],direction=json_int(doc_field(plan,names[i])).value} in
+    let heap=loop(i=n/2,out=rows) while i>0 next(i-1,doc_sort_down_prepared(out,n,i-1,fields)) yield out in
+    doc_rows(loop(left=n,out=heap) while left>1 next(left-1,
+      check left>1 && left<=len(out) in let value=out[0] in let changed=set(set(out,0,out[left-1]),left-1,value) in doc_sort_down_prepared(changed,left-1,0,fields)) yield out)
+
+type DocWide = { high:i64,low:i64 }
+fn doc_wide_add(total:DocWide,value:i64) -> DocWide
+  = let low=wrapping_add(total.low,value) in
+    let carry=if bit_xor(low,-9223372036854775808)<bit_xor(total.low,-9223372036854775808) then 1 else 0 in
+    DocWide { high=wrapping_add(total.high,(if value<0 then -1 else 0)+carry),low=low }
+fn doc_wide_result(value:DocWide) -> DocResult
+  = if (value.high==0 && value.low>=0) || (value.high== -1 && value.low<0) then doc_ok(json_value_int(value.low)) else doc_error(34)
+fn doc_metric(borrow rows:Arr Json n,group:Json,id:Json,borrow op:Arr u8 _,expression:Json) -> DocResult
+  = let count_all=str_equal(op,"$count") in let count_nonnull=str_equal(op,"$countNonNull") in
+    if !count_all && !count_nonnull && !str_equal(op,"$sum") && !str_equal(op,"$avg") && !str_equal(op,"$min") && !str_equal(op,"$max") && !str_equal(op,"$first") && !str_equal(op,"$last") then doc_error(22) else
+    loop(i=0,total=DocWide { high=0,low=0 },floating=0.0,has_float=false,count=0,chosen=json_none().value,status=0) while status==0 && i<n
+      next(i+1,
+        check i>=0 && i<n in let g=doc_expression(rows[i],group,0) in let v=if count_all then doc_ok(json_value_int(1)) else doc_expression(rows[i],expression,0) in let x=json_int(v.value) in
+        if doc_equal(g.value,id) && x.ok && (str_equal(op,"$sum") || str_equal(op,"$avg")) then doc_wide_add(total,x.value) else total,
+        check i>=0 && i<n in let g=doc_expression(rows[i],group,0) in let v=if count_all then doc_ok(json_value_int(1)) else doc_expression(rows[i],expression,0) in
+        if doc_equal(g.value,id) && v.value.kind==3 && (str_equal(op,"$sum") || str_equal(op,"$avg")) then floating+json_float(v.value).value else floating,
+        check i>=0 && i<n in let g=doc_expression(rows[i],group,0) in let v=if count_all then doc_ok(json_value_int(1)) else doc_expression(rows[i],expression,0) in
+        has_float || (doc_equal(g.value,id) && v.value.kind==3 && !json_int(v.value).ok),
+        check i>=0 && i<n in let g=doc_expression(rows[i],group,0) in let v=if count_all then doc_ok(json_value_int(1)) else doc_expression(rows[i],expression,0) in
+        count+(if doc_equal(g.value,id) && (count_all || count_nonnull && v.value.kind>1 || (str_equal(op,"$sum") || str_equal(op,"$avg")) && v.value.kind==3) then 1 else 0),
+        check i>=0 && i<n in let g=doc_expression(rows[i],group,0) in let v=if count_all then doc_ok(json_value_int(1)) else doc_expression(rows[i],expression,0) in
+        if !doc_equal(g.value,id) then chosen else if str_equal(op,"$first") then if chosen.kind==0 then v.value else chosen
+        else if str_equal(op,"$last") then v.value else if v.value.kind<=1 then chosen
+        else if chosen.kind==0 || str_equal(op,"$min") && doc_compare(v.value,chosen)<0 || str_equal(op,"$max") && doc_compare(v.value,chosen)>0 then v.value else chosen,
+        check i>=0 && i<n in let g=doc_expression(rows[i],group,0) in let v=if count_all then doc_ok(json_value_int(1)) else doc_expression(rows[i],expression,0) in if g.status!=0 then g.status else if v.status!=0 then v.status else 0)
+      yield if status!=0 then doc_error(status) else if count_all || count_nonnull then doc_ok(json_value_int(count))
+      else if str_equal(op,"$sum") || str_equal(op,"$avg") then
+        let integer=doc_wide_result(total) in
+        if !has_float && integer.status!=0 then integer else
+        if str_equal(op,"$sum") && !has_float then integer else if str_equal(op,"$avg") && count==0 then doc_ok(json_value_null()) else
+        let result=json_value_float(if str_equal(op,"$avg") then (if has_float then floating else f64(json_int(integer.value).value))/f64(count) else floating) in
+        if result.ok then doc_ok(result.value) else doc_error(34)
+      else doc_ok(if chosen.kind==0 then json_value_null() else chosen)
+fn doc_group_row(borrow rows:Arr Json _,plan:Json,id:Json) -> DocResult
+  = let fields=json_object_keys(plan) in
+    loop(i=0,out=doc_ok(doc_set(doc_object(),"_id",id))) while out.status==0 && i<len(fields)
+      next(i+1,check i>=0 && i<len(fields) in let name=fields[i] in if str_equal(name,"_id") then out else
+        let metric=doc_field(plan,name) in let ops=json_object_keys(metric) in
+        if metric.kind!=6 || len(ops)!=1 then doc_error(22) else check len(ops)==1 in
+        let result=doc_metric(rows,doc_field(plan,"_id"),id,ops[0],doc_field(metric,ops[0])) in
+        if result.status!=0 then result else doc_ok(doc_set(out.value,name,result.value))) yield out
+fn doc_group_reference(borrow rows:Arr Json n,plan:Json) -> DocRows
+  = if plan.kind!=6 || !json_get_atom(plan,"_id").present then doc_rows_error(22) else
+    let ids=loop(i=0,groups=vec_empty::<Json>()) while i<n next(i+1,check i>=0 && i<n in
+      let id=doc_expression(rows[i],doc_field(plan,"_id"),0).value in
+      let exists=loop(j=0,found=false) while !found && j<vec_len(groups) next(j+1,
+        match vec_get(groups,j) { Some(v)=>doc_equal(v,id),None=>false }) yield found in
+      if exists then groups else vec_push(groups,id)) yield doc_vec(groups) in
+    let groups=if n==0 && doc_field(plan,"_id").kind==1 then arr(i in 0..1) json_value_null() else ids in
+    loop(i=0,out=vec_empty::<Json>(),status=0) while status==0 && i<len(groups)
+      next(i+1,check i>=0 && i<len(groups) in let result=doc_group_row(rows,plan,groups[i]) in if result.status!=0 then out else vec_push(out,result.value),
+        check i>=0 && i<len(groups) in doc_group_row(rows,plan,groups[i]).status)
+      yield if status!=0 then doc_rows_error(status) else doc_rows(doc_vec(out))
+fn doc_lookup(rows:Arr Json n,plan:Json,collections:Json) -> DocRows
+  = let source=doc_text(doc_field(plan,"from")) in let local=doc_text(doc_field(plan,"localField")) in
+    let foreign=doc_text(doc_field(plan,"foreignField")) in let target=doc_text(doc_field(plan,"as")) in
+    if str_equal(source,"") || str_equal(local,"") || str_equal(foreign,"") || str_equal(target,"") || !json_get_atom(collections,source).present then doc_rows_error(22) else
+    let others=json_array_values(doc_field(collections,source)) in
+    doc_rows(arr(i in 0..n) check i>=0 && i<n in let value=doc_path(rows[i],local) in
+      let matching=loop(j=0,out=vec_empty::<Json>()) while j<len(others) next(j+1,check j>=0 && j<len(others) in
+        if doc_equal(value,doc_path(others[j],foreign)) then vec_push(out,others[j]) else out) yield doc_vec(out) in
+      doc_set(rows[i],target,doc_list(matching)))
+fn doc_unwind(rows:Arr Json n,path:Json) -> DocRows
+  = let name=doc_text(path) in if !str_starts(name,"$") || str_find(name,".").present then doc_rows_error(22) else
+    let key=str_slice(name,1,len(name)) in
+    doc_rows(loop(i=0,out=vec_empty::<Json>()) while i<n next(i+1,check i>=0 && i<n in
+      let values=json_array_values(doc_field(rows[i],key)) in
+      loop(j=0,more=out) while j<len(values) next(j+1,check j>=0 && j<len(values) in vec_push(more,doc_set(rows[i],key,values[j]))) yield more) yield doc_vec(out))
+fn doc_pipeline_step(rows:Arr Json n,stage:Json,collections:Json) -> DocRows
+  = let keys=json_object_keys(stage) in if stage.kind!=6 || len(keys)!=1 then doc_rows_error(22) else check len(keys)==1 in
+    let op=keys[0] in let plan=doc_field(stage,op) in
+    if str_equal(op,"$match") then doc_filter(rows,plan) else if str_equal(op,"$project") then doc_project_rows(rows,plan)
+    else if str_equal(op,"$sort") then doc_sort(rows,plan) else if str_equal(op,"$group") then doc_group(rows,plan)
+    else if str_equal(op,"$lookup") then doc_lookup(rows,plan,collections) else if str_equal(op,"$unwind") then doc_unwind(rows,plan)
+    else if str_equal(op,"$count") then if plan.kind!=4 || str_equal(doc_text(plan),"") then doc_rows_error(22) else
+      doc_rows(if n==0 then arr(i in 0..0) json_value_null() else arr(i in 0..1) doc_set(doc_object(),doc_text(plan),json_value_int(n)))
+    else if str_equal(op,"$limit") || str_equal(op,"$skip") then let count=json_int(plan) in
+      if !count.ok || count.value<0 then doc_rows_error(22) else
+      let skip=if str_equal(op,"$skip") then (if count.value<n then count.value else n) else 0 in
+      let size=if str_equal(op,"$skip") then n-skip else if count.value<n then count.value else n in
+      check size>=0 in doc_rows(arr(i in 0..size) check i+skip>=0 && i+skip<n in rows[i+skip])
+    else doc_rows_error(22)
+fn doc_pipeline(rows:Arr Json _,pipeline:Json,collections:Json,max_bytes:i64,max_rows:i64) -> DocRows
+  = if pipeline.kind!=5 || json_array_len(pipeline)>64 || max_bytes<1 || max_rows<1 then doc_rows_error(22) else
+    let stages=json_array_values(pipeline) in
+    loop(i=0,result=doc_rows(rows)) while result.status==0 && i<len(stages)
+      next(i+1,check i>=0 && i<len(stages) in
+        let used=sum(j in 0..len(result.rows)) check j>=0 && j<len(result.rows) in len(result.rows[j].raw)+64 in
+        if used>max_bytes || len(result.rows)>max_rows then doc_rows_error(27) else doc_pipeline_step(result.rows,stages[i],collections))
+      yield if result.status!=0 then result else
+        let used=sum(j in 0..len(result.rows)) check j>=0 && j<len(result.rows) in len(result.rows[j].raw)+64 in
+        if used>max_bytes || len(result.rows)>max_rows then doc_rows_error(27) else result
+
+; This file is included by query.neo. All grouping uses one source pass and
+; prepared metric descriptors, including dynamic paths and numeric promotion.
+type DocMetricPlan = { name:Arr u8 _,code:i64,expression:Json,path:Arr u8 _,direct:bool }
+type DocMetricAccumulator = { total:DocWide,real:f64,has_float:bool,count:i64,chosen:Json,seen:bool,status:i64 }
+type DocGroupPlan = { status:i64,group:Json,path:Arr u8 _,direct:bool,metrics:Arr DocMetricPlan _ }
+type DocGroupBuild = { status:i64,ids:Vec<Json>,values:Vec<DocMetricAccumulator>,index:HashMap<Arr u8 _,i64> }
+type DocGroupValues = { status:i64,values:Vec<DocMetricAccumulator> }
+fn doc_metric_code(op:Arr u8 _) -> i64
+  = if str_equal(op,"$sum") then 1 else if str_equal(op,"$avg") then 2 else if str_equal(op,"$min") then 3 else if str_equal(op,"$max") then 4
+    else if str_equal(op,"$count") then 5 else if str_equal(op,"$countNonNull") then 6 else if str_equal(op,"$first") then 7 else if str_equal(op,"$last") then 8 else 0
+fn doc_metric_prepare(name:Arr u8 _,value:Json) -> DocMetricPlan
+  = let ops=json_object_keys(value) in let op=if len(ops)==1 then (check len(ops)==1 in ops[0]) else "" in let code=doc_metric_code(op) in
+    let expression=doc_field(value,op) in let text=doc_text(expression) in let direct=expression.kind==4 && str_starts(text,"$") in
+    DocMetricPlan { name=name,code=if code==0 || code!=5 && doc_expression_validate(expression,0)!=0 then 0 else code,expression=expression,path=if direct then str_slice(text,1,len(text)) else "",direct=direct }
+fn doc_group_prepare(plan:Json) -> DocGroupPlan
+  = let fields=json_object_keys(plan) in
+    let metrics=loop(i=0,out=vec_empty::<DocMetricPlan>()) while i<len(fields) next(i+1,check i>=0 && i<len(fields) in
+      if str_equal(fields[i],"_id") then out else vec_push(out,doc_metric_prepare(fields[i],doc_field(plan,fields[i])))) yield out in
+    let size=vec_len(metrics) in check size>=0 in let prepared=arr(i in 0..size) match vec_get(metrics,i) { Some(v)=>v,None=>doc_metric_prepare("",json_value_null()) } in
+    let valid=loop(i=0,ok=plan.kind==6 && json_get_atom(plan,"_id").present && doc_expression_validate(doc_field(plan,"_id"),0)==0) while ok && i<len(prepared)
+      next(i+1,check i>=0 && i<len(prepared) in prepared[i].code!=0) yield ok in
+    let group=doc_field(plan,"_id") in let text=doc_text(group) in let direct=group.kind==4 && str_starts(text,"$") in
+    DocGroupPlan { status=if valid then 0 else 22,group=group,path=if direct then str_slice(text,1,len(text)) else "",direct=direct,metrics=prepared }
+fn doc_metric_empty() -> DocMetricAccumulator
+  = DocMetricAccumulator { total=DocWide { high=0,low=0 },real=0.0,has_float=false,count=0,chosen=json_none().value,seen=false,status=0 }
+fn doc_metric_update(state:DocMetricAccumulator,code:i64,value:Json) -> DocMetricAccumulator
+  = if code==5 then state with { count=state.count+1 } else
+    if code==6 then state with { count=state.count+(if value.kind>1 then 1 else 0) } else
+    if code==7 || code==8 then state with { chosen=if !state.seen || code==8 then (if value.kind==0 then json_value_null() else value) else state.chosen,seen=true } else
+    if value.kind<=1 then state else
+    if code==3 || code==4 then
+      state with { chosen=if !state.seen || code==3 && doc_compare(value,state.chosen)<0 || code==4 && doc_compare(value,state.chosen)>0 then value else state.chosen,seen=true } else
+    if value.kind!=3 then state else
+      let integer=json_int(value) in let number=if integer.ok then f64(integer.value) else json_float(value).value in
+      state with { total=if integer.ok then doc_wide_add(state.total,integer.value) else state.total,real=state.real+number,
+        has_float=state.has_float || !integer.ok,count=state.count+1 }
+fn doc_metric_finish(state:DocMetricAccumulator,code:i64) -> DocResult
+  = if state.status!=0 then doc_error(state.status) else if code==5 || code==6 then doc_ok(json_value_int(state.count)) else
+    if code>=3 then doc_ok(if state.seen then state.chosen else json_value_null()) else
+    let integer=doc_wide_result(state.total) in if !state.has_float && integer.status!=0 then integer else
+    if code==1 && !state.has_float then integer else if code==2 && state.count==0 then doc_ok(json_value_null()) else
+    let value=json_value_float(if code==2 then (if state.has_float then state.real else f64(json_int(integer.value).value))/f64(state.count) else state.real) in
+    if value.ok then doc_ok(value.value) else doc_error(34)
+fn doc_group_accumulate(move current:DocGroupValues,row:Json,spec:DocMetricPlan,at:i64) -> DocGroupValues
+  = match vec_get(current.values,at) { None=>current with { status=84 },Some(accumulator)=>
+      let value=if spec.code==5 then doc_ok(json_value_null()) else if spec.direct then doc_ok(doc_path(row,spec.path)) else doc_expression(row,spec.expression,0) in
+      if value.status!=0 then current with { status=value.status } else
+      DocGroupValues { status=0,values=vec_set(current.values,at,doc_metric_update(accumulator,spec.code,value.value)) } }
+fn doc_group_step(move state:DocGroupBuild,row:Json,plan:DocGroupPlan) -> DocGroupBuild
+  = let evaluated=if plan.direct then doc_ok(doc_path(row,plan.path)) else doc_expression(row,plan.group,0) in
+    if evaluated.status!=0 then state with { status=evaluated.status } else
+    let id=if evaluated.value.kind==0 then json_value_null() else evaluated.value in let key=doc_scalar_identity(id) in
+    let existing=hashmap_get(state.index,key) in let at=match existing { Some(index)=>index,None=>vec_len(state.ids) } in
+    let fresh=match existing { Some(index)=>false,None=>true } in
+    let count=len(plan.metrics) in
+    let values=if !fresh then state.values else loop(i=0,out=state.values) while i<count next(i+1,vec_push(out,doc_metric_empty())) yield out in
+    let updated=loop(i=0,out=DocGroupValues { status=0,values=values }) while out.status==0 && i<count
+      next(i+1,check i>=0 && i<count in doc_group_accumulate(out,row,plan.metrics[i],at*count+i)) yield out in
+    DocGroupBuild { status=updated.status,values=updated.values,ids=if fresh then vec_push(state.ids,id) else state.ids,
+      index=if fresh then hashmap_put(state.index,key,at) else state.index }
+fn doc_group_emit(state:DocGroupBuild,plan:DocGroupPlan,at:i64) -> DocResult
+  = let count=len(plan.metrics) in let group=match vec_get(state.ids,at) { Some(id)=>id,None=>json_value_null() } in
+    let reduced=loop(i=0,out=doc_rows(arr(j in 0..0) json_value_null())) while out.status==0 && i<count
+      next(i+1,check i>=0 && i<count in match vec_get(state.values,at*count+i) { None=>doc_rows_error(84),Some(acc)=>
+        let value=doc_metric_finish(acc,plan.metrics[i].code) in if value.status!=0 then doc_rows_error(value.status) else doc_rows(doc_append(out.rows,value.value)) }) yield out in
+    if reduced.status!=0 then doc_error(reduced.status) else
+    let keys=arr(i in 0..count+1) if i==0 then "_id" else check i>0 && i<=count in plan.metrics[i-1].name in
+    let values=arr(i in 0..count+1) if i==0 then group else check i>0 && i<=len(reduced.rows) in reduced.rows[i-1] in
+    let result=json_value_object(keys,values) in if result.ok then doc_ok(result.value) else doc_error(22)
+fn doc_group_generic(borrow rows:Arr Json n,definition:Json) -> DocRows
+  = let plan=doc_group_prepare(definition) in if plan.status!=0 then doc_rows_error(plan.status) else
+    let initial=DocGroupBuild { status=0,ids=vec_empty::<Json>(),values=vec_empty::<DocMetricAccumulator>(),index=hashmap_empty::<Arr u8 _,i64>(61243,95627) } in
+    let built=loop(i=0,state=initial) while state.status==0 && i<n next(i+1,check i>=0 && i<n in doc_group_step(state,rows[i],plan)) yield state in
+    let state=if n!=0 || plan.group.kind!=1 then built else
+      DocGroupBuild { status=0,ids=vec_push(built.ids,json_value_null()),values=loop(i=0,out=built.values) while i<len(plan.metrics) next(i+1,vec_push(out,doc_metric_empty())) yield out,index=built.index } in
+    if state.status!=0 then doc_rows_error(state.status) else
+    loop(i=0,out=doc_rows(arr(j in 0..0) json_value_null())) while out.status==0 && i<vec_len(state.ids)
+      next(i+1,let value=doc_group_emit(state,plan,i) in if value.status!=0 then doc_rows_error(value.status) else doc_rows(doc_append(out.rows,value.value))) yield out
+
+; Numeric specialization is selected from the prepared public plan, never from
+; benchmark field names. Unsupported values restart through the general engine.
+type DocIntMetric = { name:Arr u8 _,code:i64,path:Arr u8 _,direct:bool,constant:JsonAtom }
+type DocIntAccumulator = { total:DocWide,count:i64,minimum:i64,maximum:i64,seen:bool }
+type DocIntValues = { status:i64,values:Vec<DocIntAccumulator> }
+type DocIntGroups = { status:i64,index:HashMap<i64,i64>,ids:Vec<i64>,nulls:Vec<bool>,null_index:i64,values:Vec<DocIntAccumulator> }
+fn doc_int_empty() -> DocIntAccumulator
+  = DocIntAccumulator { total=DocWide { high=0,low=0 },count=0,minimum=0,maximum=0,seen=false }
+fn doc_int_update(state:DocIntAccumulator,code:i64,atom:JsonAtom) -> DocIntAccumulator
+  = if code==5 then state with { count=state.count+1 } else if code==6 then state with { count=state.count+(if atom.kind>1 then 1 else 0) } else
+    if !atom.integer then state else if code==1 || code==2 then state with { total=doc_wide_add(state.total,atom.value),count=state.count+1 } else
+    state with { minimum=if !state.seen || atom.value<state.minimum then atom.value else state.minimum,
+      maximum=if !state.seen || atom.value>state.maximum then atom.value else state.maximum,seen=true }
+fn doc_int_accumulate(move state:DocIntValues,row:Json,spec:DocIntMetric,at:i64) -> DocIntValues
+  = let atom=if spec.code==5 then spec.constant else if spec.direct then json_get_atom(row,spec.path) else spec.constant in
+    if atom.kind==3 && !atom.integer && spec.code!=5 && spec.code!=6 || (spec.code==3 || spec.code==4) && atom.kind>1 && !atom.integer then state with { status= -1 } else
+      match vec_get(state.values,at) { None=>state with { status=84 },Some(value)=>
+        DocIntValues { status=0,values=vec_set(state.values,at,doc_int_update(value,spec.code,atom)) } }
+fn doc_int_group_lookup(borrow ids:Vec<i64>,borrow nulls:Vec<bool>,borrow index:HashMap<i64,i64>,key:i64) -> Option<i64>
+  = let count=vec_len(ids) in if count>16 then hashmap_get(index,key) else
+    let found=loop(i=0,found= -1) while i<count && found<0 next(i+1,
+      match vec_get(ids,i) {None=> -1,Some(value)=>if value!=key then -1 else match vec_get(nulls,i) {Some(nullable)=>if nullable then -1 else i,None=> -1}}) yield found in
+    if found<0 then None::<i64>() else Some::<i64>(found)
+fn doc_int_group_step(move state:DocIntGroups,row:Json,plan:DocGroupPlan,borrow metrics:Arr DocIntMetric m) -> DocIntGroups
+  = let group=if plan.direct then json_get_atom(row,plan.path) else json_atom(plan.group) in
+    if group.kind>1 && !group.integer then state with { status= -1 } else
+    let nullable=group.kind<=1 in let found=if nullable then (if state.null_index<0 then None::<i64>() else Some::<i64>(state.null_index)) else doc_int_group_lookup(state.ids,state.nulls,state.index,group.value) in
+    let at=match found { Some(value)=>value,None=>vec_len(state.ids) } in let fresh=match found { None=>true,Some(value)=>false } in
+    let values=if !fresh then state.values else loop(i=0,out=state.values) while i<m next(i+1,vec_push(out,doc_int_empty())) yield out in
+    let updated=loop(i=0,out=DocIntValues { status=0,values=values }) while out.status==0 && i<m
+      next(i+1,check i>=0 && i<m in doc_int_accumulate(out,row,metrics[i],at*m+i)) yield out in
+    DocIntGroups { status=updated.status,index=if fresh && !nullable then hashmap_put(state.index,group.value,at) else state.index,
+      ids=if fresh then vec_push(state.ids,group.value) else state.ids,nulls=if fresh then vec_push(state.nulls,nullable) else state.nulls,
+      null_index=if fresh && nullable then at else state.null_index,values=updated.values }
+fn doc_int_finish(value:DocIntAccumulator,code:i64) -> DocResult
+  = if code==5 || code==6 then doc_ok(json_value_int(value.count)) else if code==3 || code==4 then
+      doc_ok(if !value.seen then json_value_null() else json_value_int(if code==3 then value.minimum else value.maximum)) else
+    let result=doc_wide_result(value.total) in if result.status!=0 || code==1 then result else if value.count==0 then doc_ok(json_value_null()) else
+      let average=json_value_float(f64(json_int(result.value).value)/f64(value.count)) in if average.ok then doc_ok(average.value) else doc_error(34)
+fn doc_int_emit(state:DocIntGroups,borrow metrics:Arr DocIntMetric m,at:i64) -> DocResult
+  = let nullable=match vec_get(state.nulls,at) { Some(v)=>v,None=>true } in let id=match vec_get(state.ids,at) { Some(v)=>v,None=>0 } in
+    let results=loop(i=0,out=doc_rows(arr(j in 0..0) json_value_null())) while out.status==0 && i<m next(i+1,
+      check i>=0 && i<m in match vec_get(state.values,at*m+i) { None=>doc_rows_error(84),Some(value)=>
+        let result=doc_int_finish(value,metrics[i].code) in if result.status!=0 then doc_rows_error(result.status) else doc_rows(doc_append(out.rows,result.value)) }) yield out in
+    if results.status!=0 then doc_error(results.status) else
+    let keys=arr(i in 0..m+1) if i==0 then "_id" else check i>0 && i<=m in metrics[i-1].name in
+    let values=arr(i in 0..m+1) if i==0 then (if nullable then json_value_null() else json_value_int(id)) else check i>0 && i<=len(results.rows) in results.rows[i-1] in
+    let result=json_value_object(keys,values) in if result.ok then doc_ok(result.value) else doc_error(22)
+fn doc_group_numeric(borrow rows:Arr Json n,plan:DocGroupPlan) -> DocRows
+  = let allowed=(plan.group.kind==1 || plan.direct && !str_find(plan.path,".").present) &&
+      loop(i=0,valid=true) while valid && i<len(plan.metrics) next(i+1,check i>=0 && i<len(plan.metrics) in let spec=plan.metrics[i] in
+        spec.code<=6 && (spec.code==5 || spec.direct && !str_find(spec.path,".").present || !spec.direct && spec.expression.kind>0 && spec.expression.kind<5)) yield valid in
+    if !allowed then doc_rows_error( -1) else
+    let metrics=arr(i in 0..len(plan.metrics)) check i>=0 && i<len(plan.metrics) in let spec=plan.metrics[i] in
+      DocIntMetric { name=spec.name,code=spec.code,path=spec.path,direct=spec.direct,constant=json_atom(spec.expression) } in
+    let initial=DocIntGroups { status=0,index=hashmap_empty::<i64,i64>(1261,6523),ids=vec_empty::<i64>(),nulls=vec_empty::<bool>(),null_index= -1,values=vec_empty::<DocIntAccumulator>() } in
+    let built=loop(i=0,state=initial) while state.status==0 && i<n next(i+1,check i>=0 && i<n in doc_int_group_step(state,rows[i],plan,metrics)) yield state in
+    let state=if n>0 || plan.group.kind!=1 then built else DocIntGroups { status=0,index=built.index,ids=vec_push(built.ids,0),nulls=vec_push(built.nulls,true),null_index=0,
+      values=loop(i=0,out=built.values) while i<len(metrics) next(i+1,vec_push(out,doc_int_empty())) yield out } in
+    if state.status!=0 then doc_rows_error(state.status) else
+    loop(i=0,out=doc_rows(arr(j in 0..0) json_value_null())) while out.status==0 && i<vec_len(state.ids) next(i+1,
+      let result=doc_int_emit(state,metrics,i) in if result.status!=0 then doc_rows_error(result.status) else doc_rows(doc_append(out.rows,result.value))) yield out
+fn doc_group(borrow rows:Arr Json _,definition:Json) -> DocRows
+  = let plan=doc_group_prepare(definition) in if plan.status!=0 then doc_rows_error(plan.status) else
+    let numeric=doc_group_numeric(rows,plan) in if numeric.status== -1 then doc_group_generic(rows,definition) else numeric
+
+; Typed storage follows the same numeric plan and overflow rules as JSON.
+fn doc_packed_accumulate(move state:DocIntValues,row:DocValue,spec:DocIntMetric,at:i64) -> DocIntValues
+  = let atom=if spec.code==5 then spec.constant else if spec.direct then doc_value_get_atom(row,spec.path) else spec.constant in
+    if atom.kind==3 && !atom.integer && spec.code!=5 && spec.code!=6 || (spec.code==3 || spec.code==4) && atom.kind>1 && !atom.integer then state with { status= -1 } else
+      match vec_get(state.values,at) { None=>state with { status=84 },Some(value)=>
+        DocIntValues { status=0,values=vec_set(state.values,at,doc_int_update(value,spec.code,atom)) } }
+fn doc_packed_group_step(move state:DocIntGroups,row:DocValue,plan:DocGroupPlan,borrow metrics:Arr DocIntMetric m) -> DocIntGroups
+  = let group=if plan.direct then doc_value_get_atom(row,plan.path) else json_atom(plan.group) in
+    if group.kind>1 && !group.integer then state with { status= -1 } else
+    let nullable=group.kind<=1 in let found=if nullable then (if state.null_index<0 then None::<i64>() else Some::<i64>(state.null_index)) else doc_int_group_lookup(state.ids,state.nulls,state.index,group.value) in
+    let at=match found { Some(value)=>value,None=>vec_len(state.ids) } in let fresh=match found { None=>true,Some(value)=>false } in
+    let values=if !fresh then state.values else loop(i=0,out=state.values) while i<m next(i+1,vec_push(out,doc_int_empty())) yield out in
+    let updated=loop(i=0,out=DocIntValues { status=0,values=values }) while out.status==0 && i<m
+      next(i+1,check i>=0 && i<m in doc_packed_accumulate(out,row,metrics[i],at*m+i)) yield out in
+    DocIntGroups { status=updated.status,index=if fresh && !nullable then hashmap_put(state.index,group.value,at) else state.index,
+      ids=if fresh then vec_push(state.ids,group.value) else state.ids,nulls=if fresh then vec_push(state.nulls,nullable) else state.nulls,
+      null_index=if fresh && nullable then at else state.null_index,values=updated.values }
+type DocPackedGroupPlan = {allowed:bool,metrics:Arr DocIntMetric _}
+fn doc_packed_group_plan(borrow plan:DocGroupPlan) -> DocPackedGroupPlan
+  = let allowed=(plan.group.kind==1 || plan.direct && !str_find(plan.path,".").present) &&
+      loop(i=0,valid=true) while valid && i<len(plan.metrics) next(i+1,check i>=0 && i<len(plan.metrics) in let spec=plan.metrics[i] in
+        spec.code<=6 && (spec.code==5 || spec.direct && !str_find(spec.path,".").present || !spec.direct && spec.expression.kind>0 && spec.expression.kind<5)) yield valid in
+    let metrics=if !allowed then arr(i in 0..0) DocIntMetric {name="",code=0,path="",direct=false,constant=json_atom(json_value_null())} else arr(i in 0..len(plan.metrics)) check i>=0 && i<len(plan.metrics) in let spec=plan.metrics[i] in
+      DocIntMetric { name=spec.name,code=spec.code,path=spec.path,direct=spec.direct,constant=json_atom(spec.expression) } in
+    DocPackedGroupPlan {allowed=allowed,metrics=metrics}
+fn doc_packed_group_empty() -> DocIntGroups
+  = DocIntGroups { status=0,index=hashmap_empty::<i64,i64>(1261,6523),ids=vec_empty::<i64>(),nulls=vec_empty::<bool>(),null_index= -1,values=vec_empty::<DocIntAccumulator>() }
+fn doc_packed_group_finish(move built:DocIntGroups,borrow plan:DocGroupPlan,borrow metrics:Arr DocIntMetric _,count:i64) -> DocRows
+  = let state=if count>0 || plan.group.kind!=1 then built else DocIntGroups { status=0,index=built.index,ids=vec_push(built.ids,0),nulls=vec_push(built.nulls,true),null_index=0,
+      values=loop(i=0,out=built.values) while i<len(metrics) next(i+1,vec_push(out,doc_int_empty())) yield out } in
+    if state.status!=0 then doc_rows_error(state.status) else
+    loop(i=0,out=doc_rows(arr(j in 0..0) json_value_null())) while out.status==0 && i<vec_len(state.ids) next(i+1,
+      let result=doc_int_emit(state,metrics,i) in if result.status!=0 then doc_rows_error(result.status) else doc_rows(doc_append(out.rows,result.value))) yield out
+
+fn doc_group_packed(borrow rows:Arr DocValue n,plan:DocGroupPlan) -> DocRows
+  = let prepared=doc_packed_group_plan(plan) in if !prepared.allowed then doc_rows_error( -1) else
+    let metrics=prepared.metrics in
+    let built=loop(i=0,state=doc_packed_group_empty()) while state.status==0 && i<n next(i+1,check i>=0 && i<n in doc_packed_group_step(state,rows[i],plan,metrics)) yield state in
+    doc_packed_group_finish(built,plan,metrics,n)
+
+fn doc_pipeline_packed(borrow rows:Arr DocValue n,pipeline:Json,collections:Json,max_bytes:i64,max_rows:i64) -> DocRows
+  = if pipeline.kind!=5 || json_array_len(pipeline)>64 || max_bytes<1 || max_rows<1 then doc_rows_error(22) else
+    let stages=json_array_values(pipeline) in
+    let used=sum(i in 0..n) len(rows[i].raw)+64 in
+    if used>max_bytes || n>max_rows then doc_rows_error(27) else
+    let first=if len(stages)>0 then (check len(stages)>0 in stages[0]) else json_value_null() in
+    let grouped=if len(json_object_keys(first))!=1 || !json_get_atom(first,"$group").present then doc_rows_error( -1) else
+      let plan=doc_group_prepare(json_get(first,"$group").value) in if plan.status!=0 then doc_rows_error(plan.status) else doc_group_packed(rows,plan) in
+    if grouped.status== -1 then doc_pipeline(arr(i in 0..n) doc_value_json(rows[i]),pipeline,collections,max_bytes,max_rows) else
+    if grouped.status!=0 then grouped else
+      let count=len(stages)-1 in check count>=0 in
+      doc_pipeline(grouped.rows,json_value_array(arr(i in 0..count) check i+1>=0 && i+1<len(stages) in stages[i+1]).value,collections,max_bytes,max_rows)

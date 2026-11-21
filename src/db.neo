@@ -1,0 +1,584 @@
+import "std:io"
+import "page_checksum.neo"
+
+; A single-owner embedded byte-key/value store. Public operations copy inputs;
+; kv_get copies its result. KvSpan is an explicitly borrowed cursor view.
+; The trusted implementation uses raw storage; no extern/C/library calls.
+sealed type KvDB = { state: ptr }
+sealed type KvBatch = { state: ptr }
+sealed type KvCursor = { state: ptr, at: i64, revision: i64 }
+type KvOpen = { status: i64, db: KvDB }
+type KvValue = { status: i64, found: bool, value: Arr u8 _ }
+type KvSpan = { status: i64, found: bool, key: ptr, key_len: i64, value: ptr, value_len: i64 }
+
+; Control: fd@0, LOCK fd@8, directory fd@16, mapping@24, mapping size@32,
+; committed end@40, hash table@48, capacity@56, live@64, occupied@72,
+; ordered slot cache@80, count@88, valid@96, sync@112, poison@120,
+; revision@136. Table entries are {hash, record offset}; 0=empty, -1=tombstone.
+; Offsets, rather than pointers, survive file remapping. Frame header is 32
+; bytes, followed by records {u32 key length, i32 value length, key, value},
+; then a 16-byte commit footer. value length -1 denotes deletion.
+
+effect(unsafe) fn kv_hash_word(hash: i64, bytes: ptr) -> i64
+  = let h1 = wrapping_mul(bit_xor(hash,i64(load_u8(bytes,0))),1099511628211) in
+    let h2 = wrapping_mul(bit_xor(h1,i64(load_u8(bytes,1))),1099511628211) in
+    let h3 = wrapping_mul(bit_xor(h2,i64(load_u8(bytes,2))),1099511628211) in
+    let h4 = wrapping_mul(bit_xor(h3,i64(load_u8(bytes,3))),1099511628211) in
+    let h5 = wrapping_mul(bit_xor(h4,i64(load_u8(bytes,4))),1099511628211) in
+    let h6 = wrapping_mul(bit_xor(h5,i64(load_u8(bytes,5))),1099511628211) in
+    let h7 = wrapping_mul(bit_xor(h6,i64(load_u8(bytes,6))),1099511628211) in
+    let h8 = wrapping_mul(bit_xor(h7,i64(load_u8(bytes,7))),1099511628211) in
+    h8
+
+effect(unsafe) fn kv_hash_extend(hash: i64, bytes: ptr, n: i64) -> i64
+  = check n >= 0 && n <= 4294967296 in
+    loop(i: i64{i >= 0, i <= n} = 0, h = hash) while i <= n - 8
+      next(i + 8, kv_hash_word(h,ptr_add(bytes,i)))
+      yield loop(j: i64{j >= 0, j <= n} = i, value = h) while j < n
+        next(j + 1, wrapping_mul(bit_xor(value,i64(load_u8(bytes,j))),1099511628211)) yield value
+
+effect(unsafe) fn kv_hash(bytes: ptr, n: i64) -> i64
+  = kv_hash_extend(-3750763034362895579,bytes,n)
+
+effect(unsafe) fn kv_equal(a: ptr, b: ptr, n: i64) -> bool
+  = check n >= 0 && n <= 16777216 in
+    if n == 8 then load_i64(a,0) == load_i64(b,0) else
+    loop(i: i64{i >= 0, i <= n} = 0, same = true) while same && i <= n - 32
+      next(i + 32, bit_or(bit_or(bit_xor(load_i64(a,i),load_i64(b,i)),bit_xor(load_i64(a,i + 8),load_i64(b,i + 8))),
+                         bit_or(bit_xor(load_i64(a,i + 16),load_i64(b,i + 16)),bit_xor(load_i64(a,i + 24),load_i64(b,i + 24)))) == 0)
+      yield if !same then false else
+        loop(j: i64{j >= 0, j <= n} = i, equal = true) while equal && j <= n - 8
+          next(j + 8, load_i64(a,j) == load_i64(b,j))
+          yield if !equal then false else
+            loop(k: i64{k >= 0, k <= n} = j, equal = true) while equal && k < n
+              next(k + 1, load_u8(a,k) == load_u8(b,k)) yield equal
+
+effect(unsafe) fn kv_compare(a: ptr, an: i64, b: ptr, bn: i64) -> i64
+  = let n = if an < bn then an else bn in
+    loop(i = 0, result = 0) while result == 0 && i + 8 <= n
+      next(i + 8, let x = byte_swap64(load_i64(a,i)) in let y = byte_swap64(load_i64(b,i)) in
+           if x == y then 0 else if bit_xor(x,-9223372036854775808) < bit_xor(y,-9223372036854775808) then -1 else 1)
+      yield if result != 0 then result else
+        loop(j = i, order = 0) while order == 0 && j < n
+          next(j + 1, let x = i64(load_u8(a,j)) in let y = i64(load_u8(b,j)) in
+               if x < y then -1 else if x > y then 1 else 0)
+          yield if order != 0 then order else if an < bn then -1 else if an > bn then 1 else 0
+
+type KvProbe = { at: i64, first: i64, seen: i64, done: bool, answer: i64 }
+effect(unsafe) fn kv_probe(state: ptr, key: ptr, n: i64, hash: i64, probe: KvProbe) -> KvProbe
+  = let table = load_ptr(state,48) in let cap = load_i64(state,56) in
+    let base = load_ptr(state,24) in let at = probe.at in let checked = kv_index_guard(state,table,at * 8) in
+    if !checked then KvProbe { at = at, first = -1, seen = probe.seen, done = true, answer = 0 } else let offset = kv_offset(table,at) in
+    if offset == 0 then KvProbe { at = at, first = probe.first, seen = probe.seen + 1, done = true,
+      answer = if probe.first >= 0 then probe.first else at }
+    else if offset > 0 && !kv_data_guard(state,offset,8) then KvProbe { at = at, first = -1, seen = probe.seen, done = true, answer = 0 }
+    else if offset > 0 && load_i32(table,at * 8) == i32(hash) && i64(load_i32(base,offset)) == n && kv_data_guard(state,offset,8 + n) &&
+            kv_equal(ptr_add(base,offset + 8),key,n) then
+      KvProbe { at = at, first = probe.first, seen = probe.seen + 1, done = true, answer = at }
+    else KvProbe { at = bit_and(at + 1,cap - 1), first = if offset == -1 && probe.first < 0 then at else probe.first,
+      seen = probe.seen + 1, done = false, answer = -1 }
+
+effect(unsafe) fn kv_slot(state: ptr, key: ptr, n: i64, hash: i64) -> i64
+  = let cap = load_i64(state,56) in
+    loop(probe = KvProbe { at = bit_and(hash,cap - 1), first = -1, seen = 0, done = false, answer = -1 })
+      while !probe.done && probe.seen < cap next(kv_probe(state,key,n,hash,probe))
+      yield if probe.done then probe.answer else probe.first
+
+; Rehash never changes logical data. Reserve for every possible new key in a
+; transaction before logging, so index application cannot fail for capacity.
+effect(unsafe) fn kv_reserve(state: ptr, additional: i64) -> i64
+  = let count = load_i64(state,64) in let cap = load_i64(state,56) in
+    if additional < 0 || count + additional > 16777216 then 27 else
+    if (count + additional) * 2 <= cap && load_i64(state,72) * 4 < cap * 3 then 0 else
+      let size = loop(c = cap) while c < (count + additional) * 2 next(c * 2) yield c in
+      let table = kv_memory(size * 8) in let old = load_ptr(state,48) in
+      let moved = loop(i = 0) while i < cap
+        next(let offset = kv_offset(old,i) in
+             let written = if offset <= 0 then noop() else
+               let hash = i64(load_i32(old,i * 8)) in
+               let slot = loop(j = bit_and(hash,size - 1)) while kv_offset(table,j) != 0
+                 next(bit_and(j + 1,size - 1)) yield j in
+               let saved = store_i32(table,slot * 8,i32(hash)) in store_i32(table,slot * 8 + 4,i32(offset)) in i + 1) yield i in
+      let freed = kv_memory_free(old,cap * 8) in let saved = store_ptr(state,48,table) in
+      let capacity = store_i64(state,56,size) in let occupied = store_i64(state,72,count) in
+      let invalidated = store_i64(state,96,0) in 0
+
+effect(unsafe) fn kv_apply(state: ptr, offset: i64) -> unit
+  = let base = load_ptr(state,24) in let n = i64(load_i32(base,offset)) in
+    let value_size = i64(load_i32(base,offset + 4)) in let key = ptr_add(base,offset + 8) in
+    let hash = kv_hash(key,n) in let at = kv_slot(state,key,n,hash) in
+    let table = load_ptr(state,48) in let old = kv_offset(table,at) in
+    if value_size == -1 then
+      if old <= 0 then noop() else
+        let tombstone = store_i32(table,at * 8 + 4,i32(-1)) in
+        let count = store_i64(state,64,load_i64(state,64) - 1) in store_i64(state,96,0)
+    else let replaced = if old > 0 && load_i64(state,96) != 0 then kv_order_replace(state,key,n,offset) else noop() in
+      let stored_hash = store_i32(table,at * 8,i32(hash)) in let stored = store_i32(table,at * 8 + 4,i32(offset)) in
+      if old > 0 then noop() else
+        let count = store_i64(state,64,load_i64(state,64) + 1) in
+        let occupied = store_i64(state,72,load_i64(state,72) + (if old == 0 then 1 else 0)) in store_i64(state,96,0)
+
+effect(unsafe) fn kv_frame_valid(base: ptr, start: i64, size: i64, count: i64) -> bool
+  = if size < 0 || size > 67108864 || count < 0 || count > 1000000 then false else
+    loop(at = start, seen = 0, ok = true) while ok && seen < count
+      next(if at + 8 > start + size then at else
+             let kn = i64(load_i32(base,at)) in let vn = i64(load_i32(base,at + 4)) in at + 8 + kn + (if vn < 0 then 0 else vn),
+           seen + 1,
+           if at + 8 > start + size then false else
+             let kn = i64(load_i32(base,at)) in let vn = i64(load_i32(base,at + 4)) in
+             kn > 0 && kn <= 4026 && vn >= -1 && vn <= 16777216 && at + 8 + kn + (if vn < 0 then 0 else vn) <= start + size)
+      yield ok && at == start + size
+
+effect(unsafe) fn kv_apply_frame(state: ptr, start: i64, count: i64) -> unit
+  = let base = load_ptr(state,24) in
+    let applied = loop(at = start, seen = 0) while seen < count
+      next(at + 8 + i64(load_i32(base,at)) + (if load_i32(base,at + 4) < i32(0) then 0 else i64(load_i32(base,at + 4))),
+           let updated = kv_apply(state,at) in seen + 1) yield seen in noop()
+
+effect(fs,unsafe) fn kv_recover(state: ptr, length: i64) -> i64
+  = let base = load_ptr(state,24) in
+    loop(at = 4096, status = 0, tail = false) while status == 0 && !tail && at < length
+      next(if at + 32 > length then at else
+             let size = load_i64(base,at + 8) in
+             if size < 0 || size > 67108864 || at + size + 48 > length then at else
+             if load_i64(base,at) != 3544386019788085313 || load_i64(base,at + size + 40) != 3544386015341008961 ||
+                load_i64(base,at + size + 32) != size + 48 then at else at + size + 48,
+           if at + 32 > length then 0 else
+             let size = load_i64(base,at + 8) in let count = load_i64(base,at + 16) in
+             if size < 0 || size > 67108864 || count < 0 || count > 1000000 then 84 else
+             if at + size + 48 > length then 0 else
+             if load_i64(base,at) != 3544386019788085313 || load_i64(base,at + size + 40) != 3544386015341008961 ||
+                load_i64(base,at + size + 32) != size + 48 then 84 else
+             if kv_hash_extend(kv_hash(ptr_add(base,at),24),ptr_add(base,at + 32),size) != load_i64(base,at + 24) ||
+                !kv_frame_valid(base,at + 32,size,count) then 84 else
+               let detached = kv_detach(state) in if detached != 0 then detached else let reserved = kv_reserve(state,count) in if reserved != 0 then reserved else
+                 let applied = kv_apply_frame(state,at + 32,count) in 0,
+           if at + 32 > length then true else
+             let size = load_i64(base,at + 8) in size >= 0 && size <= 67108864 && at + size + 48 > length)
+      yield let saved = store_i64(state,40,at) in
+        if status != 0 then status else if at == length then 0 else
+          let trimmed = rt_truncate(load_i64(state,0),at) in
+          if trimmed < 0 then 5 else if rt_sync_full(load_i64(state,0)) < 0 then 5 else 0
+
+effect(fs,unsafe) fn kv_release_state(state: ptr) -> i64
+  = let unmapped = if load_ptr(state,24) == null() then 0 else rt_munmap(load_ptr(state,24),load_i64(state,32)) in
+    let table = if load_i64(state,168) == 0 then noop() else kv_memory_free(load_ptr(state,48),load_i64(state,56) * 8) in
+    let order = if load_i64(state,176) == 0 then noop() else kv_memory_free(load_ptr(state,80),load_i64(state,88) * 4) in
+    let snapshot = kv_memory_free(load_ptr(state,152),load_i64(state,160)) in
+    let bitmap = ax_release(load_ptr(state,184)) in let data_bitmap = ax_release(load_ptr(state,224)) in let path = ax_release(load_ptr(state,144)) in
+    let file = if load_i64(state,0) < 0 then 0 else rt_close(load_i64(state,0)) in
+    let lock = if load_i64(state,8) < 0 then 0 else rt_close(load_i64(state,8)) in
+    let directory = if load_i64(state,16) < 0 then 0 else rt_close(load_i64(state,16)) in
+    let released = ax_release(state) in if unmapped < 0 || file < 0 || lock < 0 || directory < 0 then 5 else 0
+
+effect(fs,unsafe) fn kv_open(path: Arr u8 n, durable: bool) -> KvOpen
+  = if !io_path_valid(path) then KvOpen { status = 22, db = KvDB { state = null() } } else
+    let directory_path = concat(path,"\0") in
+    let made = rt_mkdir(data(directory_path)) in
+    let mkdir_status = if made < 0 then i64(load_i32(rt_errno(),0)) else 0 in
+    if mkdir_status != 0 && mkdir_status != 17 then KvOpen { status = mkdir_status, db = KvDB { state = null() } } else
+    let lock_path = concat(path,"/LOCK\0") in let lock = rt_open(data(lock_path),rt_open_update()) in
+    if lock < 0 then KvOpen { status = 5, db = KvDB { state = null() } } else
+    let locked = rt_flock(lock,6) in if locked < 0 then
+      let closed = rt_close(lock) in KvOpen { status = 11, db = KvDB { state = null() } } else
+    let state = calloc(1,256) in let fd_init = store_i64(state,0,-1) in let lock_init = store_i64(state,8,lock) in
+    let pathcopy = ax_alloc(n + 1) in let copied = memcpy(pathcopy,data(directory_path),n + 1) in let saved_path = store_ptr(state,144,pathcopy) in
+    let dir_init = store_i64(state,16,-1) in let sync = store_i64(state,112,if durable then 1 else 0) in
+    let file_path = concat(path,"/store.axkv\0") in let fd = rt_open(data(file_path),rt_open_update()) in
+    let saved = store_i64(state,0,fd) in let dir = rt_open(data(directory_path),0) in let directory = store_i64(state,16,dir) in
+    let length = if fd < 0 then -1 else rt_file_size(fd) in
+    let initialized = if length != 0 then 0 else
+      let header = calloc(1,4096) in let magic = store_i64(header,0,3544427788176939073) in let version = store_i64(header,8,1) in
+      let hash = store_i64(header,16,kv_hash_extend(kv_hash(header,16),ptr_add(header,24),4072)) in
+      let written = rt_write(fd,header,4096) in let freed = ax_release(header) in
+      if written != 4096 || rt_sync_full(fd) < 0 || rt_fsync(dir) < 0 then 5 else 0 in
+    let size = if length == 0 then 4096 else length in
+    if fd < 0 || dir < 0 || initialized != 0 || size < 4096 || size > 4294967296 then
+      let released = kv_release_state(state) in KvOpen { status = 5, db = KvDB { state = null() } } else
+    let capacity = ax_cap(size) in let mapped = rt_map_file(fd,capacity) in
+    if mapped < 0 then let released = kv_release_state(state) in KvOpen { status = 12, db = KvDB { state = null() } } else
+    let base = ptr_from_i64(mapped) in let mapping = store_ptr(state,24,base) in let map_size = store_i64(state,32,capacity) in
+    let cached = kv_checkpoint_load(state,size) in
+    if cached then KvOpen { status = 0, db = KvDB { state = state } } else
+    let table = store_ptr(state,48,kv_memory(8192)) in let slots = store_i64(state,56,1024) in let owns = store_i64(state,168,1) in
+    if load_i64(base,0) != 3544427788176939073 || load_i64(base,8) != 1 ||
+       load_i64(base,16) != kv_hash_extend(kv_hash(base,16),ptr_add(base,24),4072) then
+      let released = kv_release_state(state) in KvOpen { status = 84, db = KvDB { state = null() } } else
+    let recovered = kv_recover(state,size) in
+    let positioned = if recovered != 0 then -1 else rt_seek(fd,load_i64(state,40)) in
+    if recovered != 0 || positioned < 0 then let released = kv_release_state(state) in
+      KvOpen { status = if recovered != 0 then recovered else 5, db = KvDB { state = null() } }
+    else KvOpen { status = 0, db = KvDB { state = state } }
+
+effect(unsafe) fn kv_batch() -> KvBatch
+  = let state = calloc(1,64) in let buffer = store_ptr(state,0,ax_alloc(4096)) in
+    let cap = store_i64(state,8,4096) in let used = store_i64(state,16,32) in KvBatch { state = state }
+
+effect(unsafe) fn kv_abort(batch: KvBatch) -> unit
+  = let freed = ax_release(load_ptr(batch.state,0)) in ax_release(batch.state)
+
+effect(unsafe) fn kv_batch_add(batch: KvBatch, key: Arr u8 n, value: Arr u8 m, deletion: bool) -> i64
+  = let state = batch.state in let used = load_i64(state,16) in let value_size = if deletion then 0 else m in
+    let size = used + 8 + n + value_size + 16 in
+    if load_i64(state,32) != 0 then load_i64(state,32) else
+    if n < 1 || n > 4026 || value_size > 16777216 || size > 67108912 || load_i64(state,24) >= 1000000 then
+      let failed = store_i64(state,32,27) in 27 else
+    let grown = if size <= load_i64(state,8) then noop() else
+      let cap = ax_cap(size) in let buffer = ax_alloc(cap) in
+      let copied = memcpy(buffer,load_ptr(state,0),used) in let freed = ax_release(load_ptr(state,0)) in
+      let saved = store_ptr(state,0,buffer) in store_i64(state,8,cap) in
+    let buffer = load_ptr(state,0) in let kn = store_i32(buffer,used,i32(n)) in
+    let vn = store_i32(buffer,used + 4,i32(if deletion then -1 else value_size)) in
+    let copied_key = memcpy(ptr_add(buffer,used + 8),data(key),n) in
+    let copied_value = if deletion then null() else memcpy(ptr_add(buffer,used + 8 + n),data(value),m) in
+    let advanced = store_i64(state,16,size - 16) in let count = store_i64(state,24,load_i64(state,24) + 1) in 0
+
+effect(unsafe) fn kv_put(batch: KvBatch, key: Arr u8 n, value: Arr u8 m) -> i64 = kv_batch_add(batch,key,value,false)
+effect(unsafe) fn kv_delete(batch: KvBatch, key: Arr u8 n) -> i64 = kv_batch_add(batch,key,"",true)
+
+type KvWrite = { at: i64, status: i64 }
+effect(fs,unsafe) fn kv_write_step(fd: i64, buffer: ptr, n: i64, at: i64) -> KvWrite
+  = let wrote = rt_write(fd,ptr_add(buffer,at),n - at) in
+    if wrote > 0 then KvWrite { at = at + wrote, status = 0 } else
+      let code = i64(load_i32(rt_errno(),0)) in
+      KvWrite { at = at, status = if wrote < 0 && code == 4 then 0 else if wrote < 0 && code != 0 then code else 5 }
+
+effect(fs,unsafe) fn kv_write_all(fd: i64, buffer: ptr, n: i64) -> i64
+  = loop(step = KvWrite { at = 0, status = 0 }) while step.status == 0 && step.at < n
+      next(kv_write_step(fd,buffer,n,step.at)) yield step.status
+
+; A successful commit consumes the batch; a failed commit consumes it too.
+; Logging/sync completes before any row is published. I/O failure poisons this
+; handle, preventing acknowledgement of later writes until close/reopen.
+effect(fs,unsafe) fn kv_commit(db: KvDB, batch: KvBatch) -> i64
+  = let state = db.state in let pending = batch.state in let count = load_i64(pending,24) in
+    let length = load_i64(pending,16) + 16 in let end = load_i64(state,40) in
+    let buffer = load_ptr(pending,0) in
+    let status = if load_i64(state,120) != 0 then load_i64(state,120)
+      else if load_i64(pending,32) != 0 then load_i64(pending,32)
+      else if end + length > 4294967296 then 27
+      else if count == 0 then 0
+      else let detached = kv_detach(state) in if detached != 0 then detached else let reserved = kv_reserve(state,count) in if reserved != 0 then reserved else
+        let revision = store_i64(state,136,load_i64(state,136) + 1) in
+        let magic = store_i64(buffer,0,3544386019788085313) in let size = store_i64(buffer,8,length - 48) in
+        let records = store_i64(buffer,16,count) in
+        let checksum = store_i64(buffer,24,kv_hash_extend(kv_hash(buffer,24),ptr_add(buffer,32),length - 48)) in
+        let footer_size = store_i64(buffer,length - 16,length) in let footer = store_i64(buffer,length - 8,3544386015341008961) in
+        let written = kv_write_all(load_i64(state,0),buffer,length) in
+        let synced = if written != 0 then written else if load_i64(state,112) == 0 then 0
+          else if rt_sync_full(load_i64(state,0)) < 0 then 5 else 0 in
+        if synced != 0 then let poisoned = store_i64(state,120,synced) in synced else
+        let remapped = if end + length <= load_i64(state,32) && !rt_file_remap_each_write() then 0 else
+          let cap = ax_cap(end + length) in let mapped = rt_map_file(load_i64(state,0),cap) in
+          if mapped < 0 then 12 else
+            let unmapped = rt_munmap(load_ptr(state,24),load_i64(state,32)) in
+            let saved = store_ptr(state,24,ptr_from_i64(mapped)) in let size = store_i64(state,32,cap) in 0 in
+        if remapped != 0 then let poisoned = store_i64(state,120,remapped) in remapped else
+          let applied = kv_apply_frame(state,end + 32,count) in let advanced = store_i64(state,40,end + length) in let dirty = store_i64(state,216,0) in 0 in
+    let freed = kv_abort(batch) in status
+
+effect(unsafe) fn kv_get_span(db: KvDB, key: Arr u8 n) -> KvSpan
+  = let state = db.state in
+    if load_i64(state,120) != 0 then KvSpan { status = load_i64(state,120), found = false, key = null(), key_len = 0, value = null(), value_len = 0 }
+    else if n < 1 || n > 4026 then KvSpan { status = 22, found = false, key = null(), key_len = 0, value = null(), value_len = 0 } else
+    let hash = kv_hash(data(key),n) in let slot = kv_slot(state,data(key),n,hash) in
+    let table = load_ptr(state,48) in let offset = kv_offset(table,slot) in
+    if load_i64(state,120) != 0 then KvSpan { status = load_i64(state,120), found = false, key = null(), key_len = 0, value = null(), value_len = 0 } else
+    if offset <= 0 then KvSpan { status = 0, found = false, key = null(), key_len = 0, value = null(), value_len = 0 } else
+      let base = load_ptr(state,24) in let kn = i64(load_i32(base,offset)) in let vn = i64(load_i32(base,offset + 4)) in
+      if !kv_data_guard(state,offset,8 + kn + vn) then KvSpan { status = 84, found = false, key = null(), key_len = 0, value = null(), value_len = 0 } else
+      KvSpan { status = 0, found = true, key = ptr_add(base,offset + 8), key_len = kn, value = ptr_add(base,offset + 8 + kn), value_len = vn }
+
+effect(unsafe) fn kv_get(db: KvDB, key: Arr u8 n) -> KvValue
+  = let span = kv_get_span(db,key) in
+    if span.status != 0 || !span.found then KvValue { status = span.status, found = false, value = "" } else
+      let size = span.value_len in check size >= 0 in KvValue { status = 0, found = true, value = view(span.value,size) }
+
+effect(unsafe) fn kv_record_compare(state: ptr, a: i64, b: i64) -> i64
+  = let base = load_ptr(state,24) in
+    kv_compare(ptr_add(base,a + 8),i64(load_i32(base,a)),ptr_add(base,b + 8),i64(load_i32(base,b)))
+
+effect(unsafe) fn kv_prefix(key: ptr, n: i64) -> i64
+  = if n >= 8 then byte_swap64(load_i64(key,0)) else
+    loop(i = 0, prefix = 0) while i < 8
+      next(i + 1,wrapping_add(wrapping_mul(prefix,256),if i < n then i64(load_u8(key,i)) else 0)) yield prefix
+
+effect(unsafe) fn kv_u32(p: ptr, at: i64) -> i64 = bit_and(i64(load_i32(p,at)),4294967295)
+
+effect(unsafe) fn kv_heap_down(state: ptr, rows: ptr, start: i64, n: i64, root: i64) -> unit
+  = let value = kv_u32(rows,(start + root) * 12 + 8) in
+    let at = loop(i = root, done = false) while !done && i * 2 + 1 < n
+      next(let left = i * 2 + 1 in let right = left + 1 in
+           let child = if right < n && kv_record_compare(state,kv_u32(rows,(start + left) * 12 + 8),kv_u32(rows,(start + right) * 12 + 8)) < 0 then right else left in
+           let other = kv_u32(rows,(start + child) * 12 + 8) in
+           if kv_record_compare(state,value,other) >= 0 then i else let moved = store_i32(rows,(start + i) * 12 + 8,i32(other)) in child,
+           let left = i * 2 + 1 in let right = left + 1 in
+           let child = if right < n && kv_record_compare(state,kv_u32(rows,(start + left) * 12 + 8),kv_u32(rows,(start + right) * 12 + 8)) < 0 then right else left in
+           kv_record_compare(state,value,kv_u32(rows,(start + child) * 12 + 8)) >= 0) yield i in
+    store_i32(rows,(start + at) * 12 + 8,i32(value))
+
+effect(unsafe) fn kv_tie_sort(state: ptr, rows: ptr, start: i64, n: i64) -> unit
+  = let built = loop(i = n / 2) while i > 0 next(let done = kv_heap_down(state,rows,start,n,i - 1) in i - 1) yield i in
+    let sorted = loop(left = n) while left > 1
+      next(let a = load_i32(rows,start * 12 + 8) in let b = load_i32(rows,(start + left - 1) * 12 + 8) in
+           let x = store_i32(rows,start * 12 + 8,b) in let y = store_i32(rows,(start + left - 1) * 12 + 8,a) in
+           let down = kv_heap_down(state,rows,start,left - 1,0) in left - 1) yield left in noop()
+
+; General radix order on the cached first eight bytes; full byte comparison
+; resolves equal prefixes. Scratch mappings are exact sized and released.
+effect(unsafe) fn kv_order(state: ptr) -> unit
+  = if load_i64(state,96) != 0 then noop() else
+    let old = if load_i64(state,176) == 0 then noop() else kv_memory_free(load_ptr(state,80),load_i64(state,88) * 4) in
+    let cleared = store_ptr(state,80,null()) in let n = load_i64(state,64) in
+    let a = kv_memory(n * 12) in
+    let table = load_ptr(state,48) in let cap = load_i64(state,56) in let base = load_ptr(state,24) in
+    let filled = loop(i = 0, row = KvFill { at = 0, first = 0, different = 0 }) while i < cap
+      next(i + 1,kv_cache_row(table,base,a,i,row)) yield row.different in
+    let mask = stack_alloc(8) in let saved = store_i64(mask,0,filled) in
+    let highest = loop(byte = 7) while byte >= 0 && load_u8(mask,byte) == u8(0) next(byte - 1) yield byte in
+    let sorted = kv_radix_inplace(state,a,0,n,highest) in let ordered = a in
+    let packed = loop(i = 0) while i < n next(let stored = store_i32(ordered,i * 4,load_i32(ordered,i * 12 + 8)) in i + 1) yield i in
+    let bytes = (n * 4 + 4095) / 4096 * 4096 in let all = (n * 12 + 4095) / 4096 * 4096 in
+    let shrunk = if bytes < all then rt_munmap(ptr_add(ordered,bytes),all - bytes) else 0 in
+    let pointer = store_ptr(state,80,ordered) in let count = store_i64(state,88,n) in let owned = store_i64(state,176,1) in store_i64(state,96,1)
+
+effect(unsafe) fn kv_order_replace(state: ptr, key: ptr, n: i64, offset: i64) -> unit
+  = let order = load_ptr(state,80) in let base = load_ptr(state,24) in
+    let at = loop(lo = 0, hi = load_i64(state,88)) while lo < hi
+      next(let mid = (lo + hi) / 2 in let old = kv_u32(order,mid * 4) in
+           if kv_compare(ptr_add(base,old + 8),i64(load_i32(base,old)),key,n) < 0 then mid + 1 else lo,
+           let mid = (lo + hi) / 2 in let old = kv_u32(order,mid * 4) in
+           if kv_compare(ptr_add(base,old + 8),i64(load_i32(base,old)),key,n) < 0 then hi else mid) yield lo in
+    store_i32(order,at * 4,i32(offset))
+
+effect(unsafe) fn kv_scan(db: KvDB) -> KvCursor
+  = let built = kv_order(db.state) in KvCursor { state = db.state, at = 0, revision = load_i64(db.state,136) }
+
+effect(unsafe) fn kv_cursor_read(cursor: KvCursor) -> KvSpan
+  = let state = cursor.state in
+    if cursor.revision != load_i64(state,136) || load_i64(state,120) != 0 then
+      KvSpan { status = 22, found = false, key = null(), key_len = 0, value = null(), value_len = 0 }
+    else if cursor.at < 0 || cursor.at >= load_i64(state,88) then
+      KvSpan { status = 0, found = false, key = null(), key_len = 0, value = null(), value_len = 0 } else
+      let base = load_ptr(state,24) in let order = load_ptr(state,80) in let guard = kv_index_guard(state,order,cursor.at * 4) in
+      if !guard then KvSpan { status = 84, found = false, key = null(), key_len = 0, value = null(), value_len = 0 } else
+      let offset = kv_u32(order,cursor.at * 4) in
+      if !kv_data_guard(state,offset,8) then KvSpan { status = 84, found = false, key = null(), key_len = 0, value = null(), value_len = 0 } else
+      let kn = i64(load_i32(base,offset)) in let vn = i64(load_i32(base,offset + 4)) in
+      if !kv_data_guard(state,offset,8 + kn + vn) then KvSpan { status = 84, found = false, key = null(), key_len = 0, value = null(), value_len = 0 } else
+      KvSpan { status = 0, found = true, key = ptr_add(base,offset + 8), key_len = kn, value = ptr_add(base,offset + 8 + kn), value_len = vn }
+
+fn kv_next(cursor: KvCursor) -> KvCursor
+  = KvCursor { state = cursor.state, at = cursor.at + 1, revision = cursor.revision }
+
+effect(fs,unsafe) fn kv_sync(db: KvDB) -> i64
+  = if load_i64(db.state,120) != 0 then load_i64(db.state,120) else
+    if rt_sync_full(load_i64(db.state,0)) < 0 then let poisoned = store_i64(db.state,120,5) in 5 else kv_checkpoint_save(db.state)
+
+effect(fs,unsafe) fn kv_close(db: KvDB) -> i64
+  = let status = kv_sync(db) in
+    let invalidated = if status != 84 then 0 else let path = kv_index_path(db.state,"/index.axki\0") in rt_unlink(data(path)) in
+    let released = kv_release_state(db.state) in if status != 0 then status else released
+
+; Reusable caller-owned output, in the style of Find(key, scratch). The raw
+; destination is the same explicit unsafe boundary as a writable file buffer.
+type KvCopy = { status: i64, found: bool, size: i64 }
+effect(unsafe) fn kv_get_into(db: KvDB, key: Arr u8 n, destination: ptr, capacity: i64) -> KvCopy
+  = let value = kv_get_span(db,key) in
+    if value.status != 0 || !value.found then KvCopy { status = value.status, found = false, size = 0 }
+    else if capacity < value.value_len then KvCopy { status = 27, found = true, size = value.value_len }
+    else let copied = memcpy(destination,value.value,value.value_len) in KvCopy { status = 0, found = true, size = value.value_len }
+
+effect(unsafe) fn kv_count(db: KvDB) -> i64 = load_i64(db.state,64)
+
+; Index mappings bypass the general allocator's free-list retention. The data
+; log format remains AXONKV01; index.axki is an optional replaceable checkpoint.
+effect(unsafe) fn kv_memory(n: i64) -> ptr = rt_map(if n > 0 then n else 4096)
+effect(unsafe) fn kv_memory_free(p: ptr, n: i64) -> unit
+  = if p == null() then noop() else let freed = rt_munmap(p,if n > 0 then n else 4096) in noop()
+effect(unsafe) fn kv_offset(table: ptr, slot: i64) -> i64
+  = let raw = load_i32(table,slot * 8 + 4) in if raw == i32(-1) then -1 else bit_and(i64(raw),4294967295)
+
+effect(unsafe) fn kv_index_guard(state: ptr, p: ptr, at: i64) -> bool
+  = let snapshot = load_ptr(state,152) in
+    if snapshot == null() then true else
+    let offset = ptr_to_i64(p) + at - ptr_to_i64(snapshot) in
+    if offset < 256 || offset >= load_i64(state,192) then true else
+    let page = (offset - 256) / 4096 in let bitmap = load_ptr(state,184) in
+    if load_u8(bitmap,page) != u8(0) then true else
+    let begin = 256 + page * 4096 in let remain = load_i64(state,192) - begin in
+    let length = if remain < 4096 then remain else 4096 in
+    if kv_page_hash(ptr_add(snapshot,begin),length) != load_i64(snapshot,load_i64(state,192) + page * 8) then
+      let poisoned = store_i64(state,120,84) in false else let verified = store_u8(bitmap,page,u8(1)) in true
+
+effect(unsafe) fn kv_detach(state: ptr) -> i64
+  = let snapshot = load_ptr(state,152) in if snapshot == null() then 0 else
+    let checked = loop(page = 0, ok = true) while ok && page < load_i64(state,200)
+      next(page + 1,kv_index_guard(state,ptr_add(snapshot,256),page * 4096)) yield ok in
+    if !checked || !kv_data_guard(state,0,load_i64(state,40)) then 84 else
+    let table_bytes = load_i64(state,56) * 8 in let order_bytes = load_i64(state,88) * 4 in
+    let table = kv_memory(table_bytes) in let copied_table = memcpy(table,load_ptr(state,48),table_bytes) in
+    let order = kv_memory(order_bytes) in let copied_order = memcpy(order,load_ptr(state,80),order_bytes) in
+    let saved_table = store_ptr(state,48,table) in let saved_order = store_ptr(state,80,order) in
+    let owns_table = store_i64(state,168,1) in let owns_order = store_i64(state,176,1) in
+    let freed = kv_memory_free(snapshot,load_i64(state,160)) in let cleared = store_ptr(state,152,null()) in
+    let bitmap = ax_release(load_ptr(state,184)) in let cleared_bitmap = store_ptr(state,184,null()) in
+    let data_bitmap = ax_release(load_ptr(state,224)) in let cleared_data = store_ptr(state,224,null()) in 0
+
+effect(unsafe) fn kv_index_path(state: ptr, name: Arr u8 n) -> Arr u8 _
+  = let p = load_ptr(state,144) in let length = rt_cstrlen(p) in check length >= 0 in concat(view(p,length),name)
+
+effect(fs,unsafe) fn kv_checkpoint_load(state: ptr, end: i64) -> bool
+  = let name = kv_index_path(state,"/index.axki\0") in let fd = rt_open(data(name),0) in
+    if fd < 0 then false else
+    let size = rt_file_size(fd) in let mapped = if size < 256 || size > 350000000 then -1 else rt_map_file(fd,size) in
+    let closed = rt_close(fd) in if mapped < 0 then false else
+    let index = ptr_from_i64(mapped) in let identity = stack_alloc(56) in let stat = rt_file_identity(load_i64(state,0),identity) in
+    let cap = load_i64(index,32) in let n = load_i64(index,40) in
+    let valid = load_i64(index,0) == 3555667382098090049 && load_i64(index,8) == 2 && load_i64(index,16) == end &&
+      load_i64(index,24) == kv_hash_extend(kv_hash(index,24),ptr_add(index,32),224) &&
+      cap >= 1024 && cap <= 33554432 && bit_and(cap,cap - 1) == 0 && n >= 0 && n <= 16777216 && n * 2 <= cap &&
+      load_i64(index,48) == n && load_i64(index,56) == cap * 8 && load_i64(index,64) == 256 + cap * 8 &&
+      load_i64(index,72) == 256 + cap * 8 + n * 4 && load_i64(index,88) == (cap * 8 + n * 4 + 4095) / 4096 &&
+      load_i64(index,80) == size && load_i64(index,160) == load_i64(index,72) + load_i64(index,88) * 8 && load_i64(index,168) == (end + 4095) / 4096 && size == load_i64(index,160) + load_i64(index,168) * 8 &&
+      load_i64(index,152) >= n && load_i64(index,152) <= cap && stat == 0 && kv_equal(identity,ptr_add(index,96),56) in
+    if !valid || rt_seek(load_i64(state,0),end) != end then let freed = kv_memory_free(index,size) in false else
+    let snapshot = store_ptr(state,152,index) in let bytes = store_i64(state,160,size) in
+    let table = store_ptr(state,48,ptr_add(index,256)) in let capacity = store_i64(state,56,cap) in
+    let live = store_i64(state,64,n) in let occupied = store_i64(state,72,load_i64(index,152)) in
+    let order = store_ptr(state,80,ptr_add(index,load_i64(index,64))) in let count = store_i64(state,88,n) in
+    let valid_order = store_i64(state,96,1) in let saved_end = store_i64(state,40,end) in
+    let pages = load_i64(index,88) in let bitmap = store_ptr(state,184,calloc(pages,1)) in
+    let body_end = store_i64(state,192,load_i64(index,72)) in let page_count = store_i64(state,200,pages) in
+    let data_bitmap = store_ptr(state,224,calloc(load_i64(index,168),1)) in
+    let data_hashes = store_i64(state,232,load_i64(index,160)) in let data_pages = store_i64(state,240,load_i64(index,168)) in
+    let clean = store_i64(state,216,1) in true
+
+effect(fs,unsafe) fn kv_checkpoint_save(state: ptr) -> i64
+  = if load_i64(state,216) != 0 then 0 else
+    let detached = kv_detach(state) in if detached != 0 then detached else
+    let sorted = kv_order(state) in let compacted = kv_compact(state) in if compacted != 0 then compacted else let n = load_i64(state,64) in let cap = load_i64(state,56) in
+    let table_bytes = cap * 8 in let order_bytes = n * 4 in let body_end = 256 + table_bytes + order_bytes in
+    let pages = (table_bytes + order_bytes + 4095) / 4096 in let data_pages = (load_i64(state,40) + 4095) / 4096 in let total_pages = pages + data_pages in let total = body_end + total_pages * 8 in
+    let header = calloc(1,256) in let magic = store_i64(header,0,3555667382098090049) in let version = store_i64(header,8,2) in
+    let end = store_i64(header,16,load_i64(state,40)) in let capacity = store_i64(header,32,cap) in
+    let live = store_i64(header,40,n) in let order_count = store_i64(header,48,n) in let table_size = store_i64(header,56,table_bytes) in
+    let order_offset = store_i64(header,64,256 + table_bytes) in let checksum_offset = store_i64(header,72,body_end) in
+    let file_size = store_i64(header,80,total) in let page_count = store_i64(header,88,pages) in
+    let occupied = store_i64(header,152,load_i64(state,72)) in
+    let data_start = store_i64(header,160,body_end + pages * 8) in let data_count = store_i64(header,168,data_pages) in
+    let stat = rt_file_identity(load_i64(state,0),ptr_add(header,96)) in
+    let header_hash = store_i64(header,24,kv_hash_extend(kv_hash(header,24),ptr_add(header,32),224)) in
+    let checksums = kv_memory(total_pages * 8) in let table = load_ptr(state,48) in let order = load_ptr(state,80) in
+    let hashed = loop(page = 0) while page < pages
+      next(let at = page * 4096 in let p = if at < table_bytes then ptr_add(table,at) else ptr_add(order,at - table_bytes) in
+           let remain = table_bytes + order_bytes - at in let length = if remain < 4096 then remain else 4096 in
+           let saved = store_i64(checksums,page * 8,kv_page_hash(p,length)) in page + 1) yield page in
+    let data_hashed = loop(page = 0) while page < data_pages
+      next(let at = page * 4096 in let remain = load_i64(state,40) - at in let length = if remain < 4096 then remain else 4096 in
+           let saved = store_i64(checksums,(pages + page) * 8,kv_page_hash(ptr_add(load_ptr(state,24),at),length)) in page + 1) yield page in
+    let temporary = kv_index_path(state,"/index.tmp\0") in let destination = kv_index_path(state,"/index.axki\0") in
+    let fd = if stat < 0 then -1 else rt_open(data(temporary),rt_open_write()) in
+    let status = if fd < 0 then 5 else
+      if kv_write_all(fd,header,256) != 0 || kv_write_all(fd,table,table_bytes) != 0 || kv_write_all(fd,order,order_bytes) != 0 ||
+         kv_write_all(fd,checksums,total_pages * 8) != 0 || rt_sync_full(fd) < 0 then 5 else 0 in
+    let closed = if fd < 0 then -1 else rt_close(fd) in
+    let published = if status != 0 || closed < 0 then 5 else if rt_rename(data(temporary),data(destination)) < 0 || rt_fsync(load_i64(state,16)) < 0 then 5 else 0 in
+    let freed = ax_release(header) in let freed_hashes = kv_memory_free(checksums,total_pages * 8) in
+    if published != 0 then let poisoned = store_i64(state,120,published) in published else let clean = store_i64(state,216,1) in 0
+
+type KvCompact = { at: i64, end: i64, status: i64 }
+effect(fs,unsafe) fn kv_compact_chunk(state: ptr, fd: i64, first: i64, end: i64) -> KvCompact
+  = let order = load_ptr(state,80) in let base = load_ptr(state,24) in let n = load_i64(state,88) in
+    let last = loop(i = first, bytes = 0) while i < n && (i == first || bytes + 8 + i64(load_i32(base,kv_u32(order,i * 4))) + i64(load_i32(base,kv_u32(order,i * 4) + 4)) <= 1048576)
+      next(i + 1,bytes + 8 + i64(load_i32(base,kv_u32(order,i * 4))) + i64(load_i32(base,kv_u32(order,i * 4) + 4))) yield i in
+    let payload = loop(i = first, bytes = 0) while i < last
+      next(i + 1,bytes + 8 + i64(load_i32(base,kv_u32(order,i * 4))) + i64(load_i32(base,kv_u32(order,i * 4) + 4))) yield bytes in
+    let length = payload + 48 in
+    if end < 4096 || end > 4294967296 - length then KvCompact { at = first, end = end, status = 27 } else
+    let buffer = kv_memory(length) in
+    let magic = store_i64(buffer,0,3544386019788085313) in let size = store_i64(buffer,8,payload) in let count = store_i64(buffer,16,last - first) in
+    let copied = loop(i = first, at = 32) while i < last
+      next(i + 1,let old = kv_u32(order,i * 4) in let bytes = 8 + i64(load_i32(base,old)) + i64(load_i32(base,old + 4)) in
+           let copy = memcpy(ptr_add(buffer,at),ptr_add(base,old),bytes) in
+           let saved = store_i32(order,i * 4,i32(end + at)) in at + bytes) yield at in
+    let checksum = store_i64(buffer,24,kv_hash_extend(kv_hash(buffer,24),ptr_add(buffer,32),payload)) in
+    let footer_size = store_i64(buffer,length - 16,length) in let footer = store_i64(buffer,length - 8,3544386015341008961) in
+    let wrote = kv_write_all(fd,buffer,length) in let freed = kv_memory_free(buffer,length) in
+    KvCompact { at = last, end = end + length, status = wrote }
+
+; Build a sorted live-data generation, fsync it, rename atomically, and only
+; then publish its mapping. A crash at every boundary leaves a complete old
+; or new generation. Old cache fingerprints never match a replacement inode.
+effect(fs,unsafe) fn kv_compact(state: ptr) -> i64
+  = let temporary = kv_index_path(state,"/compact.tmp\0") in let destination = kv_index_path(state,"/store.axkv\0") in
+    let fd = rt_open(data(temporary),rt_open_write() + 1) in
+    if fd < 0 then 5 else
+    let header = kv_write_all(fd,load_ptr(state,24),4096) in
+    let written = loop(row = KvCompact { at = 0, end = 4096, status = header }) while row.status == 0 && row.at < load_i64(state,88)
+      next(kv_compact_chunk(state,fd,row.at,row.end)) yield row in
+    let synced = if written.status != 0 then written.status else if rt_sync_full(fd) < 0 || rt_seek(fd,written.end) != written.end then 5 else 0 in
+    let capacity = ax_cap(written.end) in let mapped = if synced != 0 then -1 else rt_map_file(fd,capacity) in
+    let published = if mapped < 0 then 5 else if rt_rename(data(temporary),data(destination)) < 0 || rt_fsync(load_i64(state,16)) < 0 then 5 else 0 in
+    if published != 0 then
+      let unmapped = if mapped < 0 then 0 else rt_munmap(ptr_from_i64(mapped),capacity) in let closed = rt_close(fd) in
+      let poisoned = store_i64(state,120,published) in published else
+    let old_map = rt_munmap(load_ptr(state,24),load_i64(state,32)) in let old_file = rt_close(load_i64(state,0)) in
+    let descriptor = store_i64(state,0,fd) in let base = store_ptr(state,24,ptr_from_i64(mapped)) in let size = store_i64(state,32,capacity) in
+    let end = store_i64(state,40,written.end) in let revision = store_i64(state,136,load_i64(state,136) + 1) in
+    let clear = memset(load_ptr(state,48),i32(0),load_i64(state,56) * 8) in
+    let live = store_i64(state,64,0) in let occupied = store_i64(state,72,0) in let invalid = store_i64(state,96,0) in
+    let restored = loop(i = 0) while i < load_i64(state,88)
+      next(let applied = kv_apply(state,kv_u32(load_ptr(state,80),i * 4)) in i + 1) yield i in
+    let valid = store_i64(state,96,1) in
+    ; Darwin finalizes writer timestamps on close. Reopen a settled descriptor
+    ; before binding the checkpoint identity, including on Linux for parity.
+    let finalized = rt_close(fd) in let reopened = rt_open(data(destination),rt_open_update()) in
+    let descriptor = store_i64(state,0,reopened) in
+    if old_map < 0 || old_file < 0 || finalized < 0 || reopened < 0 || rt_seek(reopened,written.end) != written.end then let poisoned = store_i64(state,120,5) in 5 else 0
+
+; Verify data pages once on access, including unchanged-timestamp bit rot.
+; Reopen defers these checks; full-value verification in the benchmark charges
+; them to verify-reopen. A mutation detaches only after checking every page.
+effect(unsafe) fn kv_data_guard(state: ptr, at: i64, bytes: i64) -> bool
+  = let snapshot = load_ptr(state,152) in if snapshot == null() then true else
+    if at < 0 || bytes < 0 || at > load_i64(state,40) || bytes > load_i64(state,40) - at then
+      let poisoned = store_i64(state,120,84) in false else
+    let end = (at + bytes + 4095) / 4096 in let bitmap = load_ptr(state,224) in let base = load_ptr(state,24) in
+    loop(page = at / 4096, ok = true) while ok && page < end
+      next(page + 1,if load_u8(bitmap,page) != u8(0) then true else
+           let begin = page * 4096 in let remain = load_i64(state,40) - begin in let length = if remain < 4096 then remain else 4096 in
+           if kv_page_hash(ptr_add(base,begin),length) != load_i64(snapshot,load_i64(state,232) + page * 8) then
+             let poisoned = store_i64(state,120,84) in false else let verified = store_u8(bitmap,page,u8(1)) in true) yield ok
+
+; Bounded-depth American-flag radix partitioning uses one 12-byte prefix/offset
+; buffer. Equal eight-byte prefixes fall back to full byte-key heap ordering.
+; Depth is at most eight, independent of key length and row count.
+effect(unsafe) fn kv_radix_inplace(state: ptr, rows: ptr, first: i64, end: i64, byte: i64) -> unit
+  = if end - first <= 1 then noop() else if byte < 0 then kv_tie_sort(state,rows,first,end - first) else
+    let counts = stack_alloc(2048) in let positions = stack_alloc(2048) in let boundaries = stack_alloc(2048) in
+    let zero = memset(counts,i32(0),2048) in
+    let counted = loop(i = first) while i < end next(let digit = i64(load_u8(rows,i * 12 + byte)) in
+      let added = store_i64(counts,digit * 8,load_i64(counts,digit * 8) + 1) in i + 1) yield i in
+    let starts = loop(digit = 0, at = first) while digit < 256
+      next(digit + 1,let begin = store_i64(positions,digit * 8,at) in let stop = at + load_i64(counts,digit * 8) in
+           let saved = store_i64(boundaries,digit * 8,stop) in stop) yield at in
+    let partitioned = loop(bucket = 0) while bucket < 256
+      next(let swapped = loop(at = load_i64(positions,bucket * 8)) while at < load_i64(boundaries,bucket * 8)
+        next(let digit = i64(load_u8(rows,at * 12 + byte)) in
+             if digit == bucket then let advanced = store_i64(positions,bucket * 8,at + 1) in at + 1 else
+             let target = load_i64(positions,digit * 8) in
+             let prefix = load_i64(rows,at * 12) in let offset = load_i32(rows,at * 12 + 8) in
+             let a = store_i64(rows,at * 12,load_i64(rows,target * 12)) in let b = store_i32(rows,at * 12 + 8,load_i32(rows,target * 12 + 8)) in
+             let c = store_i64(rows,target * 12,prefix) in let d = store_i32(rows,target * 12 + 8,offset) in
+             let advanced = store_i64(positions,digit * 8,target + 1) in at) yield at in bucket + 1) yield bucket in
+    let sorted = loop(bucket = 0, begin = first) while bucket < 256
+      next(bucket + 1,let stop = load_i64(boundaries,bucket * 8) in let sorted = if stop - begin > 1 then kv_radix_inplace(state,rows,begin,stop,byte - 1) else noop() in stop) yield begin in noop()
+
+type KvFill = { at: i64, first: i64, different: i64 }
+effect(unsafe) fn kv_cache_row(table: ptr, base: ptr, rows: ptr, i: i64, row: KvFill) -> KvFill
+  = let offset = kv_offset(table,i) in if offset <= 0 then row else
+    let prefix = kv_prefix(ptr_add(base,offset + 8),i64(load_i32(base,offset))) in
+    let saved = store_i64(rows,row.at * 12,prefix) in let stored = store_i32(rows,row.at * 12 + 8,i32(offset)) in
+    let first = if row.at == 0 then prefix else row.first in
+    KvFill { at = row.at + 1, first = first, different = bit_or(row.different,bit_xor(prefix,first)) }

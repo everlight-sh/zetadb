@@ -1,0 +1,14 @@
+import "../../src/document/maintenance.neo"
+effect(fs,env,process,unsafe) fn main() -> unit
+  = let options=document_options() with { history=2 } in let opened=document_open(cli_arg(1).value,options) in
+    let first=document_commit(opened,document_create_collection(document_begin(document_view(opened)),"items")) in
+    let tx=document_write(document_begin(document_view(first)),"items","a",json_parse("{\"v\":1}").value,"insert",options) in
+    let second=document_commit(first,tx) in let snapshot=document_view(second) in
+    let third=document_commit(second,document_write(document_begin(snapshot),"items","a",json_parse("{\"v\":2}").value,"replace",options)) in
+    let stale_checkpoint=document_checkpoint(second) in check stale_checkpoint.status==409 in
+    let stale=document_commit(second,document_begin(snapshot)) in
+    let fourth=document_commit(third,document_write(document_begin(document_view(third)),"items","a",json_parse("{\"v\":3}").value,"replace",options)) in
+    let expired=document_watch(document_view(fourth),0,9223372036854775807,"",doc_object(),doc_object(),100) in
+    let closed=document_close(fourth) in
+    let retained=document_get(snapshot,"items","a") in
+    let output=print_out(concat("{\"expired\":",int_text(expired.status),",\"stale\":",int_text(stale.status),",\"closed\":",int_text(closed),",\"retained\":",retained.value.raw,"}\n")) in noop()

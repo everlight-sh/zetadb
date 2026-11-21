@@ -1,0 +1,41 @@
+import "../../src/document/model.neo"
+import "std:io"
+type PositionsProbe = {rows:DocumentRows,index:DocumentPositions}
+fn positions_probe_index(borrow rows:Arr DocumentRecord n,collisions:bool) -> DocumentPositions
+  = if !collisions then document_primary_positions(rows) else
+    loop(i=0,index=document_positions_collisions(n)) while i<n next(i+1,check i>=0 && i<n in document_positions_put(index,rows,rows[i].collection,rows[i].key,i)) yield index
+fn positions_probe_answer(borrow state:PositionsProbe,borrow queries:Arr Json n) -> Json
+  = let answers=arr(i in 0..n) let collection=doc_text(doc_field(queries[i],"c")) in let key=doc_text(doc_field(queries[i],"k")) in
+      let found=document_positions_get_vector(state.index,state.rows,collection,key) in let at=match found {None=> -1,Some(v)=>v} in
+      let value=if at<0 then json_value_null() else match document_rows_get(state.rows,at) {None=>json_value_null(),Some(row)=>let atom=doc_value_get_atom(row.document,"v") in check atom.integer in json_value_int(atom.value)} in
+      json_value_array(arr(j in 0..2) if j==0 then json_value_int(at) else value).value in
+    json_value_object(arr(i in 0..3) if i==0 then "count" else if i==1 then "slots" else "answers",
+      arr(i in 0..3) if i==0 then json_value_int(document_positions_len(state.index)) else if i==1 then json_value_int(len(state.index.slots)) else json_value_array(answers).value).value
+fn positions_probe_step(move state:PositionsProbe,command:Json) -> PositionsProbe
+  = let op=doc_text(doc_field(command,"op")) in let collection=doc_text(doc_field(command,"c")) in let key=doc_text(doc_field(command,"k")) in
+    if str_equal(op,"reserve") then PositionsProbe {rows=state.rows,index=document_positions_reserve_vector(state.index,state.rows,json_get_atom(command,"n").value)} else
+    if str_equal(op,"rebuild") then
+      let active=loop(i=0,out=document_rows_empty()) while i<document_rows_len(state.rows) next(i+1,match document_rows_get(state.rows,i) {None=>out,Some(row)=>if row.document.kind==1 then out else document_rows_push(out,row)}) yield out in
+      let records=document_rows_records(active) in PositionsProbe {rows=active,index=positions_probe_index(records,state.index.collisions)} else
+    let found=document_positions_get_vector(state.index,state.rows,collection,key) in let at=match found {None=> -1,Some(v)=>v} in
+    if str_equal(op,"delete") then let index=document_positions_delete_vector(state.index,state.rows,collection,key) in
+      PositionsProbe {index=index,rows=if at<0 then state.rows else document_rows_set(state.rows,at,document_record("","",json_value_null()))} else
+    let position=if at<0 then document_rows_len(state.rows) else at in let record=document_record(collection,key,doc_set(doc_object(),"v",doc_field(command,"v"))) in
+    let rows=if at<0 then document_rows_push(state.rows,record) else document_rows_set(state.rows,at,record) in
+    PositionsProbe {rows=rows,index=document_positions_put_vector(state.index,rows,collection,key,position)}
+effect(fs,env) fn main() -> unit
+  = let input=cli_arg(1) in let cases=json_array_values(json_parse(fs_read(input.value).value).value) in
+    let ran=loop(i=0) while i<len(cases) next(
+      check i>=0 && i<len(cases) in let test=cases[i] in let originals=json_array_values(doc_field(test,"records")) in
+      let records=arr(j in 0..len(originals)) check j>=0 && j<len(originals) in document_record(doc_text(doc_field(originals[j],"c")),doc_text(doc_field(originals[j],"k")),doc_set(doc_object(),"v",doc_field(originals[j],"v"))) in
+      let queries=json_array_values(doc_field(test,"queries")) in let commands=json_array_values(doc_field(test,"commands")) in
+      let rows=loop(j=0,out=document_rows_empty()) while j<len(records) next(j+1,check j>=0 && j<len(records) in document_rows_push(out,records[j])) yield out in
+      let index=positions_probe_index(records,json_bool(doc_field(test,"collisions")).value) in
+      let direct=loop(j=0,ok=true) while ok && j<len(queries) next(j+1,check j>=0 && j<len(queries) in
+        let query=queries[j] in let a=document_positions_get(index,records,doc_text(doc_field(query,"c")),doc_text(doc_field(query,"k"))) in
+        let b=document_positions_get_vector(index,rows,doc_text(doc_field(query,"c")),doc_text(doc_field(query,"k"))) in match a {None=>match b {None=>true,Some(v)=>false},Some(v)=>match b {None=>false,Some(w)=>v==w}}) yield ok in check direct in
+      let state=PositionsProbe {rows=rows,index=index} in let initial=print_out(concat(positions_probe_answer(state,queries).raw,"\n")) in
+      let done=loop(j=0,state=state) while j<len(commands) next(j+1,
+        check j>=0 && j<len(commands) in let before=positions_probe_answer(state,queries) in let changed=positions_probe_step(state,commands[j]) in
+        let retained=positions_probe_answer(state,queries) in check str_equal(before.raw,retained.raw) in
+        let shown=print_out(concat(positions_probe_answer(changed,queries).raw,"\n")) in changed) yield state in i+1) yield i in noop()

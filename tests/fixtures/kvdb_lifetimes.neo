@@ -1,0 +1,17 @@
+import "../../src/db.neo"
+
+effect(fs,env,unsafe) fn main() -> i64
+  = let path = env_get("ZETADB_DIR") in let opened = kv_open(path.value,true) in
+    if opened.status != 0 then 1 else
+    let batch = kv_batch() in let a = kv_put(batch,"key","abcdefgh") in let b = kv_put(batch,"empty","") in
+    let committed = kv_commit(opened.db,batch) in let owned = kv_get(opened.db,"key") in
+    let cursor = kv_scan(opened.db) in let buffer = ax_alloc(32) in let fill = memset(buffer,i32(165),32) in
+    let small = kv_get_into(opened.db,"key",buffer,1) in let empty = kv_get_into(opened.db,"empty",null(),0) in
+    let canary = loop(i = 0, ok = true) while ok && i < 32 next(i + 1,load_u8(buffer,i) == u8(165)) yield ok in
+    let batch = kv_batch() in let large = arr(i in 0..65537) u8(i % 251) in
+    let staged = kv_put(batch,"key",large) in let updated = kv_commit(opened.db,batch) in
+    let stale = kv_cursor_read(cursor) in let count = kv_count(opened.db) in let closed = kv_close(opened.db) in
+    let freed = ax_release(buffer) in
+    if a == 0 && b == 0 && committed == 0 && owned.status == 0 && owned.found && str_equal(owned.value,"abcdefgh") &&
+       small.status == 27 && small.found && small.size == 8 && empty.status == 0 && empty.found && empty.size == 0 &&
+       canary && staged == 0 && updated == 0 && stale.status != 0 && count == 2 && closed == 0 then 0 else 1

@@ -1,0 +1,26 @@
+import "../../src/document/api.neo"
+import "std:io"
+effect(fs,env,process,unsafe) fn main() -> unit
+  = let path=cli_arg(1).value in let options=document_options() in
+    let opened=document_open(path,options) in check opened.status==0 in
+    let created=document_commit(opened,document_create_collection(document_begin(opened.snapshot),"items")) in check created.status==0 in
+    let rows=arr(i in 0..8) doc_set(doc_set(doc_object(),"n",json_value_int(i)),"text",doc_string("é😀")) in
+    let tx=loop(i=0,tx=document_begin(created.snapshot)) while i<8 next(i+1,document_write(tx,"items",int_text(i),check i>=0 && i<8 in rows[i],"insert",options)) yield tx in
+    let saved=document_commit(created,tx) in check saved.status==0 in let snapshot=saved.snapshot in
+    let detached=match hashmap_get(snapshot.state.read.collections,"items") {None=>false,Some(range)=>
+      check len(range.cached)>0 && len(snapshot.state.records)>0 in
+      let cached_bytes=range.cached[0].document.raw in let source_bytes=snapshot.state.records[0].document.raw in
+      ptr_to_i64(data(cached_bytes))!=ptr_to_i64(data(source_bytes))} in check detached in
+    let extra=document_read_cache_bytes(snapshot.state.read) in check extra>0 in
+    let base=document_state_size(snapshot.state)-extra in check base>=1024 in
+    let pipeline=json_parse("[{\"$sort\":{\"n\":1}}]").value in let original=document_aggregate(snapshot,"items",pipeline,options) in check original.status==0 in
+    let closed=document_close(saved) in check closed==0 in
+    let small=options with {max_memory=base} in let limited=document_open(path,small) in check limited.status==0 && document_read_cache_bytes(limited.snapshot.state.read)==0 in
+    let refreshed=document_commit(limited,document_write(document_begin(limited.snapshot),"items","0",check len(rows)>0 in rows[0],"replace",small)) in check refreshed.status==0 && document_read_cache_bytes(refreshed.snapshot.state.read)==0 in
+    let result=document_aggregate(refreshed.snapshot,"items",pipeline,small) in check result.status==0 && str_equal(result.value.raw,original.value.raw) in
+    let closed=document_close(refreshed) in check closed==0 in
+    let refused=document_open(path,options with {max_memory=base-1}) in check refused.status==27 in let ignored=document_close(refused) in
+    let final=document_open(path,options) in check final.status==0 in let result=document_aggregate(final.snapshot,"items",pipeline,options) in
+    check result.status==0 && str_equal(result.value.raw,original.value.raw) in let closed=document_close(final) in check closed==0 in
+    let retained=document_aggregate(snapshot,"items",pipeline,options) in check retained.status==0 && str_equal(retained.value.raw,original.value.raw) in
+    let shown=print_out(concat("{\"base\":",int_text(base),",\"cache\":",int_text(extra),",\"value\":",retained.value.raw,"}\n")) in noop()

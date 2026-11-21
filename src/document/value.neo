@@ -1,0 +1,185 @@
+import "std:json"
+import "std:vec"
+
+; Database JSON semantics live here, outside the compiler and raw KV engine.
+type DocResult = { status:i64, value:Json }
+fn doc_ok(move value:Json) -> DocResult = DocResult { status=0,value=value }
+fn doc_error(status:i64) -> DocResult = DocResult { status=status,value=json_value_null() }
+fn doc_object() -> Json = json_parse("{}").value
+fn doc_array() -> Json = json_parse("[]").value
+fn doc_text(value:Json) -> Arr u8 _ = json_text(value).value
+fn doc_field(value:Json,borrow key:Arr u8 _) -> Json = json_get(value,key).value
+fn doc_string(borrow value:Arr u8 _) -> Json = json_value_string(value).value
+fn doc_vec(vector:Vec<Json>) -> Arr Json _
+  = let n=vec_len(vector) in check n>=0 in arr(i in 0..n) match vec_get(vector,i) { Some(value)=>value,None=>json_value_null() }
+fn doc_list(borrow values:Arr Json n) -> Json = json_value_array(values).value
+fn doc_append(values:Arr Json n,value:Json) -> Arr Json _
+  = arr(i in 0..n+1) if i==n then value else check i>=0 && i<n in values[i]
+fn doc_set(object:Json,key:Arr u8 _,value:Json) -> Json
+  = json_object_set(if object.kind==6 then object else doc_object(),key,value).value
+fn doc_remove(object:Json,borrow key:Arr u8 _) -> Json
+  = let keys=json_object_keys(object) in
+    let filtered=loop(i=0,out=vec_empty::<Json>()) while i<len(keys)
+      next(i+1,check i>=0 && i<len(keys) in if str_equal(keys[i],key) then out else vec_push(out,doc_string(keys[i]))) yield doc_vec(out) in
+    json_value_object(arr(i in 0..len(filtered)) check i>=0 && i<len(filtered) in doc_text(filtered[i]),
+      arr(i in 0..len(filtered)) check i>=0 && i<len(filtered) in doc_field(object,doc_text(filtered[i]))).value
+fn doc_path(value:Json,borrow path:Arr u8 _) -> Json
+  = let dot=str_find(path,".") in
+    if !dot.present then doc_field(value,path) else doc_path(doc_field(value,str_slice(path,0,dot.value)),str_slice(path,dot.value+1,len(path)))
+fn doc_compare_bytes(a:Arr u8 n,b:Arr u8 m) -> i64
+  = let size=if n<m then n else m in
+    let order=loop(i=0,result=0) while result==0 && i<size next(i+1,
+      check i>=0 && i<n && i<m in if a[i]<b[i] then -1 else if a[i]>b[i] then 1 else 0) yield result in
+    if order!=0 then order else if n<m then -1 else if n>m then 1 else 0
+fn doc_compare(a:Json,b:Json) -> i64
+  = if a.kind<=1 && b.kind<=1 then 0 else if a.kind!=b.kind then if a.kind<b.kind then -1 else 1 else
+    if a.kind==3 then
+      let x=json_int(a) in let y=json_int(b) in
+      if x.ok && y.ok then if x.value<y.value then -1 else if x.value>y.value then 1 else 0 else
+      let xf=json_float(a).value in let yf=json_float(b).value in
+      ; Compare mixed integers without rounding integers above 2^53 to f64.
+      if x.ok && !y.ok then
+        if yf>=9223372036854775808.0 then -1 else if yf< -9223372036854775808.0 then 1 else
+        let yi=i64(yf) in if x.value<yi then -1 else if x.value>yi then 1 else if yf>f64(yi) then -1 else if yf<f64(yi) then 1 else 0
+      else if !x.ok && y.ok then 0-doc_compare(b,a)
+      else if xf<yf then -1 else if xf>yf then 1 else 0
+    else if a.kind==4 then doc_compare_bytes(doc_text(a),doc_text(b))
+    else doc_compare_bytes(json_compact(a.raw),json_compact(b.raw))
+fn doc_equal(a:Json,b:Json) -> bool = doc_compare(a,b)==0
+fn doc_scalar_identity(value:Json) -> Arr u8 _
+  = if value.kind<=1 then "null" else if value.kind!=3 then json_compact(value.raw) else
+    let integer=json_int(value) in if integer.ok then int_text(integer.value) else let number=json_float(value).value in
+    if number>= -9223372036854775808.0 && number<9223372036854775808.0 then
+      let rounded=i64(number) in if number==f64(rounded) then int_text(rounded) else json_value_float(number).value.raw
+    else json_value_float(number).value.raw
+fn doc_validate(value:Json,depth:i64) -> i64
+  = if depth>16 then 27 else if value.kind==3 then
+      let integer=json_int(value) in
+      if integer.ok then 0 else if !str_find(value.raw,".").present && !str_find(value.raw,"e").present && !str_find(value.raw,"E").present then 34
+      else if json_float(value).ok then 0 else 34
+    else if value.kind==5 then let values=json_array_values(value) in
+      loop(i=0,status=0) while status==0 && i<len(values) next(i+1,check i>=0 && i<len(values) in doc_validate(values[i],depth+1)) yield status
+    else if value.kind==6 then let count=value.count in
+      if count>4096 then 27 else
+      loop(i=0,status=0) while status==0 && i<count next(i+1,
+        let key=json_object_key_at(value,i).value in
+        let duplicate=loop(j=0,found=false) while !found && j<i next(j+1,str_equal(key,json_object_key_at(value,j).value)) yield found in
+        if duplicate then 22 else doc_validate(json_object_value_at(value,i).value,depth+1)) yield status
+    else if value.kind==0 then 22 else 0
+fn doc_checked_add(a:i64,b:i64) -> DocResult
+  = if (b>0 && a>9223372036854775807-b) || (b<0 && a< -9223372036854775808-b) then doc_error(34) else doc_ok(json_value_int(a+b))
+fn doc_checked_mul(a:i64,b:i64) -> DocResult
+  = if a==0 || b==0 then doc_ok(json_value_int(0)) else
+    if (a== -9223372036854775808 && b== -1) || (b== -9223372036854775808 && a== -1) then doc_error(34) else
+    let product=wrapping_mul(a,b) in if product/b!=a then doc_error(34) else doc_ok(json_value_int(product))
+fn doc_expression(row:Json,expression:Json,depth:i64) -> DocResult
+  = if depth>32 then doc_error(27) else
+    if expression.kind==4 && str_starts(doc_text(expression),"$") then
+      let path=doc_text(expression) in let value=doc_path(row,str_slice(path,1,len(path))) in doc_ok(if value.kind==0 then json_value_null() else value)
+    else if expression.kind!=6 then doc_ok(expression) else
+    let keys=json_object_keys(expression) in if len(keys)!=1 then doc_error(22) else
+    let op=check len(keys)==1 in keys[0] in let argument=doc_field(expression,op) in
+    if str_equal(op,"$literal") then doc_ok(argument)
+    else if str_equal(op,"$lower") || str_equal(op,"$upper") then
+      let value=doc_expression(row,argument,depth+1) in if value.status!=0 || value.value.kind!=4 then doc_error(22) else
+      let text=doc_text(value.value) in doc_ok(doc_string(arr(i in 0..len(text)) check i>=0 && i<len(text) in
+        let c=i64(text[i]) in u8(if str_equal(op,"$lower") && c>=65 && c<=90 then c+32 else if str_equal(op,"$upper") && c>=97 && c<=122 then c-32 else c)))
+    else if argument.kind!=5 then doc_error(22) else
+      let args=json_array_values(argument) in
+      if str_equal(op,"$concat") then
+        let result=loop(i=0,out="",status=0) while status==0 && i<len(args)
+          next(i+1,check i>=0 && i<len(args) in let v=doc_expression(row,args[i],depth+1) in concat(out,doc_text(v.value)),
+            check i>=0 && i<len(args) in let v=doc_expression(row,args[i],depth+1) in if v.status!=0 then v.status else if v.value.kind!=4 then 22 else 0)
+          yield DocResult { status=status,value=doc_string(out) } in result
+      else if len(args)!=2 then doc_error(22) else
+        let left=doc_expression(row,check len(args)==2 in args[0],depth+1) in
+        let right=doc_expression(row,check len(args)==2 in args[1],depth+1) in
+        if left.status!=0 then left else if right.status!=0 then right else
+        if str_equal(op,"$ifNull") then if left.value.kind<=1 then right else left else
+        let a=json_int(left.value) in let b=json_int(right.value) in
+        if !a.ok || !b.ok then doc_error(22) else
+        if str_equal(op,"$add") then doc_checked_add(a.value,b.value)
+        else if str_equal(op,"$subtract") then if b.value== -9223372036854775808 then
+          if a.value>=0 then doc_error(34) else doc_ok(json_value_int(a.value-b.value)) else doc_checked_add(a.value,0-b.value)
+        else if str_equal(op,"$multiply") then doc_checked_mul(a.value,b.value)
+        else if str_equal(op,"$divide") then if b.value==0 then doc_error(34) else
+          let v=json_value_float(f64(a.value)/f64(b.value)) in if v.ok then doc_ok(v.value) else doc_error(34)
+        else doc_error(22)
+fn doc_expression_validate(expression:Json,depth:i64) -> i64
+  = if depth>32 then 27 else if expression.kind!=6 then doc_validate(expression,0) else
+    let keys=json_object_keys(expression) in if len(keys)!=1 then 22 else check len(keys)==1 in
+    let op=keys[0] in let arg=doc_field(expression,op) in
+    if str_equal(op,"$literal") then doc_validate(arg,0)
+    else if str_equal(op,"$lower") || str_equal(op,"$upper") then doc_expression_validate(arg,depth+1)
+    else if !str_equal(op,"$add") && !str_equal(op,"$subtract") && !str_equal(op,"$multiply") && !str_equal(op,"$divide") && !str_equal(op,"$ifNull") && !str_equal(op,"$concat") then 22
+    else if arg.kind!=5 || !str_equal(op,"$concat") && json_array_len(arg)!=2 then 22 else
+      let values=json_array_values(arg) in loop(i=0,status=0) while status==0 && i<len(values)
+        next(i+1,check i>=0 && i<len(values) in doc_expression_validate(values[i],depth+1)) yield status
+fn doc_dependencies_ready(expression:Json,definitions:Json,resolved:Json,depth:i64) -> bool
+  = if depth>32 then false else if expression.kind==4 && str_starts(doc_text(expression),"$") then
+      let text=doc_text(expression) in let path=str_slice(text,1,len(text)) in let dot=str_find(path,".") in let name=if dot.present then str_slice(path,0,dot.value) else path in
+      !json_get_atom(definitions,name).present || json_get_atom(resolved,name).present
+    else if expression.kind==5 then let values=json_array_values(expression) in
+      loop(i=0,ready=true) while ready && i<len(values) next(i+1,check i>=0 && i<len(values) in doc_dependencies_ready(values[i],definitions,resolved,depth+1)) yield ready
+    else if expression.kind==6 then
+      if json_get_atom(expression,"$literal").present then true else let keys=json_object_keys(expression) in
+      loop(i=0,ready=true) while ready && i<len(keys) next(i+1,check i>=0 && i<len(keys) in doc_dependencies_ready(doc_field(expression,keys[i]),definitions,resolved,depth+1)) yield ready
+    else true
+fn doc_computed(row:Json,definitions:Json) -> DocResult
+  = let keys=json_object_keys(definitions) in
+    loop(done=0,resolved=doc_object(),result=doc_ok(row)) while result.status==0 && done<len(keys)
+      next(done+1,
+        let at=loop(i=0,found= -1) while found<0 && i<len(keys) next(i+1,check i>=0 && i<len(keys) in
+          if !json_get_atom(resolved,keys[i]).present && doc_dependencies_ready(doc_field(definitions,keys[i]),definitions,resolved,0) then i else -1) yield found in
+        if at<0 then resolved else check at>=0 && at<len(keys) in doc_set(resolved,keys[at],json_value_bool(true)),
+        let at=loop(i=0,found= -1) while found<0 && i<len(keys) next(i+1,check i>=0 && i<len(keys) in
+          if !json_get_atom(resolved,keys[i]).present && doc_dependencies_ready(doc_field(definitions,keys[i]),definitions,resolved,0) then i else -1) yield found in
+        if at<0 then doc_error(22) else check at>=0 && at<len(keys) in
+          let validated=doc_expression_validate(doc_field(definitions,keys[at]),0) in
+          let value=doc_expression(result.value,doc_field(definitions,keys[at]),0) in
+          if validated!=0 then doc_error(validated) else if value.status!=0 then value else if len(result.value.raw)+len(value.value.raw)>16777216 then doc_error(27) else doc_ok(doc_set(result.value,keys[at],value.value))) yield result
+fn doc_predicate(value:Json,op:Arr u8 _,wanted:Json) -> DocResult
+  = if str_equal(op,"$exists") then if wanted.kind!=2 then doc_error(22) else doc_ok(json_value_bool((value.kind!=0)==json_bool(wanted).value))
+    else if str_equal(op,"$in") then if wanted.kind!=5 then doc_error(22) else
+      let values=json_array_values(wanted) in doc_ok(json_value_bool(loop(i=0,found=false) while !found && i<len(values)
+        next(i+1,check i>=0 && i<len(values) in doc_equal(value,values[i])) yield found))
+    else if str_equal(op,"$prefix") then if wanted.kind!=4 then doc_error(22) else doc_ok(json_value_bool(value.kind==4 && str_starts(doc_text(value),doc_text(wanted))))
+    else let order=doc_compare(value,wanted) in
+      if str_equal(op,"$eq") then doc_ok(json_value_bool(order==0)) else if str_equal(op,"$ne") then doc_ok(json_value_bool(order!=0))
+      else if str_equal(op,"$gt") then doc_ok(json_value_bool(order>0)) else if str_equal(op,"$gte") then doc_ok(json_value_bool(order>=0))
+      else if str_equal(op,"$lt") then doc_ok(json_value_bool(order<0)) else if str_equal(op,"$lte") then doc_ok(json_value_bool(order<=0)) else doc_error(22)
+fn doc_validate_filter(filter:Json,depth:i64) -> i64
+  = if filter.kind!=6 || depth>32 then 22 else let keys=json_object_keys(filter) in
+    loop(i=0,status=0) while status==0 && i<len(keys) next(i+1,check i>=0 && i<len(keys) in
+      let key=keys[i] in let wanted=doc_field(filter,key) in
+      if str_equal(key,"$and") || str_equal(key,"$or") then
+        if wanted.kind!=5 || json_array_len(wanted)==0 then 22 else let values=json_array_values(wanted) in
+        loop(j=0,code=0) while code==0 && j<len(values) next(j+1,check j>=0 && j<len(values) in doc_validate_filter(values[j],depth+1)) yield code
+      else if str_starts(key,"$") || len(key)==0 then 22 else if wanted.kind!=6 then doc_validate(wanted,0) else
+        let ops=json_object_keys(wanted) in
+        loop(j=0,code=0) while code==0 && j<len(ops) next(j+1,check j>=0 && j<len(ops) in
+          let op=ops[j] in let arg=doc_field(wanted,op) in
+          if str_equal(op,"$eq") || str_equal(op,"$ne") || str_equal(op,"$gt") || str_equal(op,"$gte") || str_equal(op,"$lt") || str_equal(op,"$lte") then doc_validate(arg,0)
+          else if str_equal(op,"$exists") then if arg.kind==2 then 0 else 22
+          else if str_equal(op,"$prefix") then if arg.kind==4 then 0 else 22
+          else if str_equal(op,"$in") then if arg.kind==5 then doc_validate(arg,0) else 22 else 22) yield code) yield status
+fn doc_match_field(value:Json,wanted:Json) -> DocResult
+  = if value.kind==5 then let values=json_array_values(value) in
+      loop(i=0,result=doc_ok(json_value_bool(false))) while result.status==0 && !json_bool(result.value).value && i<len(values)
+        next(i+1,check i>=0 && i<len(values) in doc_match_field(values[i],wanted)) yield result
+    else if wanted.kind!=6 then doc_predicate(value,"$eq",wanted) else
+      let keys=json_object_keys(wanted) in
+      loop(i=0,result=doc_ok(json_value_bool(true))) while result.status==0 && json_bool(result.value).value && i<len(keys)
+        next(i+1,check i>=0 && i<len(keys) in doc_predicate(value,keys[i],doc_field(wanted,keys[i]))) yield result
+fn doc_match(row:Json,filter:Json,depth:i64) -> DocResult
+  = if filter.kind!=6 || depth>32 then doc_error(22) else
+    let keys=json_object_keys(filter) in
+    loop(i=0,result=doc_ok(json_value_bool(true))) while result.status==0 && json_bool(result.value).value && i<len(keys)
+      next(i+1,check i>=0 && i<len(keys) in let key=keys[i] in let wanted=doc_field(filter,key) in
+        if str_equal(key,"$and") || str_equal(key,"$or") then
+          if wanted.kind!=5 || json_array_len(wanted)==0 then doc_error(22) else
+          let values=json_array_values(wanted) in let all=str_equal(key,"$and") in
+          loop(j=0,r=doc_ok(json_value_bool(all))) while r.status==0 && j<len(values)
+            next(j+1,check j>=0 && j<len(values) in let child=doc_match(row,values[j],depth+1) in
+              if child.status!=0 then child else doc_ok(json_value_bool(if all then json_bool(r.value).value && json_bool(child.value).value else json_bool(r.value).value || json_bool(child.value).value))) yield r
+        else if str_starts(key,"$") then doc_error(22) else doc_match_field(doc_path(row,key),wanted)) yield result

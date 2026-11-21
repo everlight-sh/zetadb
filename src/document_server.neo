@@ -1,0 +1,13 @@
+import "document/server.neo"
+effect(fs,net,time,env,process,unsafe) fn main() -> unit
+  = let path=cli_arg(1).value in let port=int_parse(cli_arg(2).value) in
+    let configured_token=env_get("ZETADB_TOKEN") in let token=if configured_token.present then configured_token else env_get("AXON_DB_TOKEN") in
+    if len(path)==0 || !port.ok || !token.present || len(token.value)<16 || str_find(token.value,"\r").present || str_find(token.value,"\n").present then
+      let shown=print_error("usage: ZETADB_TOKEN=<16+ chars> zetadb-server DIRECTORY PORT\n") in process_exit(2) else
+    let opened=document_open(path,document_options()) in
+    if opened.status!=0 then let closed=document_close(opened) in let shown=print_error(concat("database open failed: ",int_text(opened.status),"\n")) in process_exit(2) else
+    let configured_host=env_get("ZETADB_HOST") in let host=if configured_host.present then configured_host else env_get("AXON_DB_HOST") in
+    let address=if host.present then host.value else "127.0.0.1" in
+    using listener=tcp_listen_ipv4(address,port.value,128) in
+    if !listener_status(listener).ok then let closed=document_close(opened) in process_exit(2) else
+      let shown=print_out(concat("zetadb-server http://",address,":",int_text(port.value),"\n")) in document_serve(opened,listener,token.value)

@@ -1,0 +1,66 @@
+import "storage.neo"
+
+type DocumentWatchJournal = {at:i64,raw:Arr u8 _}
+type DocumentWatchCursor = {at:i64,left:i64,journal:DocumentWatchJournal}
+type DocumentWatchBatch = {cursor:DocumentWatchCursor,result:JsonResult}
+type DocumentWatchEncoding = {journal:DocumentWatchJournal,writer:JsonWriter}
+
+fn document_watch_cursor(borrow events:DocumentHistory,after:i64,ordinal:i64,limit:i64) -> DocumentWatchCursor
+  = DocumentWatchCursor {at=document_history_after(events,after,ordinal),left=limit,journal=DocumentWatchJournal {at=0,raw=""}}
+
+; Validate the depth before sending a response header. Recovered documents can
+; have deeper nesting than the current write API allows.
+fn document_watch_cursor_fits(borrow events:DocumentHistory,borrow collection:Arr u8 _,borrow cursor:DocumentWatchCursor) -> bool
+  = let chunks=events.chunks in let first=events.skip+cursor.at in let end=events.skip+events.count in
+    loop(c=first/512,j=first%512,i=first,left=cursor.left,ok=true) while ok && i<end && left>0 next(
+      check c>=0 && c<len(chunks) in if j+1==document_history_chunk_len(chunks[c]) then c+1 else c,
+      check c>=0 && c<len(chunks) in if j+1==document_history_chunk_len(chunks[c]) then 0 else j+1,
+      i+1,
+      check c>=0 && c<len(chunks) in let chunk=chunks[c] in check j>=0 && j<document_history_chunk_len(chunk) in
+        if len(collection)==0 || str_equal(document_history_chunk_collection(chunk,j),collection) then left-1 else left,
+      check c>=0 && c<len(chunks) in let chunk=chunks[c] in check j>=0 && j<document_history_chunk_len(chunk) in let event=document_history_chunk_at(chunk,j) in
+        if len(collection)>0 && !str_equal(event.collection,collection) then true else
+          doc_value_fits_watch(event.before) && doc_value_fits_watch(event.after)) yield ok
+
+; The journal is read back a window at a time. A window is as large as the
+; buffer a streamed commit wrote through, so it can take that block over.
+private fn document_watch_window() -> i64 = 262144
+; A cursor is consumed with the same open DB and unchanged snapshot. The
+; journal offset is bounded by the committed end, excluding reserved slack.
+private effect(fs,unsafe) fn document_watch_journal_read(fd:i64,end:i64,at:i64) -> DocumentWatchJournal
+  = let size=if end-at<document_watch_window() then end-at else document_watch_window() in
+    let positioned=rt_seek(fd,at) in
+    let result=if positioned==at then document_read_bytes(fd,size) else bytes_error(5,"watch journal seek failed",0) in
+    if result.ok && len(result.value)==size then DocumentWatchJournal {at=at,raw=result.value} else
+      DocumentWatchJournal {at= -1,raw=""}
+
+private effect(fs,unsafe) fn document_watch_cursor_event(move state:DocumentWatchEncoding,borrow event:DocumentEvent,
+    borrow encoder:DocumentEventEncoder,fd:i64,end:i64) -> DocumentWatchEncoding
+  = let before=event.before_at in let after=event.after_at in let following=after+len(event.after.raw) in
+    ; Compact snapshots may share spans and delete frames reference earlier
+    ; images. Use the validated snapshot image for those and for oversized rows.
+    if fd<0 || state.journal.at<0 || event.key_at<0 || before!=event.key_at+len(event.key) || after!=before+len(event.before.raw) ||
+        following>end || following-before>document_watch_window() then
+      DocumentWatchEncoding {journal=state.journal,writer=document_event_stream(state.writer,event,encoder)} else
+    let journal=state.journal in
+    let journal=if before>=journal.at && following-journal.at<=len(journal.raw) then journal else
+      document_watch_journal_read(fd,end,before) in
+    let before_value=doc_value_journal_span(event.before,journal.raw,before-journal.at) in
+    let after_value=doc_value_journal_span(event.after,journal.raw,after-journal.at) in
+    DocumentWatchEncoding {journal=journal,writer=document_event_stream_values(state.writer,event,encoder,before_value,after_value)}
+
+effect(fs,unsafe) fn document_watch_cursor_next(borrow db:DocumentDB,borrow encoder:DocumentEventEncoder,
+    borrow collection:Arr u8 _,move cursor:DocumentWatchCursor) -> DocumentWatchBatch
+  = let events=db.snapshot.state.events in let chunks=events.chunks in let n=events.count in
+    let first=events.skip+cursor.at in let fd=document_fd(db) in
+    let limit=if cursor.left<4096 then cursor.left else 4096 in
+    let initial=DocumentWatchEncoding {journal=cursor.journal,writer=json_writer_begin_array(json_writer())} in
+    let batch=loop(i=cursor.at,c=first/512,j=first%512,state=initial)
+      while i<n && state.writer.ok && state.writer.count<limit && len(state.writer.raw)<2097152 next(i+1,
+        check c>=0 && c<len(chunks) in if j+1==document_history_chunk_len(chunks[c]) then c+1 else c,
+        check c>=0 && c<len(chunks) in if j+1==document_history_chunk_len(chunks[c]) then 0 else j+1,
+        check c>=0 && c<len(chunks) in let chunk=chunks[c] in check j>=0 && j<document_history_chunk_len(chunk) in let event=document_history_chunk_at(chunk,j) in
+        if len(collection)>0 && !str_equal(event.collection,collection) then state else
+          document_watch_cursor_event(state,event,encoder,fd,db.end))
+      yield DocumentWatchBatch {cursor=DocumentWatchCursor {at=i,left=cursor.left-state.writer.count,journal=state.journal},
+        result=json_writer_finish(json_writer_end_array(state.writer))} in batch

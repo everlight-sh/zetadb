@@ -1,0 +1,7 @@
+[package]
+name = "zetadb"
+version = "0.1.0-dev.1"
+entry = "src/document_main.neo"
+
+[tool.neo]
+integration = "tests/integration.py"

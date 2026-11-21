@@ -1,0 +1,255 @@
+import "binary.neo"
+import "checksum.neo"
+
+; Reference checkpoints describe the complete state at a revision by pointing
+; at key and value bytes that earlier frames of the same reserved journal
+; already store and checksum. Nothing is copied or re-encoded, so a checkpoint
+; writes small fixed-size tables instead of every document. One write emits a
+; history frame (AXDSH005) immediately followed by the reference frame
+; (AXDSR005); a lazy open reads and verifies only the latter.
+;
+; AXDSH005 body: event count u64, then 64-byte events:
+;     sequence i64, ordinal i64, flags u32 (operation | end<<3), name u32,
+;     key offset u64, key length u32, before length u32, before offset u64,
+;     after offset u64, after length u32, zero u32
+; AXDSR005 body: floor i64, catalog blob, index-entry blob,
+;   record count u64, then 32-byte records:
+;     name u32, key length u32, key offset u64, value length u32, zero u32, value offset u64
+;   name count u64, name blobs, then per name: record count u64, value bytes u64
+;   history frame offset u64, history frame size u64, event count u64
+; Names are referenced by index from both frames. Offsets are absolute file
+; positions and must lie before the frame that references them.
+type DocumentReferenceNames = {ids:HashMap<Arr u8 _,i64>,names:Vec<Arr u8 _>,last:Arr u8 _,last_id:i64}
+fn document_reference_names_empty() -> DocumentReferenceNames
+  = DocumentReferenceNames {ids=hashmap_empty::<Arr u8 _,i64>(77291,40213),names=vec_empty::<Arr u8 _>(),last="",last_id= -1}
+fn document_reference_name(move state:DocumentReferenceNames,borrow name:Arr u8 _) -> DocumentReferenceNames
+  = if state.last_id>=0 && str_equal(state.last,name) then state else
+    match hashmap_get(state.ids,name) {
+      Some(id)=>state with {last=name,last_id=id},
+      None=>let id=vec_len(state.names) in DocumentReferenceNames {ids=hashmap_put(state.ids,name,id),names=vec_push(state.names,name),last=name,last_id=id} }
+
+; Every record and retained event must already be stored in this file.
+fn document_reference_ready(borrow state:DocumentState) -> bool
+  = let n=len(state.records) in let h=document_history_len(state.events) in
+    loop(i=0,ok=true) while ok && i<n next(i+1,check i>=0 && i<n in state.records[i].at>=128 && state.records[i].key_at>=128) yield ok &&
+    let chunks=state.events.chunks in let skip=state.events.skip in
+    loop(i=0,c=skip/512,j=skip%512,ok=true) while ok && i<h && c>=0 && c<len(chunks) next(i+1,
+      check c>=0 && c<len(chunks) in if j+1>=document_history_chunk_len(chunks[c]) then c+1 else c,check c>=0 && c<len(chunks) in if j+1>=document_history_chunk_len(chunks[c]) then 0 else j+1,
+      check c>=0 && c<len(chunks) in let chunk=chunks[c] in j>=0 && j<document_history_chunk_len(chunk) && (let event=document_history_chunk_at(chunk,j) in
+        event.before_at>=128 && event.after_at>=128 && (len(event.key)==0 || event.key_at>=128))) yield ok
+
+type DocumentReferenceBodies = {history:Arr u8 _,records:Arr u8 _}
+fn document_reference_encode(borrow state:DocumentState,history_at:i64) -> DocumentReferenceBodies
+  = let n=len(state.records) in let h=document_history_len(state.events) in check n>=0 && h>=0 in
+    let named=loop(i=0,names=document_reference_names_empty()) while i<n next(i+1,check i>=0 && i<n in document_reference_name(names,state.records[i].collection)) yield names in
+    let chunks=state.events.chunks in let skip=state.events.skip in
+    let named=loop(i=0,c=skip/512,j=skip%512,names=named) while i<h && c>=0 && c<len(chunks) next(i+1,
+      check c>=0 && c<len(chunks) in if j+1>=document_history_chunk_len(chunks[c]) then c+1 else c,check c>=0 && c<len(chunks) in if j+1>=document_history_chunk_len(chunks[c]) then 0 else j+1,
+      check c>=0 && c<len(chunks) in let chunk=chunks[c] in if j<0 || j>=document_history_chunk_len(chunk) then names else check j>=0 && j<document_history_chunk_len(chunk) in document_reference_name(names,document_history_chunk_collection(chunk,j))) yield names in
+    let count=vec_len(named.names) in check count>=0 in
+    let catalog=state.catalog.raw in let indexes=doc_list(state.indexes).raw in
+    let name_bytes=sum(i in 0..count) match vec_get(named.names,i) {Some(name)=>8+len(name),None=>8} in
+    let records_at=24+len(catalog)+len(indexes) in let events_at=records_at+8+32*n in let names_at=events_at+8+64*h in
+    let total=names_at+8+name_bytes+16*count in check total>=0 in
+    let out=byte_write_le(byte_copy(byte_write_le(byte_write_le(arr(i in 0..total) u8(0),0,state.floor,8),8,len(catalog),8),16,catalog),16+len(catalog),len(indexes),8) in
+    let out=byte_write_le(byte_copy(out,24+len(catalog),indexes),records_at,n,8) in
+    let ids=named.ids in
+    let written=loop(i=0,last="",last_id= -1,stats=arr(j in 0..2*count) 0,out=out) while i<n next(i+1,
+      check i>=0 && i<n in state.records[i].collection,
+      check i>=0 && i<n in document_reference_lookup(ids,last,last_id,state.records[i].collection),
+      check i>=0 && i<n in let id=document_reference_lookup(ids,last,last_id,state.records[i].collection) in if id<0 || 2*id+1>=len(stats) then stats else check id>=0 && 2*id+1<len(stats) in
+        set(set(stats,2*id,stats[2*id]+1),2*id+1,stats[2*id+1]+len(state.records[i].document.raw)),
+      check i>=0 && i<n in let row=state.records[i] in let at=records_at+8+32*i in let id=document_reference_lookup(ids,last,last_id,row.collection) in
+        byte_write_le(byte_write_le(byte_write_le(byte_write_le(byte_write_le(out,at,id,4),at+4,len(row.key),4),at+8,row.key_at,8),at+16,len(row.document.raw),4),at+24,row.at,8)) yield DocumentReferenceWrite {stats=stats,out=out} in
+    let out=byte_write_le(written.out,events_at,h,8) in
+    let events=loop(i=0,c=skip/512,j=skip%512,last="",last_id= -1,out=out) while i<h && c>=0 && c<len(chunks) next(i+1,
+      check c>=0 && c<len(chunks) in if j+1>=document_history_chunk_len(chunks[c]) then c+1 else c,check c>=0 && c<len(chunks) in if j+1>=document_history_chunk_len(chunks[c]) then 0 else j+1,
+      check c>=0 && c<len(chunks) in let chunk=chunks[c] in if j<0 || j>=document_history_chunk_len(chunk) then last else check j>=0 && j<document_history_chunk_len(chunk) in document_history_chunk_collection(chunk,j),
+      check c>=0 && c<len(chunks) in let chunk=chunks[c] in if j<0 || j>=document_history_chunk_len(chunk) then last_id else check j>=0 && j<document_history_chunk_len(chunk) in document_reference_lookup(ids,last,last_id,document_history_chunk_collection(chunk,j)),
+      check c>=0 && c<len(chunks) in let chunk=chunks[c] in if j<0 || j>=document_history_chunk_len(chunk) then out else check j>=0 && j<document_history_chunk_len(chunk) in
+        let event=document_history_chunk_at(chunk,j) in
+        let at=events_at+8+64*i in let id=document_reference_lookup(ids,last,last_id,event.collection) in
+        let out=byte_write_le(byte_write_le(byte_write_le(byte_write_le(out,at,event.sequence,8),at+8,event.ordinal,8),at+16,event.operation+(if event.end then 8 else 0),4),at+20,id,4) in
+        let key_size=len(event.key) in let key_at=if key_size==0 then 0 else event.key_at in
+        byte_write_le(byte_write_le(byte_write_le(byte_write_le(byte_write_le(byte_write_le(out,at+24,key_at,8),at+32,key_size,4),at+36,len(event.before.raw),4),at+40,event.before_at,8),at+48,event.after_at,8),at+56,len(event.after.raw),4)) yield out in
+    let out=byte_write_le(events,names_at,count,8) in
+    let listed=loop(i=0,state=DocValueWrite {bytes=out,end=names_at+8}) while i<count next(i+1,
+      let name=match vec_get(named.names,i) {Some(text)=>text,None=>""} in let end=state.end in
+      DocValueWrite {bytes=byte_copy(byte_write_le(state.bytes,end,len(name),8),end+8,name),end=end+8+len(name)}) yield state in
+    let whole=loop(i=0,bytes=listed.bytes) while i<count next(i+1,let at=listed.end+16*i in check 2*i+1<len(written.stats) && 2*i>=0 in
+      byte_write_le(byte_write_le(bytes,at,written.stats[2*i],8),at+8,written.stats[2*i+1],8)) yield bytes in
+    let history=byte_slice(whole,events_at,names_at) in
+    let trailer=concat(document_binary_u64(history_at),document_binary_u64(len(history)+48),document_binary_u64(h)) in
+    DocumentReferenceBodies {history=history,records=concat(byte_slice(whole,0,events_at),byte_slice(whole,names_at,total),trailer)}
+type DocumentReferenceWrite = {stats:Arr i64 _,out:Arr u8 _}
+fn document_reference_lookup(borrow ids:HashMap<Arr u8 _,i64>,borrow last:Arr u8 _,last_id:i64,borrow name:Arr u8 _) -> i64
+  = if last_id>=0 && str_equal(last,name) then last_id else match hashmap_get(ids,name) {Some(id)=>id,None=> -1}
+
+; A lazy checkpoint only needs maintained rows and the sizes of their
+; source collections. The journal remains the source for ordinary rows,
+; indexes and history. Small checkpoints keep the full reference format.
+type DocumentLazyCheckpoint = {absent:Json,records:Vec<DocumentRecord>,bytes:i64,valid:bool}
+fn document_lazy_checkpoint_collect(move out:DocumentLazyCheckpoint,borrow state:DocumentState,borrow name:Arr u8 _) -> DocumentLazyCheckpoint
+  = match hashmap_get(state.read.collections,name) {
+      None=>out,
+      Some(range)=>
+        let slots=state.read.slots in let records=state.records in
+        if doc_field(doc_field(state.catalog,name),"source").kind==1 then
+          let used=sum(i in 0..range.count) let at=range.start+i in check at>=0 && at<len(slots) in
+            let row=slots[at] in check row>=0 && row<len(records) in len(records[row].document.raw) in
+          let stats=json_value_array(arr(i in 0..2) json_value_int(if i==0 then range.count else used)).value in
+          out with {absent=doc_set(out.absent,name,stats)}
+        else
+          if range.count>4096-vec_len(out.records) then out with {valid=false} else
+          let used=sum(i in 0..range.count) let at=range.start+i in check at>=0 && at<len(slots) in
+            let row=slots[at] in check row>=0 && row<len(records) in document_binary_record_size(records[row]) in
+          if used>1048576-out.bytes then out with {valid=false} else
+          let rows=loop(i=0,rows=out.records) while i<range.count next(i+1,
+            let at=range.start+i in check at>=0 && at<len(slots) in
+            let row=slots[at] in check row>=0 && row<len(records) in vec_push(rows,records[row])) yield rows in
+          out with {records=rows,bytes=out.bytes+used}}
+fn document_lazy_checkpoint_encode(borrow state:DocumentState) -> Arr u8 _
+  = let names=json_object_keys(state.catalog) in
+    ; The fixed bytes cover the outer marker, span lengths, empty index array,
+    ; floor and record/event counts. Check before allocating the encoded body.
+    let fixed=58+len(state.catalog.raw) in
+    let collected=loop(i=0,out=DocumentLazyCheckpoint {absent=doc_object(),records=vec_empty::<DocumentRecord>(),bytes=fixed,valid=fixed<1048576})
+      while out.valid && i<len(names) next(i+1,check i>=0 && i<len(names) in document_lazy_checkpoint_collect(out,state,names[i])) yield out in
+    if !collected.valid || collected.absent.count==0 || len(collected.absent.raw)>1048576-collected.bytes then "" else
+    let compact=state with {records=document_records_vector(collected.records),indexes=arr(i in 0..0) json_value_null()} in
+    let body=document_binary_encode(compact,arr(i in 0..0) document_event_packed("","",doc_value_null(),doc_value_null(),0,0),true) in
+    concat("AXDLZ006",document_binary_blob(collected.absent.raw),body)
+
+type DocumentLazyCheckpointBody = {decoded:DocumentBinary,absent:Json}
+fn document_lazy_checkpoint_decode(borrow body:Arr u8 n,revision:i64,options:DocumentOptions) -> DocumentLazyCheckpointBody
+  = let invalid=DocumentLazyCheckpointBody {decoded=document_binary_error(),absent=doc_object()} in
+    if n<16 || !str_equal(byte_slice(body,0,8),"AXDLZ006") then invalid else
+    let sizes=document_binary_span(body,8) in let stats=json_parse(sizes.bytes) in
+    if sizes.status!=0 || !stats.ok || stats.value.kind!=6 || stats.value.count==0 then invalid else
+    let decoded=document_binary_decode(byte_slice(body,sizes.end,n),revision,options,true,true, -1) in
+    if decoded.status!=0 || len(decoded.indexes)!=0 || len(decoded.events)!=0 then invalid else
+    let names=json_object_keys(stats.value) in
+    let valid=loop(i=0,ok=true,count=len(decoded.records)) while ok && i<len(names)
+      next(i+1,
+        check i>=0 && i<len(names) in let name=names[i] in let meta=doc_field(decoded.catalog,name) in let info=doc_field(stats.value,name) in
+        let rows=json_int(json_array_get(info,0).value) in let bytes=json_int(json_array_get(info,1).value) in
+        meta.kind==6 && doc_field(meta,"source").kind==1 && info.kind==5 && info.count==2 &&
+          rows.ok && rows.value>0 && rows.value<=options.max_records-count && bytes.ok && bytes.value>=rows.value,
+        check i>=0 && i<len(names) in let info=doc_field(stats.value,names[i]) in
+        let rows=json_int(json_array_get(info,0).value).value in if rows<=0 || rows>options.max_records-count then count else count+rows) yield ok in
+    let maintained=loop(i=0,ok=true) while ok && i<len(decoded.records) next(i+1,
+      check i>=0 && i<len(decoded.records) in let row=decoded.records[i] in let meta=doc_field(decoded.catalog,row.collection) in
+      meta.kind==6 && doc_field(meta,"source").kind==4) yield ok in
+    if valid && maintained then DocumentLazyCheckpointBody {decoded=decoded,absent=stats.value} else invalid
+
+; Decoding validates every referenced span exactly as a stored value: bounds
+; before the frame, UTF-8 identities, typed value structure and event shape.
+; Values referenced more than once (a record and the event that wrote it) are
+; validated once per distinct offset.
+type DocumentReferenceValues = {status:i64,keys:Arr i64 _,slots:Arr i64 _,values:Vec<DocValue>,shape:DocValueShape}
+fn document_reference_values(expected:i64) -> DocumentReferenceValues
+  = let capacity=loop(c=16) while c<2*expected && c<1073741824 next(c*2) yield c in check capacity>=16 in
+    DocumentReferenceValues {status=0,keys=arr(i in 0..capacity) 0,slots=arr(i in 0..capacity) 0,values=vec_with_capacity::<DocValue>(expected),shape=doc_value_shape_empty()}
+type DocumentReferenceValue = {cache:DocumentReferenceValues,value:DocValue}
+fn document_reference_value(move cache:DocumentReferenceValues,borrow file:Arr u8 f,at:i64,size:i64,limit:i64) -> DocumentReferenceValue
+  = if cache.status!=0 || at<128 || size<1 || size>268435456 || at>limit-size then DocumentReferenceValue {cache=cache with {status=84},value=doc_value_null()} else
+    let capacity=len(cache.keys) in check capacity>0 in
+    let mixed=wrapping_mul(bit_xor(at,shift_right(at,29)),-4132994306676758123) in
+    let slot=loop(i=0,probe=bit_and(bit_xor(mixed,shift_right(mixed,32)),capacity-1),found= -1) while found<0 && i<capacity next(i+1,bit_and(probe+1,capacity-1),
+      check probe>=0 && probe<capacity in let key=cache.keys[probe] in if key==0 || key==at+1 then probe else -1) yield found in
+    if slot<0 then DocumentReferenceValue {cache=cache with {status=27},value=doc_value_null()} else check slot>=0 && slot<capacity && slot<len(cache.slots) in
+    if cache.keys[slot]==at+1 then
+      let stored=match vec_get(cache.values,cache.slots[slot]) {Some(value)=>value,None=>doc_value_null()} in
+      if len(stored.raw)!=size then DocumentReferenceValue {cache=cache with {status=84},value=doc_value_null()} else DocumentReferenceValue {cache=cache,value=stored} else
+    let bytes=str_slice(file,at,at+size) in
+    let first=vec_len(cache.values)==0 in
+    let decoded=if first then doc_value_decode(bytes) else doc_value_decode_shaped(bytes,cache.shape) in
+    if !decoded.ok then DocumentReferenceValue {cache=cache with {status=84},value=doc_value_null()} else
+    let id=vec_len(cache.values) in
+    DocumentReferenceValue {cache=DocumentReferenceValues {status=0,keys=set(cache.keys,slot,at+1),slots=set(cache.slots,slot,id),values=vec_push(cache.values,decoded.value),
+      shape=if first then doc_value_shape(decoded.value) else cache.shape},value=decoded.value}
+fn document_reference_text(borrow file:Arr u8 f,at:i64,size:i64,limit:i64,maximum:i64) -> DocumentBinarySpan
+  = if size==0 then DocumentBinarySpan {status=0,end=0,bytes=""} else
+    if at<128 || size<0 || size>maximum || at>limit-size then DocumentBinarySpan {status=84,end=0,bytes=""} else
+    let text=str_slice(file,at,at+size) in if !utf8_valid(text) then DocumentBinarySpan {status=84,end=0,bytes=""} else DocumentBinarySpan {status=0,end=0,bytes=text}
+
+type DocumentReferenceNamesRead = {status:i64,end:i64,names:Arr Arr u8 _ _}
+fn document_reference_read_names(borrow body:Arr u8 n,at:i64,borrow catalog:Json) -> DocumentReferenceNamesRead
+  = let counted=document_binary_count(body,at,24,65536) in if counted.status!=0 then DocumentReferenceNamesRead {status=84,end=n,names=arr(i in 0..0) ""} else
+    let count=counted.value in check count>=0 in
+    loop(i=0,state=DocumentReferenceNamesRead {status=0,end=counted.end,names=arr(j in 0..count) ""}) while state.status==0 && i<count next(i+1,
+      let span=document_binary_span(body,state.end) in
+      if span.status!=0 || len(span.bytes)<1 || len(span.bytes)>255 || !utf8_valid(span.bytes) || !json_get_atom(catalog,span.bytes).present then state with {status=84} else
+      check i>=0 && i<len(state.names) in DocumentReferenceNamesRead {status=0,end=span.end,names=set(state.names,i,span.bytes)}) yield state
+
+type DocumentReferenceRecords = {status:i64,rows:Arr DocumentRecord _,cache:DocumentReferenceValues}
+type DocumentReferenceEvents = {status:i64,rows:Arr DocumentEvent _,cache:DocumentReferenceValues}
+; file holds the database bytes before the frame at offset frame; body is the
+; frame's checksummed body. Returns the same shape as a decoded snapshot.
+fn document_reference_decode(borrow file:Arr u8 f,frame:i64,borrow body:Arr u8 n,revision:i64,options:DocumentOptions) -> DocumentBinary
+  = let head=document_reference_head(body,revision,options) in
+    if head.status!=0 || frame<128 || frame>f then document_binary_error() else
+    let history_at=head.history_at in let history_size=head.history_size in
+    if history_at<128 || history_size<56 || history_at>frame-history_size || history_at+history_size>f then document_binary_error() else
+    let length=history_size-48 in
+    if !str_equal(byte_slice(file,history_at,history_at+8),"AXDSH005") || bytes_le64(file,history_at+8)!=length || bytes_le64(file,history_at+16)!=revision ||
+      bytes_le64(file,history_at+32+length)!=history_size || !str_equal(byte_slice(file,history_at+40+length,history_at+48+length),"AXDONE01") ||
+      document_frame_hash(byte_slice(file,history_at,history_at+24),byte_slice(file,history_at+32,history_at+32+length))!=bytes_le64(file,history_at+24) then document_binary_error() else
+    let history=byte_slice(file,history_at+32,history_at+32+length) in let h=head.events in
+    if h<0 || h>16777216 || bytes_le64(history,0)!=h || length!=8+64*h then document_binary_error() else
+    let m=head.records in let count=len(head.names) in check m>=0 && h>=0 && count>=0 in let names=head.names in
+    let records=loop(i=0,state=DocumentReferenceRecords {status=0,rows=arr(j in 0..m) document_record_packed("","",doc_value_null()),cache=document_reference_values(m+h)}) while state.status==0 && i<m next(i+1,
+      let at=head.records_at+32*i in let id=bytes_le32(body,at) in let key_size=bytes_le32(body,at+4) in let key_at=bytes_le64(body,at+8) in
+      let value_size=bytes_le32(body,at+16) in let value_at=bytes_le64(body,at+24) in
+      let key=document_reference_text(file,key_at,key_size,frame,4032) in
+      if id<0 || id>=count || bytes_le32(body,at+20)!=0 || key.status!=0 || key_size<1 then state with {status=84} else check id>=0 && id<count in
+      let read=document_reference_value(state.cache,file,value_at,value_size,frame) in
+      if read.cache.status!=0 || read.value.kind!=6 then DocumentReferenceRecords {status=84,rows=state.rows,cache=read.cache} else check i>=0 && i<len(state.rows) in
+      DocumentReferenceRecords {status=0,rows=set(state.rows,i,document_record_packed(names[id],key.bytes,read.value) with {key_at=key_at,at=value_at}),cache=read.cache}) yield state in
+    if records.status!=0 then document_binary_error() else
+    let events=loop(i=0,state=DocumentReferenceEvents {status=0,rows=arr(j in 0..h) document_event_packed("","",doc_value_null(),doc_value_null(),0,0),cache=records.cache}) while state.status==0 && i<h next(i+1,
+      let at=8+64*i in let flags=bytes_le32(history,at+16) in let id=bytes_le32(history,at+20) in
+      let key_at=bytes_le64(history,at+24) in let key_size=bytes_le32(history,at+32) in let before_size=bytes_le32(history,at+36) in
+      let before_at=bytes_le64(history,at+40) in let after_at=bytes_le64(history,at+48) in let after_size=bytes_le32(history,at+56) in
+      let key=document_reference_text(file,key_at,key_size,frame,4032) in
+      if flags>13 || id<0 || id>=count || bytes_le32(history,at+60)!=0 || key.status!=0 then state with {status=84} else check id>=0 && id<count in
+      let before=document_reference_value(state.cache,file,before_at,before_size,frame) in
+      let after=document_reference_value(before.cache,file,after_at,after_size,frame) in
+      let event=DocumentEvent {collection=names[id],key=key.bytes,before=before.value,after=after.value,sequence=bytes_le64(history,at),ordinal=bytes_le64(history,at+8),
+        operation=bit_and(flags,7),end=flags>=8,key_at=if key_size==0 then -1 else key_at,before_at=before_at,after_at=after_at} in
+      if after.cache.status!=0 || !document_event_valid(event,revision) then DocumentReferenceEvents {status=84,rows=state.rows,cache=after.cache} else check i>=0 && i<len(state.rows) in
+      DocumentReferenceEvents {status=0,rows=set(state.rows,i,event),cache=after.cache}) yield state in
+    if events.status!=0 then document_binary_error() else
+    DocumentBinary {status=0,catalog=head.catalog,indexes=head.indexes,records=records.rows,events=events.rows,floor=head.floor}
+
+; Before trusting referenced bytes, every frame between the journal start and
+; the reference frame must be complete and match its checksum.
+fn document_reference_frames_valid(borrow file:Arr u8 f,start:i64,limit:i64) -> bool
+  = limit<=f && loop(at=start,ok=start>=0) while ok && at>=0 && at<limit next(
+      if at>limit-48 then -1 else
+      let tag=byte_slice(file,at,at+8) in let length=bytes_le64(file,at+8) in
+      if length<0 || length>limit-at-48 then -1 else
+      let end=at+32+length in
+      let word=str_equal(tag,"AXDTB003") || str_equal(tag,"AXDTB004") || str_equal(tag,"AXDSB003") || str_equal(tag,"AXDSB004") || str_equal(tag,"AXDSR005") || str_equal(tag,"AXDSH005") in
+      let legacy=str_equal(tag,"AXDTX001") || str_equal(tag,"AXDTB001") || str_equal(tag,"AXDTB002") || str_equal(tag,"AXDSNP01") || str_equal(tag,"AXDSB001") || str_equal(tag,"AXDSB002") in
+      let body=byte_slice(file,at+32,end) in let prefix=byte_slice(file,at,at+24) in
+      let checked=if word then document_frame_hash(prefix,body) else document_checksum(concat(prefix,body)) in
+      if !(word || legacy) || bytes_le64(file,end)!=length+48 || !str_equal(byte_slice(file,end+8,end+16),"AXDONE01") || checked!=bytes_le64(file,at+24) then -1 else end+16,
+      ok) yield ok && at==limit
+
+; Lazy open parses the fixed tables without touching referenced bytes.
+type DocumentReferenceHead = {status:i64,catalog:Json,indexes:Arr Json _,floor:i64,names:Arr Arr u8 _ _,stats:Arr i64 _,records_at:i64,records:i64,history_at:i64,history_size:i64,events:i64}
+fn document_reference_head_error() -> DocumentReferenceHead
+  = DocumentReferenceHead {status=84,catalog=doc_object(),indexes=arr(i in 0..0) json_value_null(),floor=0,names=arr(i in 0..0) "",stats=arr(i in 0..0) 0,records_at=0,records=0,history_at=0,history_size=0,events=0}
+fn document_reference_head(borrow body:Arr u8 n,revision:i64,options:DocumentOptions) -> DocumentReferenceHead
+  = if n<64 then document_reference_head_error() else let floor=bytes_le64(body,0) in
+    let catalog_span=document_binary_span(body,8) in let index_span=document_binary_span(body,catalog_span.end) in
+    let catalog=json_parse(catalog_span.bytes) in let indexes=json_parse(index_span.bytes) in
+    if floor<0 || floor>revision || catalog_span.status!=0 || index_span.status!=0 || !catalog.ok || catalog.value.kind!=6 || !indexes.ok || indexes.value.kind!=5 then document_reference_head_error() else
+    let records_count=document_binary_count(body,index_span.end,32,options.max_records) in if records_count.status!=0 then document_reference_head_error() else
+    let m=records_count.value in
+    let names=document_reference_read_names(body,records_count.end+32*m,catalog.value) in let count=len(names.names) in
+    if names.status!=0 || names.end+16*count+24!=n then document_reference_head_error() else check count>=0 in let tail=names.end+16*count in
+    DocumentReferenceHead {status=0,catalog=catalog.value,indexes=json_array_values(indexes.value),floor=floor,names=names.names,
+      stats=arr(i in 0..2*count) bytes_le64(body,names.end+8*i),records_at=records_count.end,records=m,
+      history_at=bytes_le64(body,tail),history_size=bytes_le64(body,tail+8),events=bytes_le64(body,tail+16)}

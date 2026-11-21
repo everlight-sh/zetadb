@@ -1,0 +1,113 @@
+import "db.neo"
+import "std:json"
+
+; Fixture layout: each row contains fixed key bytes and one value. Both drivers
+; map the same immutable file, reuse the same read buffer and fully copy reads.
+type KvFixture = { base: ptr, n: i64, key_size: i64, value_size: i64 }
+type KvTimer = { wall: i64, cpu: i64 }
+
+effect(unsafe) fn kv_timer() -> KvTimer = KvTimer { wall = rt_clock_ns(), cpu = rt_cpu_ns() }
+effect(fs,unsafe) fn kv_measure(phase: Arr u8 n, ops: i64, checksum: i64, start: KvTimer) -> unit
+  = let stop = kv_timer() in
+    let shown = print_out(concat("{\"phase\":",json_quote(phase),",\"ops\":",int_text(ops),",\"checksum\":",int_text(checksum),
+      ",\"wall_ns\":",int_text(stop.wall - start.wall),",\"cpu_ns\":",int_text(stop.cpu - start.cpu),"}\n")) in noop()
+
+effect(fs,process) fn kv_bench_check(ok: bool) -> unit
+  = if ok then noop() else let shown = print_error("kv benchmark result mismatch\n") in process_exit(1)
+effect(unsafe) fn kv_fixture_key(fixture: KvFixture, id: i64) -> Arr u8 _
+  = let n = fixture.key_size in check n >= 0 in view(ptr_add(fixture.base,id * (fixture.key_size + fixture.value_size)),n)
+effect(unsafe) fn kv_fixture_value(fixture: KvFixture, id: i64) -> Arr u8 _
+  = let n = fixture.value_size in check n >= 0 in view(ptr_add(fixture.base,id * (fixture.key_size + fixture.value_size) + fixture.key_size),n)
+
+effect(fs,process,unsafe) fn kv_bench_write(db: KvDB, fixture: KvFixture, batch_size: i64, kind: i64, random: bool) -> i64
+  = let n = fixture.n in check n > 0 in let count = if kind == 0 then n else n / 10 in
+    loop(at = 0, checksum = 0) while at < count
+      next(let batch = kv_batch() in let end = if at + batch_size < count then at + batch_size else count in
+           let staged = loop(i = at) while i < end
+             next(let id = if kind == 0 then (if random then (i * 104729 + 17) % n else i) else i * 10 + (if kind == 1 then 3 else 7) in
+                  let key = kv_fixture_key(fixture,id) in
+                  let added = if kind == 2 then kv_delete(batch,key) else
+                    let value = kv_fixture_value(fixture,if kind == 0 then id else (id + 1) % n) in kv_put(batch,key,value) in
+                  let checked = kv_bench_check(added == 0) in i + 1) yield i in
+           let committed = kv_commit(db,batch) in let checked = kv_bench_check(committed == 0) in end,
+           checksum + 0) yield checksum
+
+effect(fs,process,unsafe) fn kv_bench_read(db: KvDB, fixture: KvFixture, buffer: ptr, misses: bool, state: i64) -> i64
+  = let n = fixture.n in check n > 0 in let keybuf = ax_alloc(fixture.key_size) in
+    let result = loop(i = 0, checksum = 0) while i < n * 2
+      next(i + 1,
+           let id = (i * 104729 + 17) % n in
+           let key = if !misses then kv_fixture_key(fixture,id) else
+             let old_key = kv_fixture_key(fixture,id) in let copied = memcpy(keybuf,data(old_key),fixture.key_size) in
+             let stored = store_i64(keybuf,0,byte_swap64(n + id)) in let size = fixture.key_size in check size >= 0 in view(keybuf,size) in
+           let value = kv_get_into(db,key,buffer,fixture.value_size) in
+           let deleted = !misses && state >= 2 && id % 10 == 7 && id < (n / 10) * 10 in
+           let found = !misses && !deleted in
+           let expected_id = if state >= 1 && id % 10 == 3 && id < (n / 10) * 10 then (id + 1) % n else id in
+           let expected = ptr_add(fixture.base,expected_id * (fixture.key_size + fixture.value_size) + fixture.key_size) in
+           let checked = kv_bench_check(value.status == 0 && value.found == found &&
+             (!found || value.size == fixture.value_size && load_u8(buffer,0) == load_u8(expected,0) &&
+              load_u8(buffer,value.size - 1) == load_u8(expected,value.size - 1))) in
+           checksum + (if !value.found then 0 else i64(load_u8(buffer,0)) + i64(load_u8(buffer,value.size - 1)))) yield checksum in
+    let released = ax_release(keybuf) in result
+
+effect(fs,process,unsafe) fn kv_bench_verify(db: KvDB, fixture: KvFixture, buffer: ptr, state: i64) -> i64
+  = let n = fixture.n in check n > 0 in
+    loop(id = 0, count = 0) while id < n
+      next(id + 1,
+           let key = kv_fixture_key(fixture,id) in let value = kv_get_into(db,key,buffer,fixture.value_size) in
+           let deleted = state >= 2 && id % 10 == 7 && id < (n / 10) * 10 in
+           let expected_id = if state >= 1 && id % 10 == 3 && id < (n / 10) * 10 then (id + 1) % n else id in
+           let expected = ptr_add(fixture.base,expected_id * (fixture.key_size + fixture.value_size) + fixture.key_size) in
+           let checked = kv_bench_check(value.status == 0 && value.found != deleted &&
+             (deleted || value.size == fixture.value_size && kv_equal(buffer,expected,fixture.value_size))) in
+           count + (if deleted then 0 else 1)) yield count
+
+effect(fs,process,unsafe) fn kv_bench_scan(db: KvDB, fixture: KvFixture, state: i64, repeats: i64) -> i64
+  = let n = fixture.n in check n > 0 in loop(pass = 0, checksum = 0) while pass < repeats
+      next(pass + 1,
+           let cursor = kv_scan(db) in
+           let result = loop(row = kv_cursor_read(cursor), following = kv_next(cursor), id = 0, total = 0)
+             while row.found && row.status == 0
+             next(kv_cursor_read(following),kv_next(following),
+                  let expected_id = loop(i = id) while state >= 2 && i < n && i % 10 == 7 && i < (n / 10) * 10 next(i + 1) yield i in expected_id + 1,
+                  let expected_id = loop(i = id) while state >= 2 && i < n && i % 10 == 7 && i < (n / 10) * 10 next(i + 1) yield i in
+                  let expected_key = kv_fixture_key(fixture,expected_id) in
+                  let expected_value_id = if state >= 1 && expected_id % 10 == 3 && expected_id < (n / 10) * 10 then (expected_id + 1) % n else expected_id in
+                  let expected = ptr_add(fixture.base,expected_value_id * (fixture.key_size + fixture.value_size) + fixture.key_size) in
+                  let checked = kv_bench_check(row.key_len == fixture.key_size && row.value_len == fixture.value_size &&
+                    kv_equal(row.key,data(expected_key),fixture.key_size) && load_u8(row.value,0) == load_u8(expected,0) &&
+                    load_u8(row.value,row.value_len - 1) == load_u8(expected,row.value_len - 1)) in
+                  total + i64(load_u8(row.value,0)) + i64(load_u8(row.value,row.value_len - 1)))
+             yield let expected_end = loop(i = id) while state >= 2 && i < n && i % 10 == 7 && i < (n / 10) * 10 next(i + 1) yield i in
+               let checked = kv_bench_check(row.status == 0 && expected_end == n) in total in
+           checksum + result) yield checksum
+
+effect(fs,env,process,unsafe) fn main(n: i64{n > 0, n <= 1000000}, value_size: i64{value_size > 0, value_size <= 65536}, key_size: i64{key_size >= 8, key_size <= 256}, batch: i64{batch > 0, batch <= 10000}, durable: i64, random: i64) -> unit
+  = let dir = env_get("ZETADB_DIR") in let input = env_get("ZETADB_FIXTURE") in
+    let file = file_open(input.value,0) in let checked = kv_bench_check(dir.present && input.present && file.ok) in
+    let length = rt_file_size(file.value) in let checked = kv_bench_check(length == n * (key_size + value_size)) in
+    let mapped = rt_map_file(file.value,length) in let checked = kv_bench_check(mapped >= 0) in
+    let fixture = KvFixture { base = ptr_from_i64(mapped), n = n, key_size = key_size, value_size = value_size } in
+    let buffer = ax_alloc(value_size) in let start = kv_timer() in let opened = kv_open(dir.value,durable != 0) in
+    let checked = kv_bench_check(opened.status == 0) in let db = opened.db in let emitted = kv_measure("open",1,0,start) in
+    let start = kv_timer() in let written = kv_bench_write(db,fixture,batch,0,random != 0) in let emitted = kv_measure("insert",n,written,start) in
+    let start = kv_timer() in let checksum = kv_bench_scan(db,fixture,0,1) in let emitted = kv_measure("scan-before-checkpoint",n,checksum,start) in
+    let start = kv_timer() in let synced = kv_sync(db) in let checked = kv_bench_check(synced == 0) in let emitted = kv_measure("settle",n,0,start) in
+    let start = kv_timer() in let verified = kv_bench_verify(db,fixture,buffer,0) in let emitted = kv_measure("verify-insert",n,verified,start) in
+    let start = kv_timer() in let checksum = kv_bench_read(db,fixture,buffer,false,0) in let emitted = kv_measure("find-hit",n * 2,checksum,start) in
+    let start = kv_timer() in let checksum = kv_bench_read(db,fixture,buffer,true,0) in let emitted = kv_measure("find-miss",n * 2,checksum,start) in
+    let start = kv_timer() in let checksum = kv_bench_scan(db,fixture,0,1) in let emitted = kv_measure("scan-post-checkpoint",n,checksum,start) in
+    let start = kv_timer() in let checksum = kv_bench_scan(db,fixture,0,3) in let emitted = kv_measure("scan-warm",n * 3,checksum,start) in
+    let start = kv_timer() in let written = kv_bench_write(db,fixture,batch,1,true) in let emitted = kv_measure("update",n / 10,written,start) in
+    let start = kv_timer() in let checked = kv_bench_verify(db,fixture,buffer,1) in let emitted = kv_measure("verify-update",n,checked,start) in
+    let start = kv_timer() in let written = kv_bench_write(db,fixture,batch,2,true) in let emitted = kv_measure("delete",n / 10,written,start) in
+    let start = kv_timer() in let checked = kv_bench_verify(db,fixture,buffer,2) in let emitted = kv_measure("verify-delete",n,checked,start) in
+    let start = kv_timer() in let checksum = kv_bench_scan(db,fixture,2,1) in let emitted = kv_measure("scan-after-delete",n - n / 10,checksum,start) in
+    let start = kv_timer() in let closed = kv_close(db) in let checked = kv_bench_check(closed == 0) in let emitted = kv_measure("close",1,0,start) in
+    let start = kv_timer() in let reopened = kv_open(dir.value,durable != 0) in let checked = kv_bench_check(reopened.status == 0) in let emitted = kv_measure("reopen",1,0,start) in
+    let start = kv_timer() in let checksum = kv_bench_scan(reopened.db,fixture,2,1) in let emitted = kv_measure("scan-first-after-reopen",n - n / 10,checksum,start) in
+    let start = kv_timer() in let checked = kv_bench_verify(reopened.db,fixture,buffer,2) in let emitted = kv_measure("verify-reopen",n,checked,start) in
+    let start = kv_timer() in let checksum = kv_bench_scan(reopened.db,fixture,2,1) in let emitted = kv_measure("scan-reopen",n - n / 10,checksum,start) in
+    let start = kv_timer() in let closed = kv_close(reopened.db) in let checked = kv_bench_check(closed == 0) in let emitted = kv_measure("final-close",1,0,start) in
+    let released = ax_release(buffer) in let unmapped = rt_munmap(fixture.base,length) in let closed = file_close(file.value) in noop()

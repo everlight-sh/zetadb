@@ -1,0 +1,37 @@
+import "../../src/document/api.neo"
+import "std:io"
+fn materialized_decode(text:Arr u8 n) -> Arr u8 _
+  = let size=n/2 in check size>=0 in arr(i in 0..size) u8(json_hex(str_byte(text,i*2))*16+json_hex(str_byte(text,i*2+1)))
+fn materialized_snapshot(borrow tx:DocumentTx) -> DocumentSnapshot
+  = document_snapshot("",document_empty() with {catalog=tx.catalog,records=tx.records,read=document_read_cache(tx.records)})
+fn materialized_check(borrow snapshot:DocumentSnapshot,pipeline:Json,options:DocumentOptions) -> DocResult
+  = let baseline=doc_pipeline_packed(document_snapshot_values(snapshot,"items"),pipeline,doc_object(),options.max_memory,options.max_records) in
+    let actual=document_aggregate(snapshot,"items",pipeline,options) in
+    check actual.status==baseline.status && (actual.status!=0 || str_equal(actual.value.raw,doc_list(baseline.rows).raw)) in actual
+fn materialized_case(input:Json) -> Arr u8 _
+  = let rows=json_array_values(doc_field(input,"rows")) in
+    let records=arr(i in 0..len(rows)*2) if i%2==0 then document_record("other",int_text(i),doc_set(doc_object(),"ignored",json_value_int(i))) else
+      check i/2>=0 && i/2<len(rows) in document_record("items",int_text(i/2),rows[i/2]) in
+    let base=document_create_collection(document_create_collection(document_begin(document_snapshot("",document_empty())),"items"),"other") in
+    let empty=loop(i=0,tx=base) while i<document_integer(input,"extra_collections",0) next(i+1,document_create_collection(tx,concat("extra",int_text(i)))) yield tx in
+    let dump=doc_set(doc_set(doc_set(doc_object(),"format",json_value_int(1)),"catalog",empty.catalog),"records",doc_list(document_records_json(records))) in
+    let populated=document_import_transaction(document_snapshot("",document_empty()),dump,document_options()) in
+    let prefix=if doc_field(input,"other_view").kind!=5 then populated else document_refresh(document_derive(populated,"wrong","items",doc_field(input,"other_view")),document_options()) in
+    let attempted=document_refresh(document_derive(prefix,"summary","items",doc_field(input,"view")),document_options()) in
+    let created=if attempted.status==0 then attempted else populated in
+    let before=materialized_snapshot(created) in
+    let pipeline=doc_field(input,"pipeline") in let options=document_options() with {max_memory=document_integer(input,"memory",67108864),max_records=document_integer(input,"maximum",16777216)} in
+    let prior=materialized_check(before,pipeline,options) in
+    let commands=json_array_values(doc_field(input,"mutations")) in
+    let changed=loop(i=0,tx=created) while tx.status==0 && i<len(commands) next(i+1,check i>=0 && i<len(commands) in document_refresh(document_apply(tx,commands[i],document_options(),0),document_options())) yield tx in
+    check changed.status==0 in let after=materialized_snapshot(changed) in
+    let actual=materialized_check(after,pipeline,options) in
+    let retained=materialized_check(before,pipeline,options) in check retained.status==prior.status && (retained.status!=0 || str_equal(retained.value.raw,prior.value.raw)) in
+    let stages=json_array_values(pipeline) in let first=if len(stages)==0 then json_value_null() else check len(stages)>0 in stages[0] in
+    let eligible=document_materialized_group(after,"items",stages,first,options).status==0 in
+    concat("{\"status\":",int_text(actual.status),",\"eligible\":",if eligible then "true" else "false",",\"value\":",if actual.status==0 then actual.value.raw else "null","}")
+effect(fs) fn main() -> unit
+  = let text=file_read(0,33554432).value in
+    let done=loop(at=0) while at<len(text) next(
+      let line=str_find(str_slice(text,at,len(text)),"\n") in let end=if line.present then at+line.value else len(text) in
+      let input=json_parse(materialized_decode(str_slice(text,at,end))) in let shown=print_out(concat(materialized_case(input.value),"\n")) in end+1) yield at in noop()

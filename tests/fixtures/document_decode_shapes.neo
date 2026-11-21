@@ -1,0 +1,17 @@
+import "../../src/document/packed.neo"
+import "std:io"
+fn decode_shape_hex(text:Arr u8 n) -> Arr u8 _
+  = let size=n/2 in check size>=0 in arr(i in 0..size) u8(json_hex(str_byte(text,i*2))*16+json_hex(str_byte(text,i*2+1)))
+fn decode_shape_case(input:Json) -> Arr u8 _
+  = let reference=doc_value_pack(json_get(input,"reference").value) in let shape=doc_value_shape(reference) in
+    let bytes=decode_shape_hex(json_text(json_get(input,"bytes").value).value) in
+    let ordinary=doc_value_decode(bytes) in let shaped=doc_value_decode_shaped(bytes,shape) in
+    check ordinary.ok==shaped.ok && (!ordinary.ok || str_equal(ordinary.value.raw,shaped.value.raw)) in
+    let reference_text=doc_value_text(reference) in let retained=shape.keys in let changed=if len(retained)==0 then retained else byte_write_le(retained,0,255,1) in
+    check doc_value_decode_shaped(bytes,shape).ok==shaped.ok && str_equal(reference_text,doc_value_text(reference)) in
+    concat("{\"ok\":",if shaped.ok then "true" else "false",",\"value\":",if !shaped.ok || json_get_atom(input,"onlyOk").present then "null" else doc_value_text(shaped.value),"}")
+effect(fs) fn main() -> unit
+  = let text=file_read(0,16777216).value in
+    let done=loop(at=0) while at<len(text) next(
+      let line=str_find(str_slice(text,at,len(text)),"\n") in let end=if line.present then at+line.value else len(text) in
+      let input=json_parse(decode_shape_hex(str_slice(text,at,end))) in let shown=print_out(concat(decode_shape_case(input.value),"\n")) in end+1) yield at in noop()

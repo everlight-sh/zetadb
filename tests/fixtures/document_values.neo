@@ -1,0 +1,7 @@
+import "../../src/document/model.neo"
+import "std:io"
+effect(fs) fn main() -> unit
+  = let input=json_parse("{\"qty\":3,\"price\":700}").value in
+    let result=doc_computed(input,json_parse("{\"total\":{\"$multiply\":[\"$qty\",\"$price\"]}}").value) in
+    let rows=doc_pipeline(arr(i in 0..1) result.value,json_parse("[{\"$group\":{\"_id\":null,\"total\":{\"$sum\":\"$total\"}}}]").value,doc_object(),1048576,1000) in
+    let output=print_out(concat(int_text(rows.status)," ",doc_list(rows.rows).raw,"\n")) in noop()

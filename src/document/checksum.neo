@@ -1,0 +1,25 @@
+import "std:strings"
+
+; FNV-1a-64 checksum used by version 1/2 envelopes and legacy frames.
+fn document_checksum(bytes:Arr u8 n) -> i64
+  = loop(i=0,hash= -3750763034362895579) while i<n next(i+1,check i>=0 && i<n in wrapping_mul(bit_xor(hash,i64(bytes[i])),1099511628211)) yield hash
+
+; MurmurHash64A (seed zero), Austin Appleby's public-domain algorithm.
+; Like the earlier FNV checksum this detects accidental corruption, not forgery.
+; Word-at-a-time processing avoids a serial multiply for every document byte.
+private fn document_hash_word(hash:i64,word:i64) -> i64
+  = let mixed=wrapping_mul(word,-4132994306676758123) in
+    let mixed=wrapping_mul(bit_xor(mixed,shift_right(mixed,47)),-4132994306676758123) in
+    wrapping_mul(bit_xor(hash,mixed),-4132994306676758123)
+fn document_hash_blocks(borrow bytes:Arr u8 n,length:i64,initial:i64) -> i64
+  = check length>=0 && length<=n in
+    loop(at=0,hash=initial) while at<=length-8 next(at+8,document_hash_word(hash,bytes_le64(bytes,at))) yield hash
+fn document_frame_hash_begin(borrow prefix:Arr u8 n,length:i64) -> i64
+  = check n==24 in document_hash_blocks(prefix,n,wrapping_mul(n+length,-4132994306676758123))
+fn document_frame_hash_finish(borrow bytes:Arr u8 n,length:i64,initial:i64) -> i64
+  = check length>=0 && length<=n in let blocks=document_hash_blocks(bytes,length,initial) in
+    let start=length/8*8 in let tail=loop(i=start,word=0) while i<length next(i+1,check i>=0 && i<n in bit_or(word,shift_left(i64(bytes[i]),(i-start)*8))) yield word in
+    let hash=if start==length then blocks else wrapping_mul(bit_xor(blocks,tail),-4132994306676758123) in
+    let hash=wrapping_mul(bit_xor(hash,shift_right(hash,47)),-4132994306676758123) in bit_xor(hash,shift_right(hash,47))
+fn document_frame_hash(borrow prefix:Arr u8 n,borrow body:Arr u8 m) -> i64
+  = document_frame_hash_finish(body,m,document_frame_hash_begin(prefix,m))

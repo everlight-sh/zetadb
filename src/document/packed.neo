@@ -1,0 +1,373 @@
+import "std:json"
+
+; Canonical typed document values. Tables use 32-bit relative offsets; integer
+; atoms are fixed-width signed little endian. All external spans are validated.
+; Only this module constructs values, so field access can trust table offsets.
+sealed type DocValue = {kind:i64,raw:Arr u8 _}
+type DocValueResult = {ok:bool,value:DocValue}
+fn doc_value_detached(borrow value:DocValue) -> DocValue
+  = let size=len(value.raw) in check size>=0 && size<=268435456 in
+    DocValue {kind=value.kind,raw=byte_copy(arr(i in 0..size) u8(0),0,value.raw)}
+fn doc_value_null() -> DocValue = DocValue {kind=1,raw="\x01"}
+private fn doc_value_missing() -> DocValue = DocValue {kind=0,raw=""}
+private fn doc_value_kind(tag:i64) -> i64 = if tag==8 then 2 else if tag==7 then 3 else tag
+private fn doc_value_size(value:Json) -> i64
+  = if value.kind<=2 then 1 else if value.kind==3 then if json_int(value).ok then 9 else 5+len(value.raw)
+    else if value.kind==4 then 5+len(json_text(value).value) else
+    if value.kind==5 then let values=json_array_values(value) in 9+4*len(values)+sum(i in 0..len(values)) check i>=0 && i<len(values) in doc_value_size(values[i])
+    else let count=value.count in check count>=0 in 13+8*count+sum(i in 0..count) len(json_object_key_at(value,i).value)+doc_value_size(json_object_value_at(value,i).value)
+type DocValueWrite = {bytes:Arr u8 _,end:i64}
+private fn doc_value_write(move bytes:Arr u8 _,at:i64,value:Json) -> DocValueWrite
+  = let integer=json_int(value) in
+    let tag=if value.kind==2 && json_bool(value).value then 8 else if value.kind==3 && !integer.ok then 7 else value.kind in
+    let bytes=byte_write_le(bytes,at,tag,1) in
+    if value.kind<=2 then DocValueWrite {bytes=bytes,end=at+1} else
+    if value.kind==3 && integer.ok then DocValueWrite {bytes=byte_write_le(bytes,at+1,integer.value,8),end=at+9} else
+    if value.kind==3 || value.kind==4 then let text=if value.kind==3 then value.raw else json_text(value).value in
+      DocValueWrite {bytes=byte_copy(byte_write_le(bytes,at+1,len(text),4),at+5,text),end=at+5+len(text)} else
+    if value.kind==5 then let values=json_array_values(value) in let n=len(values) in
+      let initial=DocValueWrite {bytes=byte_write_le(bytes,at+1,n,4),end=at+9+4*n} in
+      let written=loop(i=0,state=initial) while i<n next(i+1,check i>=0 && i<n in
+        let end=state.end in doc_value_write(byte_write_le(state.bytes,at+5+4*i,end-at,4),end,values[i])) yield state in
+      let end=written.end in DocValueWrite {bytes=byte_write_le(written.bytes,at+5+4*n,end-at,4),end=end} else
+    let n=value.count in
+    let initial=DocValueWrite {bytes=byte_write_le(bytes,at+1,n,4),end=at+13+8*n} in
+    let keyed=loop(i=0,state=initial) while i<n next(i+1,let key=json_object_key_at(value,i).value in
+      let end=state.end in DocValueWrite {bytes=byte_copy(byte_write_le(state.bytes,at+5+4*i,end-at,4),end,key),end=end+len(key)}) yield state in
+    let end=keyed.end in let initial=DocValueWrite {bytes=byte_write_le(keyed.bytes,at+5+4*n,end-at,4),end=end} in
+    let written=loop(i=0,state=initial) while i<n next(i+1,check i>=0 && i<n in
+      let end=state.end in doc_value_write(byte_write_le(state.bytes,at+9+4*n+4*i,end-at,4),end,json_object_value_at(value,i).value)) yield state in
+    let end=written.end in DocValueWrite {bytes=byte_write_le(written.bytes,at+9+8*n,end-at,4),end=end}
+fn doc_value_pack(value:Json) -> DocValue
+  = if value.kind==0 then doc_value_missing() else let size=doc_value_size(value) in check size>=0 && size<=268435456 in
+    let written=doc_value_write(arr(i in 0..size) u8(0),0,value) in check written.end==size in DocValue {kind=value.kind,raw=written.bytes}
+private fn doc_value_valid(borrow bytes:Arr u8 n,start:i64,end:i64,depth:i64) -> bool
+  = if depth>128 || start<0 || end>n || start>=end then false else check start>=0 && start<n in
+    let tag=i64(bytes[start]) in let size=end-start in
+    if tag==1 || tag==2 || tag==8 then size==1 else if tag==3 then size==9 else
+    if tag==4 || tag==7 then if size<5 || bytes_le32(bytes,start+1)!=size-5 then false else
+      if tag==4 then utf8_valid_range(bytes,start+5,end) else let number=json_parse(byte_slice(bytes,start+5,end)) in number.ok && number.value.kind==3 else
+    if tag!=5 && tag!=6 || size<9 then false else
+    let count=bytes_le32(bytes,start+1) in let object=tag==6 in let header=if object then 13+8*count else 9+4*count in
+    if header>size || bytes_le32(bytes,start+5)!=header then false else
+    let table=if object then start+9+4*count else start+5 in
+    if bytes_le32(bytes,table+4*count)!=size || (object && bytes_le32(bytes,start+5+4*count)!=bytes_le32(bytes,table)) then false else
+    loop(i=0,valid=true) while valid && i<count next(i+1,
+      let a=bytes_le32(bytes,table+4*i) in let b=bytes_le32(bytes,table+4*i+4) in
+      a>=header && b<=size && a<b && doc_value_valid(bytes,start+a,start+b,depth+1) &&
+      (if !object then true else let ka=bytes_le32(bytes,start+5+4*i) in let kb=bytes_le32(bytes,start+9+4*i) in
+        ka>=header && ka<=kb && kb<=bytes_le32(bytes,table) && utf8_valid_range(bytes,start+ka,start+kb))) yield valid
+fn doc_value_decode(borrow bytes:Arr u8 n) -> DocValueResult
+  = if !doc_value_valid(bytes,0,n,0) then DocValueResult {ok=false,value=doc_value_null()} else check n>0 in
+    DocValueResult {ok=true,value=DocValue {kind=doc_value_kind(i64(bytes[0])),raw=bytes}}
+; A recovered or committed value can validate an equivalent journal span.
+fn doc_value_journal_span(borrow value:DocValue,borrow raw:Arr u8 _,at:i64) -> DocValue
+  = if bytes_match_at(raw,at,value.raw) then DocValue {kind=value.kind,raw=byte_slice(raw,at,at+len(value.raw))} else value
+; Each nested container costs at least 13 bytes around its child.
+private fn doc_value_depth_fits(borrow raw:Arr u8 _,start:i64,end:i64,left:i64) -> bool
+  = if end-start<=13*left then true else
+    let tag=str_byte(raw,start) in if tag!=5 && tag!=6 then true else
+    let count=bytes_le32(raw,start+1) in
+    if count==0 then true else if left==0 then false else
+    let table=start+(if tag==6 then 9+4*count else 5) in
+    loop(i=0,ok=true) while ok && i<count next(i+1,
+      doc_value_depth_fits(raw,start+bytes_le32(raw,table+4*i),start+bytes_le32(raw,table+4*i+4),left-1)) yield ok
+fn doc_value_fits_watch(borrow value:DocValue) -> bool
+  = len(value.raw)<=1638 || doc_value_depth_fits(value.raw,0,len(value.raw),126)
+private fn doc_value_child(borrow bytes:Arr u8 _,start:i64,end:i64) -> DocValue
+  = let raw=byte_slice(bytes,start,end) in check len(raw)>0 in DocValue {kind=doc_value_kind(i64(raw[0])),raw=raw}
+private fn doc_value_field_offset(value:DocValue,borrow key:Arr u8 _) -> i64
+  = if value.kind!=6 then -1 else
+    let count=bytes_le32(value.raw,1) in
+    loop(i=count-1,at= -1) while i>=0 && at<0 next(i-1,
+      let a=bytes_le32(value.raw,5+4*i) in let b=bytes_le32(value.raw,9+4*i) in
+      if b-a==len(key) && (loop(j=0,same=true) while same && j<len(key) next(j+1,check j>=0 && j<len(key) && a+j>=0 && a+j<len(value.raw) in key[j]==value.raw[a+j]) yield same) then 9+4*count+4*i else -1) yield at
+fn doc_value_field(value:DocValue,borrow key:Arr u8 _) -> DocValue
+  = let offset=doc_value_field_offset(value,key) in if offset<0 then doc_value_missing() else
+    doc_value_child(value.raw,bytes_le32(value.raw,offset),bytes_le32(value.raw,offset+4))
+fn doc_value_atom(value:DocValue) -> JsonAtom
+  = let integer=value.kind==3 && len(value.raw)==9 && (check len(value.raw)>0 in value.raw[0]==u8(3)) in
+    JsonAtom {present=value.kind>0,kind=value.kind,integer=integer,value=if integer then bytes_le64(value.raw,1) else 0}
+fn doc_value_get_atom(value:DocValue,borrow key:Arr u8 _) -> JsonAtom
+  = let offset=doc_value_field_offset(value,key) in if offset<0 then JsonAtom {present=false,kind=0,integer=false,value=0} else
+    let at=bytes_le32(value.raw,offset) in check at>=0 && at<len(value.raw) in let tag=i64(value.raw[at]) in
+    JsonAtom {present=true,kind=doc_value_kind(tag),integer=tag==3,value=if tag==3 then bytes_le64(value.raw,at+1) else 0}
+fn doc_value_json(value:DocValue) -> Json
+  = if value.kind==0 then json_none().value else json_parse(doc_value_text(value)).value
+
+; Render into one pre-sized buffer: no per-field Json, integer string or quoted
+; key allocation. This path is used by RPC/watch serialization and fallbacks.
+fn doc_value_integer_size(value:i64) -> i64
+  = let negative=if value>0 then 0-value else value in
+    loop(number=negative,size=1) while number<= -10 next(number/10,size+1) yield size+(if value<0 then 1 else 0)
+fn doc_value_quoted_size(borrow bytes:Arr u8 n,start:i64,end:i64) -> i64
+  = check start>=0 && end>=start && end<=n in
+    2+sum(i in start..end) if bytes[i]==u8(34) || bytes[i]==u8(92) then 2 else if bytes[i]<u8(32) then 6 else 1
+fn doc_value_text_size(value:DocValue) -> i64
+  = if value.kind==0 then 4 else doc_value_span_size(value.raw,0,len(value.raw))
+private fn doc_value_span_size(borrow raw:Arr u8 n,start:i64,end:i64) -> i64
+  = check start>=0 && start<n in let tag=i64(raw[start]) in
+    if tag==1 || tag==8 then 4 else if tag==2 then 5 else
+    if tag==3 then doc_value_integer_size(bytes_le64(raw,start+1)) else if tag==7 then end-start-5 else
+    if tag==4 then doc_value_quoted_size(raw,start+5,end) else
+    let count=bytes_le32(raw,start+1) in let object=tag==6 in let table=start+(if object then 9+4*count else 5) in
+    2+(if count==0 then 0 else count-1)+sum(i in 0..count)
+      (if object then doc_value_quoted_size(raw,start+bytes_le32(raw,start+5+4*i),start+bytes_le32(raw,start+9+4*i))+1 else 0)+
+      doc_value_span_size(raw,start+bytes_le32(raw,table+4*i),start+bytes_le32(raw,table+4*i+4))
+fn doc_value_quote_write(move bytes:Arr u8 _,at:i64,borrow source:Arr u8 n,start:i64,end:i64) -> DocValueWrite
+  = check start>=0 && end>=start && end<=n in
+    if doc_value_quoted_size(source,start,end)==end-start+2 then
+      DocValueWrite {bytes=byte_write_le(byte_copy(byte_write_le(bytes,at,34,1),at+1,byte_slice(source,start,end)),at+end-start+1,34,1),end=at+end-start+2} else
+    let result=loop(i=start,position=at+1,out=byte_write_le(bytes,at,34,1)) while i<end next(i+1,
+      check i>=0 && i<n in position+(if source[i]==u8(34) || source[i]==u8(92) then 2 else if source[i]<u8(32) then 6 else 1),
+      check i>=0 && i<n in let c=i64(source[i]) in
+      if c==34 || c==92 then byte_write_le(out,position,bit_or(92,shift_left(c,8)),2) else if c<32 then
+        let high=c/16 in let low=c%16 in
+        byte_write_le(byte_write_le(out,position,808482140,4),position+4,bit_or(if high<10 then high+48 else high+87,shift_left(if low<10 then low+48 else low+87,8)),2)
+      else byte_write_le(out,position,c,1)) yield DocValueWrite {bytes=out,end=position} in
+    let end=result.end in DocValueWrite {bytes=byte_write_le(result.bytes,end,34,1),end=end+1}
+fn doc_value_text_write(move bytes:Arr u8 _,at:i64,value:DocValue) -> DocValueWrite
+  = if value.kind==0 then DocValueWrite {bytes=byte_copy(bytes,at,"null"),end=at+4} else doc_value_span_write(bytes,at,value.raw,0,len(value.raw))
+private fn doc_value_span_write(move bytes:Arr u8 _,at:i64,borrow raw:Arr u8 n,start:i64,end:i64) -> DocValueWrite
+  = check start>=0 && start<n in let tag=i64(raw[start]) in
+    if tag==1 || tag==2 || tag==8 then let text=if tag==1 then "null" else if tag==8 then "true" else "false" in
+      DocValueWrite {bytes=byte_copy(bytes,at,text),end=at+len(text)} else
+    if tag==3 then doc_value_integer_write(bytes,at,bytes_le64(raw,start+1)) else
+    if tag==7 then let text=byte_slice(raw,start+5,end) in DocValueWrite {bytes=byte_copy(bytes,at,text),end=at+len(text)} else
+    if tag==4 then doc_value_quote_write(bytes,at,raw,start+5,end) else
+    let count=bytes_le32(raw,start+1) in let object=tag==6 in let table=start+(if object then 9+4*count else 5) in
+    let initial=DocValueWrite {bytes=byte_write_le(bytes,at,if object then 123 else 91,1),end=at+1} in
+    let written=loop(i=0,state=initial) while i<count next(i+1,
+      let position=state.end in let separated=DocValueWrite {bytes=if i==0 then state.bytes else byte_write_le(state.bytes,position,44,1),end=position+(if i==0 then 0 else 1)} in
+      let position=separated.end in let keyed=if !object then separated else
+        let key=doc_value_quote_write(separated.bytes,position,raw,start+bytes_le32(raw,start+5+4*i),start+bytes_le32(raw,start+9+4*i)) in
+        let position=key.end in DocValueWrite {bytes=byte_write_le(key.bytes,position,58,1),end=position+1} in
+      let position=keyed.end in doc_value_span_write(keyed.bytes,position,raw,start+bytes_le32(raw,table+4*i),start+bytes_le32(raw,table+4*i+4))) yield state in
+    let position=written.end in DocValueWrite {bytes=byte_write_le(written.bytes,position,if object then 125 else 93,1),end=position+1}
+fn doc_value_text(value:DocValue) -> Arr u8 _
+  = let size=doc_value_text_size(value) in check size>=0 && size<=268435456 in
+    let result=doc_value_text_write(arr(i in 0..size) u8(0),0,value) in check result.end==size in result.bytes
+
+fn doc_value_integer_write(move bytes:Arr u8 _,at:i64,value:i64) -> DocValueWrite
+  = let size=doc_value_integer_size(value) in let end=at+size in
+    let initial=if value<0 then byte_write_le(bytes,at,45,1) else bytes in
+    let out=loop(i=end-1,number=if value>0 then 0-value else value,out=initial) while i>=at+(if value<0 then 1 else 0)
+      next(i-1,number/10,byte_write_le(out,i,48-number%10,1)) yield out in DocValueWrite {bytes=out,end=end}
+
+; Replace the last matching object member or append an integer directly in the
+; typed representation. Unchanged values remain exact binary spans.
+fn doc_value_set_int(value:DocValue,borrow key:Arr u8 _,integer:i64) -> DocValue
+  = check value.kind==6 && utf8_valid(key) in
+    let raw=value.raw in let count=bytes_le32(raw,1) in let found=doc_value_field_offset(value,key) in
+    let slot=if found<0 then count else (found-9-4*count)/4 in let total=count+(if found<0 then 1 else 0) in
+    let old_size=if found<0 then 0 else bytes_le32(raw,found+4)-bytes_le32(raw,found) in
+    let size=len(raw)+(if found<0 then 8+len(key) else 0)+9-old_size in check size>=0 && size<=268435456 in
+    let initial=DocValueWrite {bytes=byte_write_le(byte_write_le(arr(i in 0..size) u8(0),0,6,1),1,total,4),end=13+8*total} in
+    let keyed=loop(i=0,state=initial) while i<total next(i+1,
+      let part=if i==count then key else byte_slice(raw,bytes_le32(raw,5+4*i),bytes_le32(raw,9+4*i)) in
+      let end=state.end in DocValueWrite {bytes=byte_copy(byte_write_le(state.bytes,5+4*i,end,4),end,part),end=end+len(part)}) yield state in
+    let end=keyed.end in let initial=DocValueWrite {bytes=byte_write_le(keyed.bytes,5+4*total,end,4),end=end} in
+    let written=loop(i=0,state=initial) while i<total next(i+1,
+      let end=state.end in let out=byte_write_le(state.bytes,9+4*total+4*i,end,4) in
+      if i==slot then DocValueWrite {bytes=byte_write_le(byte_write_le(out,end,3,1),end+1,integer,8),end=end+9} else
+      let part=byte_slice(raw,bytes_le32(raw,9+4*count+4*i),bytes_le32(raw,13+4*count+4*i)) in
+      DocValueWrite {bytes=byte_copy(out,end,part),end=end+len(part)}) yield state in
+    let end=written.end in check end==size in DocValue {kind=6,raw=byte_write_le(written.bytes,9+8*total,end,4)}
+
+; Stream a validated typed value through the standard library's structured
+; writer. It tracks JSON structure and depth while appending, so callers do not
+; have to reparse the completed response to produce a sealed Json.
+fn doc_value_stream(move writer:JsonWriter,borrow value:DocValue) -> JsonWriter
+  = if value.kind==0 then json_writer_null(writer) else doc_value_span_stream(writer,value.raw,0,len(value.raw))
+private fn doc_value_span_stream(move writer:JsonWriter,borrow raw:Arr u8 n,start:i64,end:i64) -> JsonWriter
+  = check start>=0 && start<n in let tag=i64(raw[start]) in
+    if tag==1 then json_writer_null(writer) else if tag==2 || tag==8 then json_writer_bool(writer,tag==8) else
+    if tag==3 then json_writer_int(writer,bytes_le64(raw,start+1)) else
+    if tag==7 then json_writer_value(writer,json_parse(byte_slice(raw,start+5,end)).value) else
+    if tag==4 then json_writer_string(writer,byte_slice(raw,start+5,end)) else
+    let object=tag==6 in let count=bytes_le32(raw,start+1) in let table=start+(if object then 9+4*count else 5) in
+    let initial=if object then json_writer_begin_object(writer) else json_writer_begin_array(writer) in
+    let written=loop(i=0,state=initial) while i<count next(i+1,
+      let keyed=if !object then state else json_writer_key(state,byte_slice(raw,start+bytes_le32(raw,start+5+4*i),start+bytes_le32(raw,start+9+4*i))) in
+      doc_value_span_stream(keyed,raw,start+bytes_le32(raw,table+4*i),start+bytes_le32(raw,table+4*i+4))) yield state in
+    if object then json_writer_end_object(written) else json_writer_end_array(written)
+
+fn doc_value_fragment(borrow value:DocValue) -> JsonFragment
+  = if value.kind<=1 then json_fragment(json_value_null()) else if value.kind==2 then check len(value.raw)>0 in json_fragment(json_value_bool(value.raw[0]==u8(8))) else
+    let encoded=json_writer_fragment_finish(doc_value_stream(json_writer(),value)) in check encoded.ok in encoded.value
+
+type DocJsonShape = {encoder:JsonObjectEncoder,offsets:Arr u8 _,names:Arr u8 _,count:i64,ready:bool}
+fn doc_json_shape(borrow value:DocValue) -> DocJsonShape
+  = if value.kind!=6 then DocJsonShape {encoder=json_object_encoder(arr(i in 0..0) "").value,offsets="",names="",count=0,ready=false} else
+    let raw=value.raw in let count=bytes_le32(raw,1) in check count>=0 in
+    if count>4096 then DocJsonShape {encoder=json_object_encoder(arr(i in 0..0) "").value,offsets="",names="",count=0,ready=false} else
+    let keys=arr(i in 0..count) byte_slice(raw,bytes_le32(raw,5+4*i),bytes_le32(raw,9+4*i)) in
+    let encoder=json_object_encoder(keys) in check encoder.ok in
+    DocJsonShape {encoder=encoder.value,offsets=byte_slice(raw,5,9+4*count),names=byte_slice(raw,13+8*count,bytes_le32(raw,5+4*count)),count=count,ready=true}
+fn doc_json_shape_matches(borrow shape:DocJsonShape,borrow value:DocValue) -> bool
+  = shape.ready && value.kind==6 && bytes_le32(value.raw,1)==shape.count && bytes_match_at(value.raw,5,shape.offsets) && bytes_match_at(value.raw,13+8*shape.count,shape.names)
+private fn doc_value_span_encode(borrow raw:Arr u8 n,start:i64,end:i64) -> JsonEncodeValue
+  = check start>=0 && start<n in let tag=i64(raw[start]) in
+    if tag==1 then json_encode_null() else if tag==2 || tag==8 then json_encode_bool(tag==8) else
+    if tag==3 then json_encode_int(bytes_le64(raw,start+1)) else if tag==4 then json_encode_string(byte_slice(raw,start+5,end)) else
+    if tag==7 then json_encode_fragment(json_fragment(json_parse(byte_slice(raw,start+5,end)).value)) else
+    let encoded=json_writer_fragment_finish(doc_value_span_stream(json_writer(),raw,start,end)) in check encoded.ok in json_encode_fragment(encoded.value)
+fn doc_value_prepared_fragment(borrow value:DocValue,borrow shape:DocJsonShape) -> JsonFragment
+  = if !doc_json_shape_matches(shape,value) then doc_value_fragment(value) else
+    let count=shape.count in check count>=0 in let table=9+4*count in
+    let values=arr(i in 0..count) doc_value_span_encode(value.raw,bytes_le32(value.raw,table+4*i),bytes_le32(value.raw,table+4*i+4)) in
+    let encoded=json_encode_object(shape.encoder,values) in check encoded.ok in encoded.value
+
+; A checked key layout can be reused while decoding immutable typed objects.
+; Every candidate still checks all value offsets, tags, contents and depth.
+sealed type DocValueShape = {ready:bool,count:i64,header:i64,first:i64,table:Arr u8 _,keys:Arr u8 _}
+fn doc_value_shape_empty() -> DocValueShape
+  = DocValueShape {ready=false,count=0,header=0,first=0,table="",keys=""}
+fn doc_value_shape(borrow value:DocValue) -> DocValueShape
+  = if value.kind!=6 then doc_value_shape_empty() else let raw=value.raw in let count=bytes_le32(raw,1) in
+    if count>64 then doc_value_shape_empty() else let header=13+8*count in let first=bytes_le32(raw,9+4*count) in
+    DocValueShape {ready=true,count=count,header=header,first=first,table=byte_slice(raw,5,9+4*count),keys=byte_slice(raw,header,first)}
+private fn doc_value_shape_matches(borrow shape:DocValueShape,borrow bytes:Arr u8 n) -> bool
+  = if !shape.ready || n<5 || str_byte(bytes,0)!=6 || bytes_le32(bytes,1)!=shape.count || n<shape.header then false else
+    bytes_match_at(bytes,5,shape.table) && bytes_le32(bytes,9+4*shape.count)==shape.first && shape.first<=n && bytes_match_at(bytes,shape.header,shape.keys)
+fn doc_value_decode_shaped(borrow bytes:Arr u8 n,borrow shape:DocValueShape) -> DocValueResult
+  = if !doc_value_shape_matches(shape,bytes) then doc_value_decode(bytes) else
+    let count=shape.count in let table=9+4*count in
+    let valid=bytes_le32(bytes,9+8*count)==n &&
+      loop(i=0,valid=true) while valid && i<count next(i+1,
+        let a=bytes_le32(bytes,table+4*i) in let b=bytes_le32(bytes,table+4*i+4) in
+        a>=shape.first && a<b && b<=n && doc_value_valid(bytes,a,b,1)) yield valid in
+    DocValueResult {ok=valid,value=if valid then DocValue {kind=6,raw=bytes} else doc_value_null()}
+
+; A checked scalar object encoder keeps each decoded member once while a
+; document is validated and computed integer fields are evaluated.
+sealed type DocScalarField = {name:Arr u8 _,kind:i64,number:i64,text:Arr u8 _}
+fn doc_scalar_empty() -> DocScalarField = DocScalarField {name="",kind=0,number=0,text=""}
+fn doc_scalar_member(borrow row:Json,index:i64) -> DocScalarField
+  = if row.kind!=6 || index<0 || index>=row.count then doc_scalar_empty() else
+    let name=json_object_key_at(row,index).value in let value=json_object_value_at(row,index).value in let integer=json_int(value) in
+    let kind=if value.kind==2 && json_bool(value).value then 8 else if value.kind==3 && !integer.ok || value.kind>4 then 0 else value.kind in
+    DocScalarField {name=name,kind=kind,number=integer.value,text=if value.kind==4 then json_text(value).value else ""}
+fn doc_scalar_integer(name:Arr u8 _,number:i64) -> DocScalarField
+  = DocScalarField {name=name,kind=if utf8_valid(name) then 3 else 0,number=number,text=""}
+private fn doc_scalar_size(borrow value:DocScalarField) -> i64
+  = if value.kind==3 then 9 else if value.kind==4 then 5+len(value.text) else 1
+fn doc_scalar_pack(borrow fields:Arr DocScalarField n,count:i64) -> DocValue
+  = check count>=0 && count<=n in
+    check loop(i=0,ok=true) while ok && i<count next(i+1,check i>=0 && i<n in fields[i].kind>0) yield ok in
+    let size=13+8*count+(sum(i in 0..count) len(fields[i].name)+doc_scalar_size(fields[i])) in check size>=0 && size<=268435456 in
+    let initial=DocValueWrite {bytes=byte_write_le(byte_write_le(arr(i in 0..size) u8(0),0,6,1),1,count,4),end=13+8*count} in
+    let keyed=loop(i=0,state=initial) while i<count next(i+1,check i>=0 && i<n in let at=state.end in
+      DocValueWrite {bytes=byte_copy(byte_write_le(state.bytes,5+4*i,at,4),at,fields[i].name),end=at+len(fields[i].name)}) yield state in
+    let at=keyed.end in let initial=DocValueWrite {bytes=byte_write_le(keyed.bytes,5+4*count,at,4),end=at} in
+    let written=loop(i=0,state=initial) while i<count next(i+1,check i>=0 && i<n in let field=fields[i] in let at=state.end in
+      let bytes=byte_write_le(byte_write_le(state.bytes,9+4*count+4*i,at,4),at,field.kind,1) in
+      if field.kind==3 then DocValueWrite {bytes=byte_write_le(bytes,at+1,field.number,8),end=at+9} else
+      if field.kind==4 then DocValueWrite {bytes=byte_copy(byte_write_le(bytes,at+1,len(field.text),4),at+5,field.text),end=at+5+len(field.text)} else
+      DocValueWrite {bytes=bytes,end=at+1}) yield state in
+    let at=written.end in check at==size in DocValue {kind=6,raw=byte_write_le(written.bytes,9+8*count,at,4)}
+
+; A flat object can be packed straight from validated JSON text, with no
+; indexed Json and no field array in between. The scan keeps five numbers a
+; member: where its key starts and ends, its tag, and its integer or where its
+; string starts and ends. count is -1 when a member needs the general packer:
+; an escape in a key or a string, a nested value, a number that is not a plain
+; integer of at most 18 digits, or more than 64 members. The extra slots after
+; the members take integers computed from them. Only this module builds a scan,
+; and raw must be the same validated text in every call that takes one.
+sealed type DocTextScan = {count:i64,extra:i64,keys:i64,values:i64,spans:Arr i64 _}
+type DocTextInt = {ok:bool,end:i64,value:i64}
+type DocTextValue = {tag:i64,a:i64,b:i64,end:i64,size:i64}
+type DocTextStep = {at:i64,count:i64,keys:i64,values:i64,spans:Arr i64 _}
+private fn doc_text_slot(borrow spans:Arr i64 n,index:i64) -> i64
+  = if index>=0 && index<n then spans[index] else 0
+private fn doc_text_none() -> DocTextScan = DocTextScan {count= -1,extra=0,keys=0,values=0,spans=arr(i in 0..0) 0}
+private fn doc_text_int(borrow raw:Arr u8 _,start:i64) -> DocTextInt
+  = let negative=str_byte(raw,start)==45 in let first=if negative then start+1 else start in let lead=str_byte(raw,first) in
+    if lead==48 then let after=str_byte(raw,first+1) in
+      DocTextInt {ok=!negative && after!=46 && after!=101 && after!=69,end=first+1,value=0} else
+    if lead<49 || lead>57 then DocTextInt {ok=false,end=start,value=0} else
+    let digits=loop(i=first,number=0) while i<first+18 && str_byte(raw,i)>=48 && str_byte(raw,i)<=57
+      next(i+1,wrapping_add(wrapping_mul(number,10),str_byte(raw,i)-48)) yield DocTextInt {ok=true,end=i,value=number} in
+    let after=str_byte(raw,digits.end) in
+    DocTextInt {ok=(after<48 || after>57) && after!=46 && after!=101 && after!=69,end=digits.end,value=if negative then 0-digits.value else digits.value}
+private fn doc_text_value(borrow raw:Arr u8 _,from:i64) -> DocTextValue
+  = let c=str_byte(raw,from) in
+    if c==34 then let close=json_plain_end(raw,from+1) in
+      DocTextValue {tag=if str_byte(raw,close)==34 then 4 else 0,a=from+1,b=close,end=close+1,size=4+close-from} else
+    if c==116 then DocTextValue {tag=8,a=0,b=0,end=from+4,size=1} else
+    if c==102 then DocTextValue {tag=2,a=0,b=0,end=from+5,size=1} else
+    if c==110 then DocTextValue {tag=1,a=0,b=0,end=from+4,size=1} else
+    let number=doc_text_int(raw,from) in DocTextValue {tag=if number.ok then 3 else 0,a=number.value,b=0,end=number.end,size=9}
+private fn doc_text_member(move state:DocTextStep,borrow raw:Arr u8 _,room:i64,end:i64) -> DocTextStep
+  = let at=state.at in let count=state.count in let key_end=json_plain_end(raw,at+1) in
+    if count>=room || str_byte(raw,at)!=34 || str_byte(raw,key_end)!=34 then state with {at= -2} else
+    let colon=json_space(raw,key_end+1) in let value=doc_text_value(raw,json_space(raw,colon+1)) in
+    let after=json_space(raw,value.end) in let close=str_byte(raw,after) in
+    if str_byte(raw,colon)!=58 || value.tag==0 || (close!=44 && (close!=125 || after+1!=end)) then state with {at= -2} else
+    let keys=state.keys+key_end-at-1 in let values=state.values+value.size in let slot=count*5 in
+    let spans=state.spans in check slot>=0 && slot+4<len(spans) in
+    DocTextStep {at=if close==44 then json_space(raw,after+1) else -1,count=count+1,keys=keys,values=values,
+      spans=set(set(set(set(set(spans,slot,at+1),slot+1,key_end),slot+2,value.tag),slot+3,value.a),slot+4,value.b)}
+fn doc_text_scan(borrow raw:Arr u8 _,start:i64,end:i64,extra:i64) -> DocTextScan
+  = let size=end-start in
+    if str_byte(raw,start)!=123 || size<2 || end>len(raw) || extra<0 || extra>64 then doc_text_none() else
+    let most=(size-1)/5 in let room=if most>64 then 64 else most in check room>=0 in
+    let first=json_space(raw,start+1) in
+    let scanned=loop(state=DocTextStep {at=if str_byte(raw,first)==125 && first+1==end then -1 else first,count=0,keys=0,values=0,spans=arr(i in 0..5*(room+extra)) 0})
+      while state.at>=0 next(doc_text_member(state,raw,room,end)) yield state in
+    if scanned.at!= -1 then doc_text_none() else
+    DocTextScan {count=scanned.count,extra=extra,keys=scanned.keys,values=scanned.values,spans=scanned.spans}
+; The member with this name, searched from the last one, or -1.
+fn doc_text_find(borrow raw:Arr u8 _,borrow scan:DocTextScan,borrow name:Arr u8 _) -> i64
+  = let size=len(name) in
+    loop(i=scan.count-1,found= -1) while i>=0 && found<0 next(i-1,
+      let from=doc_text_slot(scan.spans,i*5) in
+      if doc_text_slot(scan.spans,i*5+1)-from==size && bytes_match_at(raw,from,name) then i else -1) yield found
+; The integer in a member, or in the extra slot index-count once it is set.
+fn doc_text_integer(borrow scan:DocTextScan,index:i64) -> DocTextInt
+  = if index<0 || index>=scan.count+scan.extra || doc_text_slot(scan.spans,index*5+2)!=3 then DocTextInt {ok=false,end=0,value=0} else
+    DocTextInt {ok=true,end=0,value=doc_text_slot(scan.spans,index*5+3)}
+fn doc_text_with_integer(move scan:DocTextScan,slot:i64,value:i64) -> DocTextScan
+  = let at=(scan.count+slot)*5 in if scan.count<0 || slot<0 || slot>=scan.extra then scan else
+    check at>=0 && at+3<len(scan.spans) in scan with {spans=set(set(scan.spans,at+2,3),at+3,value)}
+private fn doc_text_same(borrow raw:Arr u8 _,a:i64,b:i64,size:i64) -> bool
+  = loop(i=0,same=true) while same && i<size next(i+1,str_byte(raw,a+i)==str_byte(raw,b+i)) yield same
+fn doc_text_duplicate(borrow raw:Arr u8 _,borrow scan:DocTextScan) -> bool
+  = loop(i=1,found=false) while !found && i<scan.count next(i+1,
+      let from=doc_text_slot(scan.spans,i*5) in let size=doc_text_slot(scan.spans,i*5+1)-from in
+      loop(j=0,found=false) while !found && j<i next(j+1,
+        let other=doc_text_slot(scan.spans,j*5) in doc_text_slot(scan.spans,j*5+1)-other==size && doc_text_same(raw,from,other,size)) yield found) yield found
+; Copy raw[start..end) by words. The last part of a word is read as a whole
+; word where the source has eight bytes there, else byte by byte. Most keys
+; and many values fit one word.
+private fn doc_text_copy(move bytes:Arr u8 _,at:i64,borrow raw:Arr u8 n,start:i64,end:i64) -> Arr u8 _
+  = let size=end-start in
+    if size<=8 && start>=0 && start+8<=n then (if size<=0 then bytes else byte_write_le(bytes,at,byte_read_le(raw,start,8),size)) else
+    let done=if size<8 then 0 else size-size%8 in let rest=size-done in
+    let whole=loop(i=0,out=bytes) while i+8<=size next(i+8,byte_write_le(out,at+i,byte_read_le(raw,start+i,8),8)) yield out in
+    if rest<=0 then whole else
+    if start+done>=0 && start+done+8<=n then byte_write_le(whole,at+done,byte_read_le(raw,start+done,8),rest) else
+    loop(i=done,out=whole) while i<size next(i+1,byte_write_le(out,at+i,str_byte(raw,start+i),1)) yield out
+; The bytes doc_scalar_pack writes for the same members, then one integer for
+; each name. Every extra slot must have been set.
+fn doc_text_pack(borrow raw:Arr u8 _,borrow scan:DocTextScan,borrow names:Arr Arr u8 _ m) -> DocValue
+  = let count=scan.count in let extra=scan.extra in let total=count+extra in
+    check count>=0 && extra==m in
+    check loop(i=0,ok=true) while ok && i<extra next(i+1,doc_text_slot(scan.spans,(count+i)*5+2)==3) yield ok in
+    let size=13+8*total+scan.keys+scan.values+9*extra+(sum(i in 0..m) len(names[i])) in check size>=0 && size<=268435456 in
+    let initial=DocValueWrite {bytes=byte_write_le(byte_write_le(arr(i in 0..size) u8(0),0,6,1),1,total,4),end=13+8*total} in
+    let keyed=loop(i=0,state=initial) while i<total next(i+1,let at=state.end in
+      let marked=byte_write_le(state.bytes,5+4*i,at,4) in
+      if i<count then let from=doc_text_slot(scan.spans,i*5) in let to=doc_text_slot(scan.spans,i*5+1) in
+        DocValueWrite {bytes=doc_text_copy(marked,at,raw,from,to),end=at+to-from}
+      else check i-count>=0 && i-count<m in DocValueWrite {bytes=byte_copy(marked,at,names[i-count]),end=at+len(names[i-count])}) yield state in
+    let at=keyed.end in let initial=DocValueWrite {bytes=byte_write_le(keyed.bytes,5+4*total,at,4),end=at} in
+    let written=loop(i=0,state=initial) while i<total next(i+1,let at=state.end in
+      let tag=doc_text_slot(scan.spans,i*5+2) in let a=doc_text_slot(scan.spans,i*5+3) in
+      let bytes=byte_write_le(byte_write_le(state.bytes,9+4*total+4*i,at,4),at,tag,1) in
+      if tag==3 then DocValueWrite {bytes=byte_write_le(bytes,at+1,a,8),end=at+9} else
+      if tag==4 then let to=doc_text_slot(scan.spans,i*5+4) in
+        DocValueWrite {bytes=doc_text_copy(byte_write_le(bytes,at+1,to-a,4),at+5,raw,a,to),end=at+5+to-a} else
+      DocValueWrite {bytes=bytes,end=at+1}) yield state in
+    let at=written.end in check at==size in DocValue {kind=6,raw=byte_write_le(written.bytes,9+8*total,at,4)}

@@ -1,0 +1,62 @@
+import "binary.neo"
+import "checksum.neo"
+
+fn document_journal_chunk_size() -> i64 = 1048576
+; A streamed body goes out through a buffer that stays in the processor's
+; cache; its size is a multiple of eight and does not change the bytes written.
+private fn document_journal_buffer_size() -> i64 = 262144
+
+type DocumentJournalBuffer = {bytes:Arr u8 _,used:i64,hash:i64,status:i64}
+type DocumentJournalResult = {hash:i64,status:i64}
+
+; Only flush a full, word-aligned block here. The last block can end with
+; a partial word and is finalized after the last event.
+private effect(fs) fn document_journal_flush(fd:i64,move buffer:DocumentJournalBuffer) -> DocumentJournalBuffer
+  = if buffer.used<len(buffer.bytes) || buffer.status!=0 then buffer else
+    let written=file_write(fd,buffer.bytes) in
+    if !written.ok then buffer with {status=written.error.code} else
+    buffer with {used=0,hash=document_hash_blocks(buffer.bytes,buffer.used,buffer.hash)}
+
+private effect(fs) fn document_journal_span(fd:i64,move buffer:DocumentJournalBuffer,borrow raw:Arr u8 n) -> DocumentJournalBuffer
+  = loop(at=0,state=buffer) while at<n && state.status==0 next(
+      let room=len(state.bytes)-state.used in at+(if room==0 then 0 else if n-at<room then n-at else room),
+      if state.used==len(state.bytes) then document_journal_flush(fd,state) else
+      let room=len(state.bytes)-state.used in let count=if n-at<room then n-at else room in
+      let used=state.used in
+      state with {used=used+count,bytes=byte_copy(state.bytes,used,byte_slice(raw,at,at+count))})
+    yield state
+
+private effect(fs) fn document_journal_event(fd:i64,move buffer:DocumentJournalBuffer,borrow event:DocumentEvent) -> DocumentJournalBuffer
+  = let buffer=document_journal_flush(fd,buffer) in
+    if buffer.status!=0 then buffer else
+    let size=document_binary_event_size(event) in let used=buffer.used in
+    if size<=len(buffer.bytes)-used then
+      buffer with {used=used+size,bytes=document_binary_write_event(buffer.bytes,used,event)} else
+    ; An event can cross a chunk or be larger than the buffer. Its existing
+    ; value spans are copied a piece at a time, with no second event buffer.
+    let header=document_binary_write_event_header(arr(i in 0..64) u8(0),0,event) in
+    let buffer=document_journal_span(fd,buffer,header) in
+    let buffer=document_journal_span(fd,buffer,event.collection) in
+    let buffer=document_journal_span(fd,buffer,event.key) in
+    let buffer=document_journal_span(fd,buffer,event.before.raw) in
+    document_journal_span(fd,buffer,event.after.raw)
+
+effect(fs) fn document_journal_body(fd:i64,borrow prefix:Arr u8 _,length:i64,borrow state:DocumentState,
+    index_bytes:i64,borrow events:Arr DocumentEvent n) -> DocumentJournalResult
+  = let capacity=document_journal_buffer_size() in check capacity>=0 in
+    let start=DocumentJournalBuffer {bytes=arr(i in 0..capacity) u8(0),used=0,hash=document_frame_hash_begin(prefix,length),status=0} in
+    let catalog=state.catalog.raw in
+    let buffer=document_journal_span(fd,start,concat(document_binary_u64(state.floor),document_binary_u64(len(catalog)))) in
+    let buffer=document_journal_span(fd,buffer,catalog) in
+    let buffer=document_journal_span(fd,buffer,concat(document_binary_u64(index_bytes),"[")) in
+    let buffer=loop(i=0,out=buffer) while i<len(state.indexes) && out.status==0 next(i+1,
+      check i>=0 && i<len(state.indexes) in
+      let out=if i==0 then out else document_journal_span(fd,out,",") in
+      document_journal_span(fd,out,state.indexes[i].raw)) yield out in
+    let buffer=document_journal_span(fd,buffer,concat("]",document_binary_u64(0),document_binary_u64(n))) in
+    let buffer=loop(i=0,out=buffer) while i<n && out.status==0 next(i+1,
+      check i>=0 && i<n in document_journal_event(fd,out,events[i])) yield out in
+    if buffer.status!=0 then DocumentJournalResult {hash=0,status=buffer.status} else
+    let written=file_write(fd,byte_slice(buffer.bytes,0,buffer.used)) in
+    DocumentJournalResult {hash=if written.ok then document_frame_hash_finish(buffer.bytes,buffer.used,buffer.hash) else 0,
+      status=if written.ok then 0 else written.error.code}

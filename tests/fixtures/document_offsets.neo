@@ -1,0 +1,24 @@
+import "../../src/document/session.neo"
+; Every known record/event offset must name exactly its bytes in the current
+; file. Unknown (-1) offsets are counted, never trusted.
+fn document_offset_ok(borrow file:Arr u8 n,at:i64,borrow bytes:Arr u8 m) -> i64
+  = if at<0 then 0 else if at+m>n then -1 else if str_equal(byte_slice(file,at,at+m),bytes) then 1 else -1
+effect(fs,unsafe) fn document_offsets_line(borrow db:DocumentDB,status:i64) -> Arr u8 _
+  = let fd=document_fd(db) in let size=rt_file_size(fd) in let seek=rt_seek(fd,0) in let file=document_read_bytes(fd,size).value in
+    let state=db.snapshot.state in let n=len(state.records) in let h=document_history_len(state.events) in
+    let records=loop(i=0,known=0,bad=0) while i<n next(i+1,
+      check i>=0 && i<n in let r=state.records[i] in known+(if r.at>=0 && r.key_at>=0 then 1 else 0),
+      check i>=0 && i<n in let r=state.records[i] in bad+(if document_offset_ok(file,r.at,r.document.raw)<0 || document_offset_ok(file,r.key_at,r.key)<0 then 1 else 0)) yield DocumentRead {at=known,status=bad,done=false} in
+    let events=loop(i=0,known=0,bad=0) while i<h next(i+1,
+      let e=document_history_get(state.events,i) in known+(if e.before_at>=0 && e.after_at>=0 && (e.key_at>=0 || len(e.key)==0) then 1 else 0),
+      let e=document_history_get(state.events,i) in bad+(if document_offset_ok(file,e.before_at,e.before.raw)<0 || document_offset_ok(file,e.after_at,e.after.raw)<0 || len(e.key)>0 && document_offset_ok(file,e.key_at,e.key)<0 then 1 else 0)) yield DocumentRead {at=known,status=bad,done=false} in
+    concat("{\"status\":",int_text(status),",\"records\":",int_text(n),",\"known\":",int_text(records.at),",\"bad\":",int_text(records.status),
+      ",\"events\":",int_text(h),",\"eknown\":",int_text(events.at),",\"ebad\":",int_text(events.status),"}\n")
+effect(fs,env,process,unsafe) fn main() -> unit
+  = let source=fs_read(cli_arg(2).value) in let commands=json_array_values(json_parse(source.value).value) in
+    let opened=document_open(cli_arg(1).value,document_options()) in
+    let first=print_out(document_offsets_line(opened,opened.status)) in
+    let final=loop(i=0,session=document_session(opened)) while i<len(commands) next(i+1,
+      check i>=0 && i<len(commands) in let step=document_session_command(session,commands[i]) in
+      let shown=print_out(document_offsets_line(step.session.db,step.result.status)) in step.session) yield session in
+    let closed=document_close(final.db) in noop()

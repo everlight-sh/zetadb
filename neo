@@ -1,0 +1,85 @@
+#!/bin/sh
+# Run the external Neo compiler from the project root. NEO_HOME (or the older
+# AXON_HOME) selects it; otherwise the first usable one of ../neo, ../axon and
+# ~/.neo is used. scripts/toolchain.py applies the same rules.
+#
+# Accepted: native Neo 0.2.4 or later, as a release (bin/neoc), a checkout
+# built with compiler/bootstrap.sh (.neo-build/bin/neoc) or an install made by
+# Neo's install.sh (bin/neo linking into versions/); or a checkout with the
+# Python compiler (neoc/). Earlier native compilers cannot prove zetaDB's
+# bounds checks, and 0.2.2 copies whole arrays on every insert.
+set -eu
+PROJECT_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+
+# Print the directory that holds DIR's neo launcher, following install.sh's
+# bin/neo link, or nothing when DIR has no launcher.
+neo_root() {
+    if [ -f "$1/neo" ] && [ -x "$1/neo" ]; then
+        CDPATH= cd -- "$1" && pwd -P
+        return
+    fi
+    link=$1/bin/neo
+    if [ -f "$link" ] && [ -x "$link" ]; then
+        while [ -h "$link" ]; do
+            target=$(readlink "$link")
+            case $target in
+                /*) link=$target ;;
+                *) link=${link%/*}/$target ;;
+            esac
+        done
+        CDPATH= cd -- "${link%/*}" && pwd -P
+    fi
+}
+
+# Print why ROOT (from neo_root) cannot be used, or nothing when it can.
+neo_problem() {
+    [ ! -f "$1/neoc/__main__.py" ] || return 0
+    if [ ! -x "$1/bin/neoc" ] && [ ! -x "$1/.neo-build/bin/neoc" ]; then
+        echo "$1 has no Neo compiler: no bin/neoc, .neo-build/bin/neoc or neoc/"
+        return 0
+    fi
+    version=$("$1/neo" --version 2>/dev/null |
+        sed -n 's/^Neo \([0-9][0-9]*\)\.\([0-9][0-9]*\)\.\([0-9][0-9]*\).*/\1 \2 \3/p') || :
+    set -- "$1" $version
+    if [ $# -ne 4 ]; then
+        echo "$1: could not read the version from neo --version"
+    elif [ "$2" -eq 0 ] && { [ "$3" -lt 2 ] || { [ "$3" -eq 2 ] && [ "$4" -lt 4 ]; }; }; then
+        echo "$1 has Neo $2.$3.$4; zetaDB needs Neo 0.2.4 or later"
+    fi
+}
+
+NEO_HOME=${NEO_HOME:-${AXON_HOME:-}}
+if [ -n "$NEO_HOME" ]; then
+    root=$(neo_root "$NEO_HOME")
+    if [ -z "$root" ]; then
+        echo "NEO_HOME=$NEO_HOME has no neo launcher (neo or bin/neo)." >&2
+        exit 1
+    fi
+    problem=$(neo_problem "$root")
+    if [ -n "$problem" ]; then
+        echo "NEO_HOME: $problem." >&2
+        exit 1
+    fi
+else
+    root=
+    reasons=
+    for candidate in "$PROJECT_ROOT/../neo" "$PROJECT_ROOT/../axon" "${HOME:-}/.neo"; do
+        found=$(neo_root "$candidate")
+        [ -n "$found" ] || continue
+        problem=$(neo_problem "$found")
+        if [ -z "$problem" ]; then
+            root=$found
+            break
+        fi
+        reasons="$reasons
+  $problem"
+    done
+    if [ -z "$root" ]; then
+        echo "Neo compiler not found. Install Neo 0.2.4 or later in ../neo or ~/.neo, or set NEO_HOME.$reasons" >&2
+        exit 1
+    fi
+fi
+NEO_HOME=$root
+export NEO_HOME
+cd "$PROJECT_ROOT"
+exec "$NEO_HOME/neo" "$@"

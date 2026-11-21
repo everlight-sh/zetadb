@@ -1,0 +1,178 @@
+[
+  {
+    "rows": 1000,
+    "engine": "native",
+    "whole_ms": 9.426776,
+    "reopen_ms": 1.582158,
+    "disk_bytes": 344064,
+    "disk_apparent_bytes": 524288,
+    "memory_kib": 26004,
+    "client_kib": 26004,
+    "phases_ms": {
+      "create_collection": 0.284801,
+      "define_fields": 0.13723,
+      "ingest": 3.017395,
+      "create_computed": 0.720794,
+      "source_aggregate": 0.048529,
+      "maintained_aggregate": 0.00606,
+      "replace_10_percent": 0.738683,
+      "updated_maintained_aggregate": 0.00595,
+      "watch": 1.056656,
+      "checkpoint": 0.697073
+    }
+  },
+  {
+    "rows": 1000,
+    "engine": "sqlite",
+    "whole_ms": 20.744562,
+    "reopen_ms": 6.110449,
+    "disk_bytes": 167936,
+    "disk_apparent_bytes": 167936,
+    "memory_kib": 26004,
+    "client_kib": 26004,
+    "phases_ms": {
+      "create_collection": 2.08523,
+      "define_fields": 0.470683,
+      "ingest": 4.567591,
+      "create_computed": 1.147766,
+      "source_aggregate": 0.611673,
+      "maintained_aggregate": 0.02179,
+      "replace_10_percent": 1.031175,
+      "updated_maintained_aggregate": 0.031261,
+      "watch": 2.603023,
+      "checkpoint": 0.843604
+    }
+  },
+  {
+    "rows": 1000,
+    "engine": "postgres",
+    "whole_ms": 75.91504,
+    "reopen_ms": 10.252749,
+    "disk_bytes": 589824,
+    "disk_apparent_bytes": 589824,
+    "memory_kib": 75294,
+    "client_kib": 26004,
+    "phases_ms": {
+      "create_collection": 7.572256,
+      "define_fields": 2.987424,
+      "ingest": 11.840237,
+      "create_computed": 2.571662,
+      "source_aggregate": 0.456502,
+      "maintained_aggregate": 0.184122,
+      "replace_10_percent": 1.974119,
+      "updated_maintained_aggregate": 0.06134,
+      "watch": 2.748123,
+      "checkpoint": 29.679605
+    }
+  },
+  {
+    "rows": 1000,
+    "engine": "mongo",
+    "whole_ms": 126.867459,
+    "reopen_ms": 7.926869,
+    "disk_bytes": 135168,
+    "disk_apparent_bytes": 135168,
+    "memory_kib": 243152,
+    "client_kib": 26004,
+    "phases_ms": {
+      "create_collection": 5.785977,
+      "define_fields": 8e-05,
+      "ingest": 70.870146,
+      "create_computed": 5.856529,
+      "source_aggregate": 0.762164,
+      "maintained_aggregate": 0.260331,
+      "replace_10_percent": 11.875269,
+      "updated_maintained_aggregate": 0.221991,
+      "watch": 12.25357,
+      "checkpoint": 11.589066
+    }
+  },
+  {
+    "rows": 10000,
+    "engine": "native",
+    "whole_ms": 56.356015,
+    "reopen_ms": 2.582193,
+    "disk_bytes": 3375104,
+    "disk_apparent_bytes": 4194304,
+    "memory_kib": 58208,
+    "client_kib": 58208,
+    "phases_ms": {
+      "create_collection": 0.330341,
+      "define_fields": 0.12789,
+      "ingest": 26.022247,
+      "create_computed": 2.931283,
+      "source_aggregate": 0.059449,
+      "maintained_aggregate": 0.0062,
+      "replace_10_percent": 3.846019,
+      "updated_maintained_aggregate": 0.007829,
+      "watch": 8.768543,
+      "checkpoint": 3.437678
+    }
+  },
+  {
+    "rows": 10000,
+    "engine": "sqlite",
+    "whole_ms": 100.894032,
+    "reopen_ms": 13.031294,
+    "disk_bytes": 1486848,
+    "disk_apparent_bytes": 1486848,
+    "memory_kib": 58208,
+    "client_kib": 58208,
+    "phases_ms": {
+      "create_collection": 2.154621,
+      "define_fields": 0.494042,
+      "ingest": 42.003006,
+      "create_computed": 6.803673,
+      "source_aggregate": 5.609417,
+      "maintained_aggregate": 0.036,
+      "replace_10_percent": 6.467872,
+      "updated_maintained_aggregate": 0.038719,
+      "watch": 24.34705,
+      "checkpoint": 3.787179
+    }
+  },
+  {
+    "rows": 10000,
+    "engine": "postgres",
+    "whole_ms": 193.804996,
+    "reopen_ms": 14.829543,
+    "disk_bytes": 3817472,
+    "disk_apparent_bytes": 3817472,
+    "memory_kib": 142808,
+    "client_kib": 58208,
+    "phases_ms": {
+      "create_collection": 6.974644,
+      "define_fields": 2.639813,
+      "ingest": 101.772237,
+      "create_computed": 4.469051,
+      "source_aggregate": 2.201052,
+      "maintained_aggregate": 0.165291,
+      "replace_10_percent": 11.373185,
+      "updated_maintained_aggregate": 0.0734,
+      "watch": 19.968888,
+      "checkpoint": 31.794915
+    }
+  },
+  {
+    "rows": 10000,
+    "engine": "mongo",
+    "whole_ms": 909.894882,
+    "reopen_ms": 11.540477,
+    "disk_bytes": 667648,
+    "disk_apparent_bytes": 667648,
+    "memory_kib": 341716,
+    "client_kib": 58208,
+    "phases_ms": {
+      "create_collection": 5.697248,
+      "define_fields": 9e-05,
+      "ingest": 676.158059,
+      "create_computed": 8.765832,
+      "source_aggregate": 3.285976,
+      "maintained_aggregate": 0.301751,
+      "replace_10_percent": 67.866172,
+      "updated_maintained_aggregate": 0.331571,
+      "watch": 105.989377,
+      "checkpoint": 30.182867
+    }
+  }
+]

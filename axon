@@ -1,0 +1,4 @@
+#!/bin/sh
+set -eu
+# Compatibility entry point for existing scripts.
+exec "$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)/neo" "$@"

@@ -1,0 +1,10 @@
+import "../../src/client.neo"
+effect(fs,net,time,env,process) fn main() -> unit
+  = let port=int_parse(cli_arg(1).value).value in let remote=DocumentRemote { host="127.0.0.1",port=port,token="native-documents-test-token",timeout_ms=5000 } in
+    let result=document_remote_call(remote,json_parse("{\"op\":\"count\",\"collection\":\"orders\"}").value) in
+    let shown=print_out(concat("{\"status\":",int_text(result.result.status),",\"count\":",result.result.value.raw,"}\n")) in
+    using arena=new_arena(1) in using socket=tcp_connect_ipv4(remote.host,remote.port,deadline_after(5000).value) in
+    let reference=adopt(socket,arena) in let io=document_remote_io(reference) in let deadline=deadline_after(5000).value in
+    let reader=document_remote_watch_start(io,remote,json_parse("{\"collection\":\"orders\",\"initial\":true}").value,"",deadline) in
+    let first=document_remote_watch_next(io,DocumentRemoteWatch { reader=reader,decoder=sse_new() },deadline) in
+    let output=print_out(concat("{\"status\":",int_text(first.status),",\"events\":",int_text(vec_len(first.events)),"}\n")) in noop()
