@@ -18,7 +18,7 @@ The `./neo` wrapper runs the external [Neo](https://github.com/everlight-sh/neo)
 compiler: `NEO_HOME` if set, otherwise the first usable one of `../neo`,
 `../axon` and `~/.neo` (a release, an install from Neo's `install.sh`, or a
 checkout built with `compiler/bootstrap.sh`). The current sources are built and
-tested with Neo 0.2.14. Neo needs only Clang and a linker; the test and
+tested with Neo 0.2.15. Neo needs only Clang and a linker; the test and
 benchmark scripts here need Python 3.11+. From this directory:
 
 ```sh
@@ -150,33 +150,34 @@ python3 bench/common/run.py --native "$PWD/build/zetadb" --common build/common-b
   --rows 1000 10000 --rounds 5 --memory-rounds 3 --cpu 1 --out build/benchmarks/NEW-RUN
 ```
 
-Latest run: 21 November 2026, Neo 0.2.14, a cloud machine with two shared
+Latest run: 22 November 2026, Neo 0.2.15, a cloud machine with two shared
 vCPUs (AMD EPYC Genoa); medians of five rounds. In brackets is the other
 engine's figure divided by zetaDB's, so a number above 1 means zetaDB is ahead.
 Raw samples and the environment are in
-[bench/common/results/2026-11-21](bench/common/results/2026-11-21/).
+[bench/common/results/2026-11-22](bench/common/results/2026-11-22/).
 
 | 10,000 documents | zetaDB | SQLite | PostgreSQL | MongoDB |
 | --- | ---: | ---: | ---: | ---: |
-| Whole workflow | 44.5 ms | 101 (2.3x) | 203 (4.6x) | 492 (11.1x) |
-| Ingest | 19.2 ms | 40.9 (2.1x) | 98.2 (5.1x) | 266 (13.9x) |
-| Group over the source documents | 0.765 ms | 4.31 (5.6x) | 2.64 (3.5x) | 4.38 (5.7x) |
-| Create the maintained collection | 1.79 ms | 4.63 (2.6x) | 4.44 (2.5x) | 8.85 (5.0x) |
-| Replace 10% of the documents | 3.58 ms | 5.84 (1.63x) | 11.9 (3.3x) | 34.4 (9.6x) |
-| Replay the change feed | 9.11 ms | 26.2 (2.9x) | 27.7 (3.0x) | 125 (13.8x) |
-| Checkpoint | 0.474 ms | 4.19 (8.8x) | 32.8 (69.2x) | 30.7 (64.8x) |
-| Reopen and read | 2.25 ms | 12.2 (5.4x) | 19.0 (8.4x) | 16.2 (7.2x) |
-| Peak memory | 14.0 MiB | 21.5 (1.53x) | 105 (7.5x) | 343 (24.5x) |
-| Disk | 2.36 MB | 1.51 (0.64x) | 3.82 (1.62x) | 0.586 (0.25x) |
+| Whole workflow | 45.6 ms | 105 (2.3x) | 211 (4.6x) | 483 (10.6x) |
+| Ingest | 18.5 ms | 41.1 (2.2x) | 107 (5.8x) | 272 (14.7x) |
+| Group over the source documents | 0.803 ms | 4.51 (5.6x) | 2.72 (3.4x) | 5.09 (6.3x) |
+| Create the maintained collection | 1.96 ms | 4.76 (2.4x) | 4.49 (2.3x) | 11.2 (5.7x) |
+| Replace 10% of the documents | 3.52 ms | 6.06 (1.72x) | 12.5 (3.6x) | 30.3 (8.6x) |
+| Replay the change feed | 8.34 ms | 27.6 (3.3x) | 27.2 (3.3x) | 113 (13.5x) |
+| Checkpoint | 0.576 ms | 4.16 (7.2x) | 34.8 (60.4x) | 27.0 (46.8x) |
+| Reopen and read | 2.23 ms | 12.8 (5.7x) | 20.0 (9.0x) | 16.6 (7.4x) |
+| Peak memory | 14.1 MiB | 21.9 (1.55x) | 106 (7.5x) | 338 (23.9x) |
+| Disk | 2.36 MB | 1.51 (0.64x) | 3.82 (1.62x) | 0.602 (0.26x) |
 
-At 1,000 documents the whole workflow is 2.5x faster than SQLite, 8.2x faster
-than PostgreSQL and 9.4x faster than MongoDB.
+At 1,000 documents the whole workflow is 2.7x faster than SQLite, 8.7x faster
+than PostgreSQL and 10.0x faster than MongoDB.
 
 zetaDB is less than twice as good as SQLite on these rows:
 
-- replacing 10% of the documents: 1.63x at 10,000 documents, 1.77x at 1,000;
-- creating the maintained collection at 1,000 documents: 1.75x;
-- peak memory at 10,000 documents: 1.53x;
+- creating the maintained collection at 1,000 documents: 1.73x;
+- replacing 10% of the documents: 1.72x at 10,000 documents, 1.65x at 1,000;
+- reading the maintained collection at 10,000 documents: 1.90x;
+- peak memory at 10,000 documents: 1.55x;
 - disk: SQLite's files are smaller (0.64x at 10,000 documents, 0.66x at
   1,000), and so are MongoDB's compressed files.
 

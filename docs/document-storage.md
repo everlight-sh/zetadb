@@ -242,14 +242,15 @@ torn-root recovery with a compacted twin, and checks damaged frames and values.
 
 ## Current performance status
 
-In the run of 21 November 2026 (`bench/common/results/2026-11-21/`, Neo 0.2.14,
+In the run of 22 November 2026 (`bench/common/results/2026-11-22/`, Neo 0.2.15,
 two shared vCPUs) the whole workflow is 2.3x faster than SQLite at 10,000
-documents and 2.5x at 1,000, and every timed phase is at least twice as fast
-except the replacement of 10% of the documents (1.63x and 1.77x) and the
-creation of the maintained collection at 1,000 documents (1.75x). Peak memory
-at 10,000 documents is 1.53x lower than SQLite's. The file on disk is larger
-than SQLite's (2.36 MB against 1.51 MB at 10,000 documents): an ingested
-document still takes about 200 bytes in the journal.
+documents and 2.7x at 1,000. zetaDB is less than twice as good as SQLite on
+creating the maintained collection at 1,000 documents (1.73x); replacing 10% of
+the documents (1.72x at 10,000 documents, 1.65x at 1,000); reading the
+maintained collection at 10,000 documents (1.90x); peak memory at 10,000
+documents (1.55x). The file on disk is larger than SQLite's (2.36 MB against
+1.51 MB at 10,000 documents): an ingested document still takes about 200 bytes
+in the journal.
 
 ### Checked scalar ingestion
 

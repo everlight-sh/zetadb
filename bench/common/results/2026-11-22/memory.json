@@ -1,0 +1,202 @@
+[
+  {
+    "engine": "native",
+    "rows": 1000,
+    "trial": 0,
+    "client_kib": 4992,
+    "server_kib": 0,
+    "server_idle_kib": 0
+  },
+  {
+    "engine": "native",
+    "rows": 1000,
+    "trial": 1,
+    "client_kib": 4992,
+    "server_kib": 0,
+    "server_idle_kib": 0
+  },
+  {
+    "engine": "native",
+    "rows": 1000,
+    "trial": 2,
+    "client_kib": 4992,
+    "server_kib": 0,
+    "server_idle_kib": 0
+  },
+  {
+    "engine": "sqlite",
+    "rows": 1000,
+    "trial": 0,
+    "client_kib": 14464,
+    "server_kib": 0,
+    "server_idle_kib": 0
+  },
+  {
+    "engine": "sqlite",
+    "rows": 1000,
+    "trial": 1,
+    "client_kib": 14592,
+    "server_kib": 0,
+    "server_idle_kib": 0
+  },
+  {
+    "engine": "sqlite",
+    "rows": 1000,
+    "trial": 2,
+    "client_kib": 14464,
+    "server_kib": 0,
+    "server_idle_kib": 0
+  },
+  {
+    "engine": "postgres",
+    "rows": 1000,
+    "trial": 0,
+    "client_kib": 14720,
+    "server_kib": 54237,
+    "server_idle_kib": 44806
+  },
+  {
+    "engine": "postgres",
+    "rows": 1000,
+    "trial": 1,
+    "client_kib": 14720,
+    "server_kib": 54184,
+    "server_idle_kib": 44805
+  },
+  {
+    "engine": "postgres",
+    "rows": 1000,
+    "trial": 2,
+    "client_kib": 14720,
+    "server_kib": 54206,
+    "server_idle_kib": 44805
+  },
+  {
+    "engine": "mongo",
+    "rows": 1000,
+    "trial": 0,
+    "client_kib": 19840,
+    "server_kib": 264973,
+    "server_idle_kib": 264920
+  },
+  {
+    "engine": "mongo",
+    "rows": 1000,
+    "trial": 1,
+    "client_kib": 19584,
+    "server_kib": 265005,
+    "server_idle_kib": 264952
+  },
+  {
+    "engine": "mongo",
+    "rows": 1000,
+    "trial": 2,
+    "client_kib": 19836,
+    "server_kib": 265037,
+    "server_idle_kib": 264982
+  },
+  {
+    "engine": "native",
+    "rows": 10000,
+    "trial": 0,
+    "client_kib": 14464,
+    "server_kib": 0,
+    "server_idle_kib": 0
+  },
+  {
+    "engine": "native",
+    "rows": 10000,
+    "trial": 1,
+    "client_kib": 14464,
+    "server_kib": 0,
+    "server_idle_kib": 0
+  },
+  {
+    "engine": "native",
+    "rows": 10000,
+    "trial": 2,
+    "client_kib": 14464,
+    "server_kib": 0,
+    "server_idle_kib": 0
+  },
+  {
+    "engine": "sqlite",
+    "rows": 10000,
+    "trial": 0,
+    "client_kib": 22436,
+    "server_kib": 0,
+    "server_idle_kib": 0
+  },
+  {
+    "engine": "sqlite",
+    "rows": 10000,
+    "trial": 1,
+    "client_kib": 22484,
+    "server_kib": 0,
+    "server_idle_kib": 0
+  },
+  {
+    "engine": "sqlite",
+    "rows": 10000,
+    "trial": 2,
+    "client_kib": 21988,
+    "server_kib": 0,
+    "server_idle_kib": 0
+  },
+  {
+    "engine": "postgres",
+    "rows": 10000,
+    "trial": 0,
+    "client_kib": 20864,
+    "server_kib": 86719,
+    "server_idle_kib": 45105
+  },
+  {
+    "engine": "postgres",
+    "rows": 10000,
+    "trial": 1,
+    "client_kib": 20864,
+    "server_kib": 88007,
+    "server_idle_kib": 45106
+  },
+  {
+    "engine": "postgres",
+    "rows": 10000,
+    "trial": 2,
+    "client_kib": 21040,
+    "server_kib": 87863,
+    "server_idle_kib": 45106
+  },
+  {
+    "engine": "mongo",
+    "rows": 10000,
+    "trial": 0,
+    "client_kib": 33408,
+    "server_kib": 304238,
+    "server_idle_kib": 296461
+  },
+  {
+    "engine": "mongo",
+    "rows": 10000,
+    "trial": 1,
+    "client_kib": 34304,
+    "server_kib": 311970,
+    "server_idle_kib": 304193
+  },
+  {
+    "engine": "mongo",
+    "rows": 10000,
+    "trial": 2,
+    "client_kib": 34048,
+    "server_kib": 318233,
+    "server_idle_kib": 311949
+  },
+  {
+    "engine": "go-driver-floor",
+    "rows": 0,
+    "trial": 0,
+    "client_kib": 11264,
+    "server_kib": 0,
+    "server_idle_kib": 0
+  }
+]
