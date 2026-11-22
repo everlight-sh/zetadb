@@ -95,8 +95,12 @@ uncertain outcome: inspect the reopened database before retrying. Checkpoints
 sync a temporary file, rename it, then sync the directory. Restore verification
 uses an incomplete marker so an interrupted restore cannot be opened as valid.
 New writes use typed binary journal (`AXDTB003`) and compact checkpoint
-(`AXDSB004`) frames. Compact checkpoints use bounded string/document table
-references to share repeated values across current rows and retained history.
+(`AXDSB004`) frames. A commit that only inserts and replaces documents in
+collections without index entries writes a smaller put frame (`AXDTB005`),
+which names the image a replaced document had in an earlier frame instead of
+writing it again; a delete-only commit with indexes writes `AXDTB004`. Compact
+checkpoints use bounded string/document table references to share repeated
+values across current rows and retained history.
 Logical backups retain the independently readable `AXDSB003` envelope. Documents have typed null/bool/integer/number/string/array/object values,
 with relative offset tables for direct field access. Integer grouping reads
 fixed-width values without JSON parsing; general queries materialize JSON when
@@ -105,14 +109,16 @@ retaining immutable frame slices. Number spellings outside signed i64 remain
 validated JSON numbers. The reader also accepts the original JSON frames
 (`AXDTX001`, `AXDSNP01`) and the first binary envelopes containing JSON documents
 (`AXDTB001`, `AXDSB001`), plus earlier typed frames (`AXDTB002`, `AXDSB002`, `AXDSB003`).
-Versions 003 and 004 use a word-at-a-time MurmurHash64A checksum over the frame header
+Versions 003 and later use a word-at-a-time MurmurHash64A checksum over the frame header
 and body; older frames retain their FNV checksum. Mixed-version files are valid. A checkpoint converts an
 old file to the new format. Old executables cannot read the new frame tags;
 retain a backup before upgrading if rollback to an old executable is required.
 
 The data file grows in 128 KiB chunks that are written when they are added, so
 a later commit overwrites blocks the file already has and its sync has no new
-blocks to map. A new file starts at 256 KiB.
+blocks to map. A new file starts at 256 KiB. A checkpoint gives back the
+unused reserve, so the file ends within 4 KiB of its last frame until the next
+commit grows it again.
 
 This is still an in-memory document engine backed by a durable journal. It has
 no page-backed B+tree, background checkpointing or bounded-memory disk scans
@@ -151,35 +157,35 @@ python3 bench/common/run.py --native "$PWD/build/zetadb" --common build/common-b
 ```
 
 Latest run: 22 November 2026, Neo 0.2.15, a cloud machine with two shared
-vCPUs (AMD EPYC Genoa); medians of five rounds. In brackets is the other
+vCPUs (AMD EPYC Genoa); medians of eleven rounds. In brackets is the other
 engine's figure divided by zetaDB's, so a number above 1 means zetaDB is ahead.
 Raw samples and the environment are in
-[bench/common/results/2026-11-22](bench/common/results/2026-11-22/).
+[bench/common/results/2026-11-22b](bench/common/results/2026-11-22b/).
 
 | 10,000 documents | zetaDB | SQLite | PostgreSQL | MongoDB |
 | --- | ---: | ---: | ---: | ---: |
-| Whole workflow | 45.6 ms | 105 (2.3x) | 211 (4.6x) | 483 (10.6x) |
-| Ingest | 18.5 ms | 41.1 (2.2x) | 107 (5.8x) | 272 (14.7x) |
-| Group over the source documents | 0.803 ms | 4.51 (5.6x) | 2.72 (3.4x) | 5.09 (6.3x) |
-| Create the maintained collection | 1.96 ms | 4.76 (2.4x) | 4.49 (2.3x) | 11.2 (5.7x) |
-| Replace 10% of the documents | 3.52 ms | 6.06 (1.72x) | 12.5 (3.6x) | 30.3 (8.6x) |
-| Replay the change feed | 8.34 ms | 27.6 (3.3x) | 27.2 (3.3x) | 113 (13.5x) |
-| Checkpoint | 0.576 ms | 4.16 (7.2x) | 34.8 (60.4x) | 27.0 (46.8x) |
-| Reopen and read | 2.23 ms | 12.8 (5.7x) | 20.0 (9.0x) | 16.6 (7.4x) |
-| Peak memory | 14.1 MiB | 21.9 (1.55x) | 106 (7.5x) | 338 (23.9x) |
-| Disk | 2.36 MB | 1.51 (0.64x) | 3.82 (1.62x) | 0.602 (0.26x) |
+| Whole workflow | 41.7 ms | 97.9 (2.3x) | 213 (5.1x) | 480 (11.5x) |
+| Ingest | 18.0 ms | 39.4 (2.2x) | 104 (5.8x) | 264 (14.7x) |
+| Group over the source documents | 0.781 ms | 4.21 (5.4x) | 2.78 (3.6x) | 5.05 (6.5x) |
+| Create the maintained collection | 1.89 ms | 4.65 (2.5x) | 4.48 (2.4x) | 9.89 (5.2x) |
+| Replace 10% of the documents | 3.32 ms | 6.20 (1.87x) | 12.3 (3.7x) | 30.6 (9.2x) |
+| Replay the change feed | 7.15 ms | 26.0 (3.6x) | 27.9 (3.9x) | 116 (16.3x) |
+| Checkpoint | 0.521 ms | 4.21 (8.1x) | 32.0 (61.4x) | 28.1 (54.0x) |
+| Reopen and read | 2.30 ms | 12.5 (5.4x) | 19.4 (8.4x) | 14.9 (6.5x) |
+| Peak memory | 13.9 MiB | 21.4 (1.54x) | 106 (7.6x) | 518 (37.3x) |
+| Disk | 1.53 MB | 1.51 (0.98x) | 3.82 (2.5x) | 0.602 (0.39x) |
 
-At 1,000 documents the whole workflow is 2.7x faster than SQLite, 8.7x faster
-than PostgreSQL and 10.0x faster than MongoDB.
+At 1,000 documents the whole workflow is 2.6x faster than SQLite, 8.3x faster
+than PostgreSQL and 9.9x faster than MongoDB.
 
 zetaDB is less than twice as good as SQLite on these rows:
 
-- creating the maintained collection at 1,000 documents: 1.73x;
-- replacing 10% of the documents: 1.72x at 10,000 documents, 1.65x at 1,000;
-- reading the maintained collection at 10,000 documents: 1.90x;
-- peak memory at 10,000 documents: 1.55x;
-- disk: SQLite's files are smaller (0.64x at 10,000 documents, 0.66x at
-  1,000), and so are MongoDB's compressed files.
+- creating the maintained collection at 1,000 documents: 1.88x;
+- replacing 10% of the documents: 1.87x at 10,000 documents, 1.82x at 1,000;
+- reading the maintained collection at 10,000 documents: 1.87x;
+- peak memory at 10,000 documents: 1.54x;
+- disk: 0.98x at 10,000 documents (SQLite's file is smaller), 1.11x at 1,000
+  documents; MongoDB's compressed files are smaller than both.
 
 Separate runs on this machine differ by about 5%.
 

@@ -54,40 +54,47 @@ fn document_events_parse(borrow values:Arr Json n) -> Arr DocumentEvent _
 ; Expiry advances a logical skip offset and drops whole leading chunks.
 ; Every chunk except the last holds exactly 512 events.
 type DocumentHistoryInsert = {key:Arr u8 _,value:DocValue,key_at:i64}
+; null_at is -1 when each insert's null image follows its key (AXDTB003), or
+; the offset of the one null byte a put frame (AXDTB005) shares, with each
+; value right after its key.
 sealed type DocumentHistoryChunk = {rows:Arr DocumentEvent _,inserts:Arr DocumentHistoryInsert _,
-  collection:Arr u8 _,sequence:i64,ordinal:i64,end:bool}
+  collection:Arr u8 _,sequence:i64,ordinal:i64,end:bool,null_at:i64}
 sealed type DocumentHistory = {chunks:Arr DocumentHistoryChunk _,skip:i64,count:i64,bytes:i64}
 private fn document_history_chunk_empty() -> DocumentHistoryChunk
   = DocumentHistoryChunk {rows=arr(i in 0..0) document_event_packed("","",doc_value_null(),doc_value_null(),0,0),
     inserts=arr(i in 0..0) DocumentHistoryInsert {key="",value=doc_value_null(),key_at= -1},
-    collection="",sequence=0,ordinal=0,end=false}
+    collection="",sequence=0,ordinal=0,end=false,null_at= -1}
 fn document_history_chunk_len(borrow chunk:DocumentHistoryChunk) -> i64 = len(chunk.rows)+len(chunk.inserts)
 fn document_history_chunk_collection(borrow chunk:DocumentHistoryChunk,index:i64) -> Arr u8 _
   = if len(chunk.inserts)>0 then chunk.collection else check index>=0 && index<len(chunk.rows) in chunk.rows[index].collection
 fn document_history_chunk_at(borrow chunk:DocumentHistoryChunk,index:i64) -> DocumentEvent
   = if len(chunk.inserts)==0 then check index>=0 && index<len(chunk.rows) in chunk.rows[index] else
     check index>=0 && index<len(chunk.inserts) in let row=chunk.inserts[index] in
-    let before=if row.key_at<0 then -1 else row.key_at+len(row.key) in
+    let shared=chunk.null_at>=0 in
+    let before=if row.key_at<0 then -1 else if shared then chunk.null_at else row.key_at+len(row.key) in
     DocumentEvent {collection=chunk.collection,key=row.key,before=doc_value_null(),after=row.value,operation=1,
       sequence=chunk.sequence,ordinal=chunk.ordinal+index,end=chunk.end && index==len(chunk.inserts)-1,
-      key_at=row.key_at,before_at=before,after_at=if before<0 then -1 else before+1}
+      key_at=row.key_at,before_at=before,after_at=if row.key_at<0 then -1 else if shared then row.key_at+len(row.key) else before+1}
 private fn document_history_input(borrow tail:DocumentHistoryChunk,borrow delta:Arr DocumentEvent m,index:i64,partial:i64) -> DocumentEvent
   = if index<partial then document_history_chunk_at(tail,index) else
     let at=index-partial in check at>=0 && at<m in delta[at]
 ; Bulk inserts share a collection, revision and implicit null before image.
-; Keep those fields once per chunk when all offsets can be reconstructed.
+; Keep those fields once per chunk when all offsets can be reconstructed:
+; in either journal layout, from the key offset (and the shared null byte).
 private fn document_history_chunk_build(borrow tail:DocumentHistoryChunk,borrow delta:Arr DocumentEvent _,first:i64,size:i64,partial:i64) -> DocumentHistoryChunk
   = check size>0 in let start=document_history_input(tail,delta,first,partial) in
+    let null_at=if start.key_at>=0 && start.before_at!=start.key_at+len(start.key) then start.before_at else -1 in
     let compact=start.operation==1 && loop(i=0,ok=true) while ok && i<size next(i+1,
       let event=document_history_input(tail,delta,first+i,partial) in
       event.operation==1 && event.sequence==start.sequence && event.ordinal==start.ordinal+i && (!event.end || i==size-1) &&
       str_equal(event.collection,start.collection) && event.before.kind==1 && len(event.before.raw)==1 &&
-      (if event.key_at== -1 then event.before_at== -1 && event.after_at== -1
+      (if null_at>=0 then event.key_at>=0 && event.before_at==null_at && event.after_at==event.key_at+len(event.key)
+       else if event.key_at== -1 then event.before_at== -1 && event.after_at== -1
        else event.key_at>=0 && event.before_at==event.key_at+len(event.key) && event.after_at==event.before_at+1)) yield ok in
     let empty=document_history_chunk_empty() in
     if !compact then empty with {rows=arr(i in 0..size) document_history_input(tail,delta,first+i,partial)} else
     let last=document_history_input(tail,delta,first+size-1,partial) in
-    empty with {collection=start.collection,sequence=start.sequence,ordinal=start.ordinal,end=last.end,
+    empty with {collection=start.collection,sequence=start.sequence,ordinal=start.ordinal,end=last.end,null_at=null_at,
       inserts=arr(i in 0..size) let event=document_history_input(tail,delta,first+i,partial) in
         DocumentHistoryInsert {key=event.key,value=event.after,key_at=event.key_at}}
 fn document_event_bytes(borrow event:DocumentEvent) -> i64

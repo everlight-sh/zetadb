@@ -36,6 +36,60 @@ fn document_binary_delete_encode(floor:i64,borrow events:Arr DocumentEvent n) ->
       let headed=byte_write_le(byte_write_le(out,at,c,8),at+8,k,8) in
       byte_copy(byte_copy(headed,at+16,event.collection),at+16+c,event.key)) yield out
 
+; A commit that only inserts and replaces documents, with the catalog
+; unchanged and no index entries, is written as a put frame (AXDTB005). The
+; previous revision supplies what the frame leaves out: the catalog, and the
+; image a replaced document had, which an earlier frame already stores. Body:
+;   floor u64, event count u64, one byte 1 (a packed null: the image before
+;   every insert), name count u8, then each collection name as length u8 and
+;   bytes; then each event as one word (name index u8, operation u8: 1 insert
+;   or 2 replace, key length u16, value length u32), the key and the value.
+type DocumentPutNames = {names:Vec<Arr u8 _>,ok:bool}
+fn document_put_name_index(borrow names:Arr Arr u8 _ m,borrow name:Arr u8 _) -> i64
+  = loop(i=0,found= -1) while found<0 && i<m next(i+1,check i>=0 && i<m in if str_equal(names[i],name) then i else -1) yield found
+private fn document_put_name_seen(borrow names:Vec<Arr u8 _>,borrow name:Arr u8 _) -> bool
+  = loop(i=0,found=false) while !found && i<vec_len(names) next(i+1,match vec_get(names,i) {Some(value)=>str_equal(value,name),None=>false}) yield found
+; The distinct collections of the events in order; none when there are more
+; than 255 or a name does not fit one length byte. Most commits write one
+; collection, which takes a plain comparison per event.
+fn document_put_names(borrow events:Arr DocumentEvent n) -> Arr Arr u8 _ _
+  = let first=if n<1 then "" else (check n>=1 in events[0].collection) in
+    let single=n>=1 && (loop(i=1,same=true) while same && i<n next(i+1,check i>=0 && i<n in str_equal(events[i].collection,first)) yield same) in
+    let found=loop(i=0,state=DocumentPutNames {names=vec_empty::<Arr u8 _>(),ok=true}) while !single && state.ok && i<n next(i+1,check i>=0 && i<n in
+      let name=events[i].collection in
+      if i>0 && (check i-1>=0 && i-1<n in str_equal(events[i-1].collection,name)) then state else
+      if document_put_name_seen(state.names,name) then state else
+      if vec_len(state.names)>=255 || len(name)<1 || len(name)>255 then state with {ok=false} else
+      DocumentPutNames {names=vec_push(state.names,name),ok=true}) yield state in
+    let count=if single then (if len(first)>=1 && len(first)<=255 then 1 else 0) else if found.ok then vec_len(found.names) else 0 in check count>=0 in
+    arr(i in 0..count) if single then first else match vec_get(found.names,i) {Some(value)=>value,None=>""}
+fn document_put_event_fits(borrow event:DocumentEvent) -> bool
+  = len(event.collection)>=1 && len(event.collection)<=255 && len(event.key)>=1 && len(event.key)<=4032 &&
+    event.after.kind==6 && len(event.after.raw)>=1 && len(event.after.raw)<=268435456 &&
+    (if event.operation==1 then event.before.kind==1 else event.operation==2 && event.before.kind==6 && event.before_at>=128)
+fn document_put_head_size(borrow names:Arr Arr u8 _ m) -> i64 = 18+m+(sum(i in 0..m) len(names[i]))
+fn document_put_event_size(borrow event:DocumentEvent) -> i64 = 8+len(event.key)+len(event.after.raw)
+fn document_put_head(floor:i64,count:i64,borrow names:Arr Arr u8 _ m) -> Arr u8 _
+  = let size=document_put_head_size(names) in check size>=18 in
+    let out=byte_write_le(byte_write_le(byte_write_le(byte_write_le(arr(i in 0..size) u8(0),0,floor,8),8,count,8),16,1,1),17,m,1) in
+    loop(i=0,at=18,out=out) while i<m next(i+1,check i>=0 && i<m in at+1+len(names[i]),
+      check i>=0 && i<m in byte_copy(byte_write_le(out,at,len(names[i]),1),at+1,names[i])) yield out
+; The writer's name index for an event whose collection is in the table.
+fn document_put_event_name(borrow names:Arr Arr u8 _ m,borrow event:DocumentEvent) -> i64
+  = if m==1 then 0 else document_put_name_index(names,event.collection)
+fn document_put_event_word(name:i64,borrow event:DocumentEvent) -> i64
+  = bit_or(bit_or(name,shift_left(event.operation,8)),bit_or(shift_left(len(event.key),16),shift_left(len(event.after.raw),32)))
+fn document_put_write_event(move out:Arr u8 _,at:i64,name:i64,borrow event:DocumentEvent) -> Arr u8 _
+  = let k=len(event.key) in
+    byte_copy(byte_copy(byte_write_le(out,at,document_put_event_word(name,event),8),at+8,event.key),at+8+k,event.after.raw)
+fn document_binary_put_encode(floor:i64,borrow names:Arr Arr u8 _ m,borrow events:Arr DocumentEvent n) -> Arr u8 _
+  = let head=document_put_head(floor,n,names) in let first=len(head) in
+    let total=first+(sum(i in 0..n) document_put_event_size(events[i])) in check total>=first in
+    let out=byte_copy(arr(i in 0..total) u8(0),0,head) in
+    loop(i=0,at=first,out=out) while i<n next(i+1,
+      check i>=0 && i<n in at+document_put_event_size(events[i]),
+      check i>=0 && i<n in document_put_write_event(out,at,document_put_event_name(names,events[i]),events[i])) yield out
+
 fn document_binary_encode(state:DocumentState,borrow events:Arr DocumentEvent n,snapshot:bool) -> Arr u8 _
   = document_binary_encode_span(state,events,0,n,snapshot)
 
@@ -138,6 +192,58 @@ fn document_binary_delete_decode(borrow body:Arr u8 n,borrow previous:DocumentSt
       next(i+1,document_binary_delete_step(state,i,body,previous,sequence,base)) yield state in
     if events.status!=0 || events.end!=n then invalid else
     invalid with {status=0,events=events.rows,floor=floor}
+
+type DocumentPutHead = {status:i64,end:i64,names:Arr Arr u8 _ _}
+fn document_put_head_decode(borrow body:Arr u8 n) -> DocumentPutHead
+  = let count=str_byte(body,17) in
+    let table=loop(i=0,at=18,names=vec_empty::<Arr u8 _>()) while at>=0 && i<count next(i+1,
+        let size=str_byte(body,at) in if size<1 || at+1+size>n then -1 else at+1+size,
+        let size=str_byte(body,at) in if size<1 || at+1+size>n then names else vec_push(names,byte_slice(body,at+1,at+1+size)))
+      yield DocumentPutNames {names=names,ok=at>=18 && i==count} in
+    let valid=n>=18 && count>=1 && table.ok && vec_len(table.names)==count &&
+      (loop(i=0,ok=true) while ok && i<vec_len(table.names) next(i+1,match vec_get(table.names,i) {Some(name)=>utf8_valid(name),None=>false}) yield ok) in
+    let size=if valid then vec_len(table.names) else 0 in check size>=0 in
+    let end=18+size+(sum(i in 0..size) match vec_get(table.names,i) {Some(name)=>len(name),None=>0}) in
+    DocumentPutHead {status=if valid then 0 else 84,end=end,names=arr(i in 0..size) match vec_get(table.names,i) {Some(name)=>name,None=>""}}
+; replaced holds the rows this frame has already replaced: a frame names a
+; key once, so a second replacement is invalid (a second insert is caught by
+; the record count after replay).
+type DocumentPutEvents = {status:i64,end:i64,rows:Arr DocumentEvent _,replaced:BitSet}
+fn document_binary_put_step(move state:DocumentPutEvents,index:i64,borrow body:Arr u8 n,borrow names:Arr Arr u8 _ m,
+    borrow previous:DocumentState,sequence:i64,base:i64) -> DocumentPutEvents
+  = let at=state.end in if at<0 || at>n || n-at<8 then state with {status=84} else
+    let word=bytes_le64(body,at) in let name=bit_and(word,255) in let operation=bit_and(shift_right(word,8),255) in
+    let k=bit_and(shift_right(word,16),65535) in let a=bit_and(shift_right(word,32),4294967295) in
+    if name>=m || (operation!=1 && operation!=2) || k<1 || k>4032 || a<1 || a>268435456 || k>n-at-8 || a>n-at-8-k then state with {status=84} else
+    check name>=0 && name<m in let collection=names[name] in
+    let key=byte_slice(body,at+8,at+8+k) in let value=doc_value_decode(byte_slice(body,at+8+k,at+8+k+a)) in
+    if !value.ok || value.value.kind!=6 || !utf8_valid(key) then state with {status=84} else
+    let row=match document_live_position(previous,collection,key) {Some(found)=>found,None=> -1} in
+    let live=row>=0 && row<len(previous.records) in
+    let prior=if live then (check row>=0 && row<len(previous.records) in previous.records[row].document) else doc_value_null() in
+    let prior_at=if live then (check row>=0 && row<len(previous.records) in previous.records[row].at) else -1 in
+    if (operation==1 && prior.kind!=1) || (operation==2 && (prior.kind!=6 || bitset_has(state.replaced,row))) then state with {status=84} else
+    check index>=0 && index<len(state.rows) in
+    let event=document_event_packed(collection,key,prior,value.value,sequence,index) with
+      {end=index==len(state.rows)-1,key_at=base+at+8,before_at=if operation==1 then base+16 else prior_at,after_at=base+at+8+k} in
+    DocumentPutEvents {status=0,end=at+8+k+a,rows=set(state.rows,index,event),
+      replaced=if operation==2 then bitset_insert(state.replaced,row) else state.replaced}
+; The catalog and the (empty) index entries are those of the previous revision.
+fn document_binary_put_decode(borrow body:Arr u8 n,borrow previous:DocumentState,sequence:i64,base:i64) -> DocumentBinary
+  = let invalid=document_binary_error() in
+    if n<18 || str_byte(body,16)!=1 then invalid else
+    let floor=bytes_le64(body,0) in let count=document_binary_count(body,8,10,16777216) in let head=document_put_head_decode(body) in
+    if floor<0 || floor>sequence || count.status!=0 || count.value<1 || head.status!=0 then invalid else
+    ; Every name is a distinct collection of the catalog.
+    let names=head.names in
+    if !(loop(i=0,ok=true) while ok && i<len(names) next(i+1,check i>=0 && i<len(names) in
+        json_get_atom(previous.catalog,names[i]).present && document_put_name_index(names,names[i])==i) yield ok) then invalid else
+    let size=count.value in check size>=0 in
+    let rows=arr(i in 0..size) document_event_packed("","",doc_value_null(),doc_value_null(),0,0) in
+    let events=loop(i=0,state=DocumentPutEvents {status=0,end=head.end,rows=rows,replaced=bitset_empty()}) while state.status==0 && i<size
+      next(i+1,document_binary_put_step(state,i,body,head.names,previous,sequence,base)) yield state in
+    if events.status!=0 || events.end!=n then invalid else
+    invalid with {status=0,catalog=previous.catalog,indexes=previous.indexes,events=events.rows,floor=floor}
 
 ; base is the absolute file offset of this body, or -1 when it is not file-backed.
 fn document_binary_decode(borrow bytes:Arr u8 n,revision:i64,options:DocumentOptions,snapshot:bool,packed:bool,base:i64) -> DocumentBinary

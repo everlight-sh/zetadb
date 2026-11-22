@@ -60,3 +60,25 @@ effect(fs) fn document_journal_body(fd:i64,borrow prefix:Arr u8 _,length:i64,bor
     let written=file_write(fd,byte_slice(buffer.bytes,0,buffer.used)) in
     DocumentJournalResult {hash=if written.ok then document_frame_hash_finish(buffer.bytes,buffer.used,buffer.hash) else 0,
       status=if written.ok then 0 else written.error.code}
+
+; The body of a put frame, streamed like document_journal_body.
+private effect(fs) fn document_journal_put_event(fd:i64,move buffer:DocumentJournalBuffer,name:i64,borrow event:DocumentEvent) -> DocumentJournalBuffer
+  = let buffer=document_journal_flush(fd,buffer) in
+    if buffer.status!=0 then buffer else
+    let size=document_put_event_size(event) in let used=buffer.used in
+    if size<=len(buffer.bytes)-used then
+      buffer with {used=used+size,bytes=document_put_write_event(buffer.bytes,used,name,event)} else
+    let buffer=document_journal_span(fd,buffer,document_binary_u64(document_put_event_word(name,event))) in
+    let buffer=document_journal_span(fd,buffer,event.key) in
+    document_journal_span(fd,buffer,event.after.raw)
+effect(fs) fn document_journal_put_body(fd:i64,borrow prefix:Arr u8 _,length:i64,floor:i64,
+    borrow names:Arr Arr u8 _ _,borrow events:Arr DocumentEvent n) -> DocumentJournalResult
+  = let capacity=document_journal_buffer_size() in check capacity>=0 in
+    let start=DocumentJournalBuffer {bytes=arr(i in 0..capacity) u8(0),used=0,hash=document_frame_hash_begin(prefix,length),status=0} in
+    let buffer=document_journal_span(fd,start,document_put_head(floor,n,names)) in
+    let buffer=loop(i=0,out=buffer) while i<n && out.status==0 next(i+1,
+      check i>=0 && i<n in document_journal_put_event(fd,out,document_put_event_name(names,events[i]),events[i])) yield out in
+    if buffer.status!=0 then DocumentJournalResult {hash=0,status=buffer.status} else
+    let written=file_write(fd,byte_slice(buffer.bytes,0,buffer.used)) in
+    DocumentJournalResult {hash=if written.ok then document_frame_hash_finish(buffer.bytes,buffer.used,buffer.hash) else 0,
+      status=if written.ok then 0 else written.error.code}

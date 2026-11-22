@@ -230,7 +230,7 @@ fn document_reference_frames_valid(borrow file:Arr u8 f,start:i64,limit:i64) -> 
       let tag=byte_slice(file,at,at+8) in let length=bytes_le64(file,at+8) in
       if length<0 || length>limit-at-48 then -1 else
       let end=at+32+length in
-      let word=str_equal(tag,"AXDTB003") || str_equal(tag,"AXDTB004") || str_equal(tag,"AXDSB003") || str_equal(tag,"AXDSB004") || str_equal(tag,"AXDSR005") || str_equal(tag,"AXDSH005") in
+      let word=str_equal(tag,"AXDTB003") || str_equal(tag,"AXDTB004") || str_equal(tag,"AXDTB005") || str_equal(tag,"AXDSB003") || str_equal(tag,"AXDSB004") || str_equal(tag,"AXDSR005") || str_equal(tag,"AXDSH005") in
       let legacy=str_equal(tag,"AXDTX001") || str_equal(tag,"AXDTB001") || str_equal(tag,"AXDTB002") || str_equal(tag,"AXDSNP01") || str_equal(tag,"AXDSB001") || str_equal(tag,"AXDSB002") in
       let body=byte_slice(file,at+32,end) in let prefix=byte_slice(file,at,at+24) in
       let checked=if word then document_frame_hash(prefix,body) else document_checksum(concat(prefix,body)) in

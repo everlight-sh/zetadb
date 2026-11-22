@@ -3,7 +3,7 @@ import argparse,ctypes,json,os,platform,resource,signal,struct,subprocess,tempfi
 from pathlib import Path
 ROOT=Path(__file__).resolve().parents[1];sys.path.insert(0,str(ROOT/'tests'))
 from documents_smoke import execute,cmd,ENV,build
-from documents_binary import header,frame
+from documents_binary import header,frame,put_body
 from kvdb_smoke import fail_syscall
 parser=argparse.ArgumentParser();parser.add_argument('--binary',type=Path);parser.add_argument('--legacy-binary',type=Path);args=parser.parse_args();BINARY=(args.binary or build('src/document_main.neo','zetadb-reserved-journal')).resolve()
 def u64(x):return struct.pack('<Q',x)
@@ -36,9 +36,12 @@ with tempfile.TemporaryDirectory(prefix='zetadb-reserved-check-') as t:
  def event(key,before,after,operation,sequence,ordinal,end):return dict(collection='orders',key=key,before=before,after=after,value=before if after is None else after,operation=operation,sequence=sequence,ordinal=ordinal,endOfCommit=end)
  assert watch==[event(None,None,None,'reset',1,0,True),event('a',None,{'v':1},'insert',2,0,False),event('b',None,{'v':2},'insert',2,1,True),event('a',{'v':1},{'v':3},'replace',3,0,True)],watch
  data=(base/'documents.axdb').read_bytes();generation,end,revision,latest=roots(data)[-1];assert revision==3 and len(data)==262144 and data[end:end+32]==bytes(32)
+ # The collection is a general frame; the inserts and the replacement are put
+ # frames whose replacement names the image the batch already wrote.
+ tags=[b'AXDTB003',b'AXDTB005',b'AXDTB005'];puts={2:put_body([('orders','a','insert',{'v':1}),('orders','b','insert',{'v':2})]),3:put_body([('orders','a','replace',{'v':3})])}
  frames=[];at=128
  while at<end:
-  length,seq=struct.unpack_from('<QQ',data,at+8);body=data[at+32:at+32+length];raw=data[at:at+length+48];assert raw==frame(b'AXDTB003',body,seq);frames.append((at,length,seq));at+=length+48
+  length,seq=struct.unpack_from('<QQ',data,at+8);body=data[at+32:at+32+length];raw=data[at:at+length+48];assert raw==frame(tags[len(frames)],body,seq) and body==puts.get(seq,body);frames.append((at,length,seq));at+=length+48
  assert at==end and len(frames)==3
  read=[cmd('get',key='a'),cmd('get',key='b'),cmd('watch','',after=0),{'op':'verify'}];wanted=[{'status':0,'value':expected['a']},{'status':0,'value':expected['b']},{'status':0,'value':watch},{'status':0,'value':None}]
  assert execute(BINARY,base,read)==wanted and (base/'documents.axdb').read_bytes()==data
@@ -132,7 +135,8 @@ with tempfile.TemporaryDirectory(prefix='zetadb-reserved-check-') as t:
   length,seq=struct.unpack_from('<QQ',raw,offset+8)
   assert length>2*1048576 and seq==4
   body=raw[offset+32:offset+32+length]
-  assert raw[offset:offset+length+48]==frame(b'AXDTB003',body,seq)
+  assert raw[offset:offset+length+48]==frame(b'AXDTB005',body,seq)
+  assert body==put_body([('orders',k,'insert',v) for k,v in documents.items()])
   assert execute((args.legacy_binary or BINARY).resolve(),path,checks)==[
       {'status':0,'value':value} for value in documents.values()]
   assert execute(BINARY,path,[cmd('watch',after=3)])==[{'status':0,'value':[
@@ -172,6 +176,13 @@ with tempfile.TemporaryDirectory(prefix='zetadb-reserved-check-') as t:
   assert snapshot[128:before[1]]==grown[128:before[1]] and snapshot[before[1]:before[1]+8]==b'AXDSH005' and hint>before[1] and snapshot[hint:hint+8]==b'AXDSR005'
   assert after[0]==before[0] and after[2]==before[2] and after[1]>before[1]
   assert execute(BINARY,path,[cmd('get',key='big')])[0]['value']==big
+  # The checkpoint gave back the reserve past its zero sentinel to the next
+  # 4 KiB; a commit larger than what is left grows the file by whole chunks.
+  assert len(snapshot)%4096==0 and after[1]+32<=len(snapshot)<after[1]+32+4096 and snapshot[after[1]:]==bytes(len(snapshot)-after[1])
+  post=p/'growth-post';publish(post,snapshot);later={'payload':'p'*5000}
+  assert execute(BINARY,post,[cmd('insert',key='post',document=later)])[0]['status']==0
+  regrown=(post/'documents.axdb').read_bytes();assert len(regrown)>len(snapshot) and len(regrown)%131072==0 and regrown[128:after[1]]==snapshot[128:after[1]] and roots(regrown)[-1][2]==5
+  assert execute(BINARY,post,[cmd('get',key='big'),cmd('get',key='post')])==[{'status':0,'value':big},{'status':0,'value':later}]
   assert execute(BINARY,path,[{'op':'compact'}])[0]['status']==0
   snapshot=(path/'documents.axdb').read_bytes()
  assert snapshot[:16]==header()[:16] and snapshot[40:48]==b'AXDSB004'

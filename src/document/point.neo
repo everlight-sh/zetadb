@@ -47,6 +47,29 @@ fn document_point_deletes(borrow body:Arr u8 n,span:DocumentPointSpan,borrow col
     let result=loop(i=0,out=span with {at=17}) while out.status==0 && i<count.value
       next(i+1,document_point_delete(body,out,collection,key)) yield out in
     if result.at!=n then result with {status= -7} else result
+; A put frame: the name table gives the collection's index, then each event's
+; word and key decide whether it sets the value.
+fn document_point_put(borrow body:Arr u8 n,span:DocumentPointSpan,base:i64,name:i64,borrow key:Arr u8 _) -> DocumentPointSpan
+  = let at=span.at in
+    if at<0 || at>n-8 then span with {status= -7} else
+    let word=bytes_le64(body,at) in let operation=bit_and(shift_right(word,8),255) in
+    let k=bit_and(shift_right(word,16),65535) in let a=bit_and(shift_right(word,32),4294967295) in let start=at+8 in
+    if (operation!=1 && operation!=2) || k<1 || k>4032 || a<1 || k>n-start || a>n-start-k then span with {status= -7} else
+    let end=start+k+a in
+    if bit_and(word,255)!=name || k!=len(key) || !bytes_match_at(body,start,key) then span with {at=end} else
+    DocumentPointSpan {status=0,at=end,value_at=base+start+k,size=a}
+type DocumentPointNames = {at:i64,found:i64}
+fn document_point_puts(borrow body:Arr u8 n,span:DocumentPointSpan,base:i64,borrow collection:Arr u8 _,borrow key:Arr u8 _) -> DocumentPointSpan
+  = let count=document_binary_count(body,8,10,16777216) in let names=str_byte(body,17) in
+    if n<18 || count.status!=0 || count.value<1 || str_byte(body,16)!=1 || names<1 then span with {status= -7} else
+    let table=loop(i=0,at=18,found= -1) while at>=0 && i<names next(i+1,
+        let size=str_byte(body,at) in if size<1 || at+1+size>n then -1 else at+1+size,
+        let size=str_byte(body,at) in if found<0 && size==len(collection) && bytes_match_at(body,at+1,collection) then i else found)
+      yield DocumentPointNames {at=at,found=found} in
+    if table.at<0 then span with {status= -7} else
+    let result=loop(i=0,out=span with {at=table.at}) while out.status==0 && i<count.value
+      next(i+1,document_point_put(body,out,base,table.found,key)) yield out in
+    if result.at!=n then result with {status= -7} else result
 
 type DocumentPointScan = {at:i64,revision:i64,floor:i64,span:DocumentPointSpan}
 fn document_point_frame(borrow file:Arr u8 n,scan:DocumentPointScan,borrow collection:Arr u8 _,borrow key:Arr u8 _) -> DocumentPointScan
@@ -62,6 +85,7 @@ fn document_point_frame(borrow file:Arr u8 n,scan:DocumentPointScan,borrow colle
     if length<8 || floor<scan.floor || floor>revision then scan with {span=span with {status= -7}} else
     let matched=if str_equal(tag,"AXDTB003") then document_point_events(body,span,base,revision,collection,key)
       else if str_equal(tag,"AXDTB004") then document_point_deletes(body,span,collection,key)
+      else if str_equal(tag,"AXDTB005") then document_point_puts(body,span,base,collection,key)
       else span with {status= -7} in
     DocumentPointScan {at=next_at,revision=revision,floor=floor,span=matched}
 fn document_point_scan(borrow file:Arr u8 n,revision:i64,floor:i64,borrow collection:Arr u8 _,borrow key:Arr u8 _) -> DocResult

@@ -18,12 +18,27 @@ are checked integers into tables; serialized files contain no process pointers.
 Each frame has a 32-byte header, a bounded body, and a 16-byte footer. The header
 contains an eight-byte tag, body length (u64), revision (i64), and checksum (u64).
 The footer contains total frame size (u64) and `AXDONE01`. The checksum covers
-the first 24 header bytes followed by the body. Versions 003 and 004 use
+the first 24 header bytes followed by the body. Versions 003 and later use
 MurmurHash64A, seed zero; older versions use FNV-1a-64. These detect accidental
 corruption and are not cryptographic authentication.
 
-Ordinary journal frames use `AXDTB003`. An indexed delete-only commit whose
-survivors retain their order uses `AXDTB004`. Its body is history floor (u64),
+Ordinary journal frames use `AXDTB003`. A commit that only inserts and
+replaces documents, with the catalog unchanged and no index entries before or
+after it, uses `AXDTB005` (a put frame). Its body is history floor (u64), event
+count (u64), one packed null byte (the image before every insert), a name count
+(u8) and each collection name as a length byte and its bytes. Each event follows
+as one u64 word (name index in bits 0–7, operation in bits 8–15: 1 insert or
+2 replace, key length in bits 16–31, value length in bits 32–63), the key and
+the packed document. Order supplies the event ordinals. The writer uses a put
+frame only when the image before every replacement is already in the file, so
+the frame never repeats it: recovery takes the catalog, the empty index state
+and each replaced document's previous image from the previous revision. A put
+frame is invalid if a name is not a distinct collection of the catalog, an
+insert names a live key, a replacement names a missing key, a key appears twice,
+or the previous revision has index entries.
+
+An indexed delete-only commit whose survivors retain their order uses
+`AXDTB004`. Its body is history floor (u64),
 delete count (u64), one packed null byte, then each deleted identity as two
 u64 lengths followed by collection and key bytes. Order supplies the event
 ordinals. Recovery inherits the catalog, restores change-feed before images
@@ -34,8 +49,8 @@ older snapshots. A bitmap masks removed row positions and filters candidates
 returned by index lookups. Checkpoints and writes that change the row layout
 can reclaim those positions. Memory-limit enforcement can also reclaim
 them before deciding whether a commit fits.
-Current readers accept both formats. A reader that predates `AXDTB004`
-cannot open a journal containing one of these frames.
+Current readers accept all three formats. A reader that predates `AXDTB004`
+or `AXDTB005` cannot open a journal containing one of those frames.
 
 A full typed snapshot uses `AXDSB003`;
 compact snapshots use `AXDSB004`. Readers also accept the original JSON
@@ -48,7 +63,7 @@ must have sequential ordinals and a final end-of-commit marker.
 
 ## Reserved journal envelope (version 2)
 
-New files initially contain 4 KiB, with the first journal frame at byte 128.
+New files initially contain 256 KiB, with the first journal frame at byte 128.
 This reserves file length; it does not promise physically allocated disk blocks.
 Version 1 readers/writers continue to use the exact byte-stream layout above.
 
@@ -59,7 +74,11 @@ identical revision-zero markers with logical end 128. The rest is initially zero
 
 A commit writes the complete existing journal frame and a 32-byte zero sentinel,
 then replaces the alternate marker and synchronizes file data plus all metadata
-needed to retrieve it. File capacity grows geometrically when necessary. Linux
+needed to retrieve it. File capacity grows in 128 KiB chunks, written when they
+are added, so a later commit overwrites blocks the file already has. A
+reference or lazy checkpoint, once synchronized, shortens the file to its new
+logical end plus the 32-byte sentinel, rounded up to 4 KiB; a crash before the
+shorter length is durable leaves the longer file, which is equally valid. Linux
 uses kernel `fdatasync`; Darwin retains the full hardware-cache barrier. Creating
 or replacing a directory entry still requires a separate directory `fsync`.
 
@@ -231,7 +250,9 @@ cannot read new snapshot tags, so rollback requires a retained pre-upgrade backu
 
 Independent byte encoders and malformed-frame tests are in
 `tests/documents_binary.py`, `tests/documents_packed.py`, and
-`tests/documents_compact.py`. The latter checks the complete compact byte layout,
+`tests/documents_compact.py`. The first checks the exact `AXDTB004` and
+`AXDTB005` bytes, their before images, torn tails and checksummed invalid
+bodies. `tests/documents_compact.py` checks the complete compact byte layout,
 all table references and model results, mixed-format restart, empty/dropped
 collections, and checksummed malformed bodies.
 `tests/documents_offsets.py` checks that every recorded key/value offset names
@@ -242,15 +263,16 @@ torn-root recovery with a compacted twin, and checks damaged frames and values.
 
 ## Current performance status
 
-In the run of 22 November 2026 (`bench/common/results/2026-11-22/`, Neo 0.2.15,
-two shared vCPUs) the whole workflow is 2.3x faster than SQLite at 10,000
-documents and 2.7x at 1,000. zetaDB is less than twice as good as SQLite on
-creating the maintained collection at 1,000 documents (1.73x); replacing 10% of
-the documents (1.72x at 10,000 documents, 1.65x at 1,000); reading the
-maintained collection at 10,000 documents (1.90x); peak memory at 10,000
-documents (1.55x). The file on disk is larger than SQLite's (2.36 MB against
-1.51 MB at 10,000 documents): an ingested document still takes about 200 bytes
-in the journal.
+In the run of 22 November 2026 (`bench/common/results/2026-11-22b/`, Neo
+0.2.15, two shared vCPUs) the whole workflow is 2.3x faster than SQLite at
+10,000 documents and 2.6x at 1,000. zetaDB is less than twice as good as SQLite
+on creating the maintained collection at 1,000 documents (1.88x); replacing 10%
+of the documents (1.87x at 10,000 documents, 1.82x at 1,000); reading the
+maintained collection at 10,000 documents (1.87x); peak memory at 10,000
+documents (1.54x). The file on disk is 1.53 MB against SQLite's 1.51 MB at
+10,000 documents and 0.156 MB against 0.172 MB at 1,000. Most of it is the
+documents: a packed document repeats its field names and an offset table per
+field (about 130 bytes for the benchmark's five-field document).
 
 ### Checked scalar ingestion
 

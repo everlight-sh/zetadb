@@ -23,7 +23,21 @@ def word_checksum(data):
     return u64(h)
 def frame(magic,body,sequence):
     prefix=magic+u64(len(body))+u64(sequence)
-    return prefix+(word_checksum(prefix+body) if magic in (b'AXDSB003',b'AXDTB003',b'AXDTB004',b'AXDSB004') else checksum(prefix+body))+body+u64(len(body)+48)+b'AXDONE01'
+    return prefix+(word_checksum(prefix+body) if magic in (b'AXDSB003',b'AXDTB003',b'AXDTB004',b'AXDTB005',b'AXDSB004') else checksum(prefix+body))+body+u64(len(body)+48)+b'AXDONE01'
+# Put frame (AXDTB005): floor, event count, a packed null, the collection
+# names, then per event one word (name index, operation, key and value
+# lengths), the key and the packed value.
+def put_head(names,count,floor=0,null=b'\1'):
+    return u64(floor)+u64(count)+null+bytes([len(names)])+b''.join(bytes([len(n)])+n for n in names)
+def put_event(name,operation,key,value):
+    return u64(name|operation<<8|len(key)<<16|len(value)<<32)+key+value
+def put_body(events,floor=0):
+    """events: (collection, key, 'insert' or 'replace', document) in frame order."""
+    names=[]
+    for collection,_,_,_ in events:
+        if collection.encode() not in names:names.append(collection.encode())
+    return put_head(names,len(events),floor)+b''.join(
+        put_event(names.index(c.encode()),{'insert':1,'replace':2}[op],k.encode(),packed_encode(d)) for c,k,op,d in events)
 def header():
     prefix=b'AXDOC001'+u64(1)+bytes(range(16));return prefix+checksum(prefix)
 CAT={'orders':{'fields':{},'indexes':{},'source':None,'pipeline':[]}}
@@ -79,11 +93,126 @@ def check_delete_delta_journal(binary, root, prior_binary=None):
         assert journal.read_bytes() == damaged
     print('PASS exact delete delta bytes, legacy prefix replay, checkpoint, torn writes and checksummed invalid deletes', flush=True)
 
+def check_put_journal(binary, root):
+    path = root / 'put'
+    path.mkdir()
+    journal = path / 'documents.axdb'
+    journal.write_bytes(header())
+    assert all(row['status'] == 0 for row in execute(binary, path, [cmd('create_collection'), cmd('create_collection', 'items')]))
+    prefix = journal.read_bytes()
+    commits = [
+        [cmd('batch', operations=[cmd('insert', key='a', document={'v': 1}), cmd('insert', 'items', key='x-é', document={'n': 'é'}),
+                                  cmd('insert', key='b', document={'v': 2})])],
+        [cmd('replace', key='a', document={'v': 3})],
+        [cmd('batch', operations=[cmd('upsert', key='b', document={'v': 4}),
+                                  cmd('insert', key='c', document={'v': [1, 2.5, 't', None, True]})])],
+        [cmd('batch', operations=[cmd('insert', key='d', document={'v': 5}), cmd('replace', key='d', document={'v': 6}),
+                                  cmd('replace', 'items', key='x-é', document={'n': 'ü'})])]]
+    for operations in commits:
+        assert all(row['status'] == 0 for row in execute(binary, path, operations))
+    full = journal.read_bytes()
+    watch = execute(binary, path, [cmd('watch', '', after=2)])[0]['value']
+    sequences = list(range(3, 3 + len(commits)))
+    assert sorted({e['sequence'] for e in watch}) == sequences, watch
+    # Each image before a write is the one the earlier events left.
+    latest = {}
+    for e in watch:
+        identity = (e['collection'], e['key'])
+        assert e['before'] == latest.get(identity) and e['operation'] == ('insert' if e['before'] is None else 'replace'), e
+        latest[identity] = e['after']
+    assert latest == {('orders', 'a'): {'v': 3}, ('orders', 'b'): {'v': 4}, ('orders', 'c'): {'v': [1, 2.5, 't', None, True]},
+                      ('orders', 'd'): {'v': 6}, ('items', 'x-é'): {'n': 'ü'}}, latest
+    frames = [frame(b'AXDTB005', put_body([(e['collection'], e['key'], e['operation'], e['after'])
+                                           for e in watch if e['sequence'] == s]), s) for s in sequences]
+    assert full == prefix + b''.join(frames)
+    reads = [cmd('get', key=k) for k in 'abcd'] + [cmd('get', 'items', key='x-é'), cmd('watch', '', after=0), cmd('verify')]
+    rows = execute(binary, path, reads)
+    assert all(row['status'] == 0 for row in rows), rows
+    assert [row['value'] for row in rows[:5]] == [latest[('orders', k)] for k in 'abcd'] + [latest[('items', 'x-é')]], rows
+    assert rows[5]['value'][-len(watch):] == watch, rows
+
+    last = frames[-1]
+    for cut in (1, 32, len(last) - 1):
+        journal.write_bytes(full[:-len(last)] + last[:cut])
+        assert execute(binary, path, [cmd('get', key='d')])[0]['status'] == 404
+        assert journal.read_bytes() == full[:-len(last)]
+
+    names = [b'orders']
+    def one(name, operation, key, document):
+        return put_event(name, operation, key, packed_encode(document))
+    insert = one(0, 1, b'z', {'v': 1})
+    valid = put_head(names, 1) + insert
+    journal.write_bytes(full + frame(b'AXDTB005', valid, 7))
+    assert execute(binary, path, [cmd('get', key='z'), cmd('watch', after=6)]) == [{'status': 0, 'value': {'v': 1}}, {'status': 0, 'value': [
+        {'collection': 'orders', 'key': 'z', 'before': None, 'after': {'v': 1}, 'value': {'v': 1}, 'operation': 'insert',
+         'sequence': 7, 'ordinal': 0, 'endOfCommit': True}]}]
+    invalid = [put_head(names, 0),                                   # no events
+        put_head(names, 1, floor=8) + insert,                          # floor after the sequence
+        put_head(names, 1, null=b'\2') + insert,                       # not a packed null
+        put_head([], 1) + insert,                                      # no names
+        u64(0) + u64(1) + b'\1\1\0' + insert,                          # an empty name
+        put_head([b'unknown'], 1) + insert,                            # not in the catalog
+        put_head([b'orders', b'orders'], 1) + insert,                  # a repeated name
+        put_head([b'\xff'], 1) + insert,                               # a name that is not UTF-8
+        put_head(names, 1) + one(1, 1, b'z', {'v': 1}),                # name index past the table
+        put_head(names, 1) + one(0, 0, b'z', {'v': 1}),                # operation 0
+        put_head(names, 1) + one(0, 3, b'z', {'v': 1}),                # operation 3 (delete)
+        put_head(names, 1) + one(0, 1, b'a', {'v': 1}),                # insert of a live key
+        put_head(names, 1) + one(0, 2, b'z', {'v': 1}),                # replacement of a missing key
+        put_head(names, 2) + insert + insert,                          # one key inserted twice
+        put_head(names, 2) + one(0, 2, b'a', {'v': 7}) + one(0, 2, b'a', {'v': 8}),  # replaced twice
+        put_head(names, 1) + one(0, 1, b'', {'v': 1}),                 # an empty key
+        put_head(names, 1) + one(0, 1, b'\xff', {'v': 1}),             # a key that is not UTF-8
+        put_head(names, 1) + one(0, 1, b'z', [1]),                     # not a document
+        put_head(names, 1) + one(0, 1, b'z', None),
+        put_head(names, 1) + put_event(0, 1, b'z', packed_encode({'v': 1})[:-1]),        # a cut value
+        put_head(names, 1) + put_event(0, 1, b'z', packed_encode({'v': 1}) + b'x'),      # a value with a byte after it
+        put_head(names, 1) + u64(1 << 8 | 1 << 16 | 1000 << 32) + b'z' + packed_encode({'v': 1}),  # value past the body
+        put_head(names, 2) + insert,                                   # fewer events than counted
+        valid + b'x',                                                  # bytes after the last event
+        valid[:-1]]                                                    # a cut last event
+    for i, payload in enumerate(invalid):
+        damaged = full + frame(b'AXDTB005', payload, 7)
+        journal.write_bytes(damaged)
+        result = execute(binary, path, [cmd('get', key='a')], success=False)
+        assert 'open failed: 84' in result.stderr, (i, result.returncode, result.stdout, result.stderr)
+        assert journal.read_bytes() == damaged, i
+
+    # Index entries and catalog changes take the general frame, and a put
+    # frame after an index is invalid.
+    journal.write_bytes(full)
+    assert execute(binary, path, [cmd('create_index', name='by_v', fields={'v': 1})])[0]['status'] == 0
+    indexed = journal.read_bytes()
+    assert indexed[len(full):len(full) + 8] == b'AXDTB003'
+    assert execute(binary, path, [cmd('insert', key='e', document={'v': 9})])[0]['status'] == 0
+    assert journal.read_bytes()[len(indexed):len(indexed) + 8] == b'AXDTB003'
+    damaged = indexed + frame(b'AXDTB005', valid, 8)
+    journal.write_bytes(damaged)
+    result = execute(binary, path, [cmd('get', key='a')], success=False)
+    assert 'open failed: 84' in result.stderr and journal.read_bytes() == damaged, result
+
+    # A replacement after a checkpoint names the checkpoint's image.
+    journal.write_bytes(full)
+    assert execute(binary, path, [cmd('checkpoint')])[0]['status'] == 0
+    assert execute(binary, path, reads[:5] + [cmd('verify')]) == rows[:5] + [rows[6]]
+    checkpointed = journal.read_bytes()
+    assert b'AXDTB005' not in checkpointed
+    assert execute(binary, path, [cmd('replace', key='a', document={'v': 10})])[0]['status'] == 0
+    assert journal.read_bytes().count(b'AXDTB005') == 1
+    assert execute(binary, path, [cmd('get', key='a'), cmd('watch', after=6), cmd('verify')]) == [
+        {'status': 0, 'value': {'v': 10}},
+        {'status': 0, 'value': [{'collection': 'orders', 'key': 'a', 'before': {'v': 3}, 'after': {'v': 10}, 'value': {'v': 10},
+                                 'operation': 'replace', 'sequence': 7, 'ordinal': 0, 'endOfCommit': True}]},
+        rows[6]]
+    print('PASS exact put frame bytes, before images from earlier frames and checkpoints, torn writes, general-frame fallback and',
+          len(invalid), 'checksummed invalid puts', flush=True)
+
 def main():
     binary=build('src/document_main.neo','zetadb-binary')
     with tempfile.TemporaryDirectory(prefix='zetadb-binary-') as folder:
         root=Path(folder)
         check_delete_delta_journal(binary, root)
+        check_put_journal(binary, root)
         old={'catalog':CAT,'records':[{'collection':'orders','key':'a','document':{'v':1}}],'indexes':[],'events':[event(None,{'v':1})],'floor':0}
         update={'catalog':CAT,'indexes':[],'events':[event({'v':1},{'v':2},2)],'floor':0}
         for name,frames in [
