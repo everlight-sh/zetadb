@@ -1,0 +1,90 @@
+[
+  {
+    "rows": 1000,
+    "engine": "native",
+    "whole_ms": 8.6464,
+    "reopen_ms": 1.729182,
+    "disk_bytes": 155648,
+    "disk_apparent_bytes": 155648,
+    "memory_kib": 4888,
+    "client_kib": 4888,
+    "phases_ms": {
+      "create_collection": 0.314794,
+      "define_fields": 0.172638,
+      "ingest": 1.944138,
+      "source_aggregate": 0.160961,
+      "create_computed": 0.591525,
+      "maintained_aggregate": 0.009632,
+      "replace_10_percent": 0.584335,
+      "updated_maintained_aggregate": 0.005637,
+      "watch": 0.874124,
+      "checkpoint": 0.294766
+    }
+  },
+  {
+    "rows": 1000,
+    "engine": "sqlite",
+    "whole_ms": 20.090685,
+    "reopen_ms": 6.124036,
+    "disk_bytes": 172032,
+    "disk_apparent_bytes": 172032,
+    "memory_kib": 16500,
+    "client_kib": 16500,
+    "phases_ms": {
+      "create_collection": 2.631685,
+      "define_fields": 0.597614,
+      "ingest": 4.097365,
+      "source_aggregate": 0.545421,
+      "create_computed": 1.109879,
+      "maintained_aggregate": 0.037322,
+      "replace_10_percent": 1.086807,
+      "updated_maintained_aggregate": 0.032064,
+      "watch": 2.031919,
+      "checkpoint": 0.973781
+    }
+  },
+  {
+    "rows": 10000,
+    "engine": "native",
+    "whole_ms": 40.60953,
+    "reopen_ms": 2.437587,
+    "disk_bytes": 1531904,
+    "disk_apparent_bytes": 1531904,
+    "memory_kib": 13080,
+    "client_kib": 13080,
+    "phases_ms": {
+      "create_collection": 0.412609,
+      "define_fields": 0.181039,
+      "ingest": 17.432834,
+      "source_aggregate": 0.764434,
+      "create_computed": 1.949916,
+      "maintained_aggregate": 0.016212,
+      "replace_10_percent": 2.147278,
+      "updated_maintained_aggregate": 0.017483,
+      "watch": 7.300805,
+      "checkpoint": 0.571427
+    }
+  },
+  {
+    "rows": 10000,
+    "engine": "sqlite",
+    "whole_ms": 96.467345,
+    "reopen_ms": 11.468348,
+    "disk_bytes": 1507328,
+    "disk_apparent_bytes": 1507328,
+    "memory_kib": 24136,
+    "client_kib": 24136,
+    "phases_ms": {
+      "create_collection": 2.848294,
+      "define_fields": 0.600157,
+      "ingest": 38.873999,
+      "source_aggregate": 5.456546,
+      "create_computed": 5.963034,
+      "maintained_aggregate": 0.057919,
+      "replace_10_percent": 5.846034,
+      "updated_maintained_aggregate": 0.056027,
+      "watch": 25.10317,
+      "checkpoint": 4.21814
+    }
+  }
+]

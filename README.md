@@ -156,38 +156,72 @@ python3 bench/common/run.py --native "$PWD/build/zetadb" --common build/common-b
   --rows 1000 10000 --rounds 5 --memory-rounds 3 --cpu 1 --out build/benchmarks/NEW-RUN
 ```
 
-Latest run: 22 November 2026, Neo 0.2.15, a cloud machine with two shared
-vCPUs (AMD EPYC Genoa); medians of eleven rounds. In brackets is the other
-engine's figure divided by zetaDB's, so a number above 1 means zetaDB is ahead.
-Raw samples and the environment are in
-[bench/common/results/2026-11-22b](bench/common/results/2026-11-22b/).
+Latest run against SQLite: 8 December 2026, Neo 0.2.16, a cloud machine with
+two shared vCPUs (AMD EPYC Genoa); medians of eleven rounds. In brackets is the
+other engine's figure divided by zetaDB's, so a number above 1 means zetaDB is
+ahead. Raw samples and the environment are in
+[bench/common/results/2026-12-08](bench/common/results/2026-12-08/).
 
-| 10,000 documents | zetaDB | SQLite | PostgreSQL | MongoDB |
-| --- | ---: | ---: | ---: | ---: |
-| Whole workflow | 41.7 ms | 97.9 (2.3x) | 213 (5.1x) | 480 (11.5x) |
-| Ingest | 18.0 ms | 39.4 (2.2x) | 104 (5.8x) | 264 (14.7x) |
-| Group over the source documents | 0.781 ms | 4.21 (5.4x) | 2.78 (3.6x) | 5.05 (6.5x) |
-| Create the maintained collection | 1.89 ms | 4.65 (2.5x) | 4.48 (2.4x) | 9.89 (5.2x) |
-| Replace 10% of the documents | 3.32 ms | 6.20 (1.87x) | 12.3 (3.7x) | 30.6 (9.2x) |
-| Replay the change feed | 7.15 ms | 26.0 (3.6x) | 27.9 (3.9x) | 116 (16.3x) |
-| Checkpoint | 0.521 ms | 4.21 (8.1x) | 32.0 (61.4x) | 28.1 (54.0x) |
-| Reopen and read | 2.30 ms | 12.5 (5.4x) | 19.4 (8.4x) | 14.9 (6.5x) |
-| Peak memory | 13.9 MiB | 21.4 (1.54x) | 106 (7.6x) | 518 (37.3x) |
-| Disk | 1.53 MB | 1.51 (0.98x) | 3.82 (2.5x) | 0.602 (0.39x) |
+| 10,000 documents | zetaDB | SQLite |
+| --- | ---: | ---: |
+| Whole workflow | 40.6 ms | 96.5 (2.4x) |
+| Ingest | 17.4 ms | 38.9 (2.2x) |
+| Group over the source documents | 0.764 ms | 5.46 (7.1x) |
+| Create the maintained collection | 1.95 ms | 5.96 (3.1x) |
+| Replace 10% of the documents | 2.15 ms | 5.85 (2.7x) |
+| Replay the change feed | 7.30 ms | 25.1 (3.4x) |
+| Checkpoint | 0.571 ms | 4.22 (7.4x) |
+| Reopen and read | 2.44 ms | 11.5 (4.7x) |
+| Peak memory | 12.8 MiB | 23.6 (1.85x) |
+| Disk | 1.53 MB | 1.51 (0.98x) |
 
-At 1,000 documents the whole workflow is 2.6x faster than SQLite, 8.3x faster
-than PostgreSQL and 9.9x faster than MongoDB.
+At 1,000 documents the whole workflow is 2.3x faster than SQLite.
+
+The operation runner on the same machine and build, also medians of eleven
+rounds:
+
+| 10,000 documents | zetaDB | SQLite |
+| --- | ---: | ---: |
+| 1,000 key reads, hits | 0.391 ms | 6.01 (15.3x) |
+| 1,000 key reads, misses | 0.0707 ms | 5.01 (71x) |
+| Read every document | 2.64 ms | 8.48 (3.2x) |
+| Eight filtered scans | 3.29 ms | 29.8 (9.0x) |
+| 1,000 index lookups, hits | 2.37 ms | 7.69 (3.2x) |
+| 1,000 index lookups, misses | 1.02 ms | 5.32 (5.2x) |
+| Delete 10% of the documents | 1.50 ms | 6.36 (4.2x) |
+
+Key reads are timed as one interval over typed lookups in both engines; the
+other rows are timed per command.
 
 zetaDB is less than twice as good as SQLite on these rows:
 
 - creating the maintained collection at 1,000 documents: 1.88x;
-- replacing 10% of the documents: 1.87x at 10,000 documents, 1.82x at 1,000;
-- reading the maintained collection at 10,000 documents: 1.87x;
-- peak memory at 10,000 documents: 1.54x;
+- replacing 10% of the documents at 1,000 documents: 1.86x (2.7x at 10,000);
+- peak memory at 10,000 documents: 1.85x;
 - disk: 0.98x at 10,000 documents (SQLite's file is smaller), 1.11x at 1,000
-  documents; MongoDB's compressed files are smaller than both.
+  documents.
 
-Separate runs on this machine differ by about 5%.
+At 1,000 documents about half of each small commit is its one disk sync.
+
+PostgreSQL and MongoDB were last measured on 22 November 2026 with Neo 0.2.15,
+on a machine of the same kind; the four engines of that run are in
+[bench/common/results/2026-11-22b](bench/common/results/2026-11-22b/).
+
+| 10,000 documents, 22 November | zetaDB | PostgreSQL | MongoDB |
+| --- | ---: | ---: | ---: |
+| Whole workflow | 41.7 ms | 213 (5.1x) | 480 (11.5x) |
+| Ingest | 18.0 ms | 104 (5.8x) | 264 (14.7x) |
+| Group over the source documents | 0.781 ms | 2.78 (3.6x) | 5.05 (6.5x) |
+| Create the maintained collection | 1.89 ms | 4.48 (2.4x) | 9.89 (5.2x) |
+| Replace 10% of the documents | 3.32 ms | 12.3 (3.7x) | 30.6 (9.2x) |
+| Replay the change feed | 7.15 ms | 27.9 (3.9x) | 116 (16.3x) |
+| Checkpoint | 0.521 ms | 32.0 (61.4x) | 28.1 (54.0x) |
+| Reopen and read | 2.30 ms | 19.4 (8.4x) | 14.9 (6.5x) |
+| Peak memory | 13.9 MiB | 106 (7.6x) | 518 (37.3x) |
+| Disk | 1.53 MB | 3.82 (2.5x) | 0.602 (0.39x) |
+
+MongoDB's compressed files are smaller than zetaDB's and SQLite's. Separate
+runs on these machines differ by about 5%, so compare engines within a run.
 
 ## Naming and compatibility
 

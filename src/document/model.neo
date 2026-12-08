@@ -475,9 +475,15 @@ fn document_replace_derived(move tx:DocumentTx,borrow name:Arr u8 _,borrow repla
   = let count=len(document_tx_collection_slots(tx,name)) in
     let same=count==m && tx.positions_valid && loop(i=0,ok=true) while ok && i<m next(i+1,check i>=0 && i<m in
       match document_positions_get(tx.positions,tx.records,name,replacement[i].key) {None=>false,Some(at)=>true}) yield ok in
-    if same then tx with {dirty=if !tx.prefix_preserved then tx.dirty else loop(i=0,out=tx.dirty) while i<m next(i+1,check i>=0 && i<m in
-      match document_positions_get(tx.positions,tx.records,name,replacement[i].key) {None=>out,Some(at)=>if at>=tx.base_count then out else bitset_insert(out,at)}) yield out,records=loop(i=0,out=tx.records) while i<m next(i+1,check i>=0 && i<m in
-      match document_positions_get(tx.positions,tx.records,name,replacement[i].key) {None=>out,Some(at)=>check at>=0 && at<len(out) in set(out,at,replacement[i])}) yield out} else
+    ; The rows' places are looked up first: a lookup inside the update loop would keep a
+    ; second reference to the record array, and the first write would then copy all of it.
+    if same then
+      let places=arr(i in 0..m) check i>=0 && i<m in
+        match document_positions_get(tx.positions,tx.records,name,replacement[i].key) {None=> -1,Some(at)=>at} in
+      let dirty=if !tx.prefix_preserved then tx.dirty else loop(i=0,out=tx.dirty) while i<m next(i+1,check i>=0 && i<m in
+        let at=places[i] in if at<0 || at>=tx.base_count then out else bitset_insert(out,at)) yield out in
+      tx with {dirty=dirty,records=loop(i=0,out=tx.records) while i<m next(i+1,check i>=0 && i<m in
+        let at=places[i] in if at<0 || at>=len(out) then out else check at>=0 && at<len(out) in set(out,at,replacement[i])) yield out} else
     if count==0 then
       let n=len(tx.records) in let records=arr(i in 0..n+m) if i<n then check i>=0 && i<n in tx.records[i] else check i-n>=0 && i-n<m in replacement[i-n] in
       let positions=loop(i=0,out=if tx.positions_valid then document_positions_reserve(tx.positions,records,n+m) else tx.positions) while tx.positions_valid && i<m next(i+1,check i>=0 && i<m in document_positions_put(out,records,name,replacement[i].key,n+i)) yield out in
@@ -574,6 +580,34 @@ fn document_raw_command(borrow raw:Arr u8 _,start:i64) -> DocumentRawCommand
     let scanned=loop(state=DocumentRawMember {command=empty,at=json_space(raw,start+1)})
       while state.command.object && state.at<len(raw) && str_byte(raw,state.at)!=125 next(document_raw_member(state,raw)) yield state in
     scanned.command with {end=scanned.at+1}
+; A bulk load repeats one envelope: the same members with the same values up to
+; the key, then the document as the last member. The shape is taken from the
+; first operation; a later operation whose bytes match it up to the key and
+; between the key and the document needs no walk over its members. Anything
+; else is read member by member as before.
+type DocumentRawShape = {valid:bool,start:i64,head:i64,mid_at:i64,mid:i64,command:DocumentRawCommand}
+private fn document_raw_same(borrow raw:Arr u8 n,a:i64,b:i64,size:i64) -> bool
+  = let words=loop(i=0,same=true) while same && i+8<=size && a+i>=0 && a+i+8<=n && b+i>=0 && b+i+8<=n
+      next(i+8,byte_read_le(raw,a+i,8)==byte_read_le(raw,b+i,8)) yield (if same then i else -1) in
+    if words<0 then false else
+    loop(i=words,same=true) while same && i<size next(i+1,a+i<n && b+i<n && str_byte(raw,a+i)==str_byte(raw,b+i)) yield same
+fn document_raw_shape(borrow raw:Arr u8 _,start:i64,borrow sample:DocumentRawCommand) -> DocumentRawShape
+  = let none=DocumentRawShape {valid=false,start=start,head=0,mid_at=0,mid=0,command=sample} in
+    if !sample.object || sample.mode==0 || sample.key_at<=start || sample.document_at<sample.key_end then none else
+    let comma=json_space(raw,sample.key_end) in let name=json_space(raw,comma+1) in let colon=json_space(raw,name+10) in
+    if json_plain_end(raw,sample.key_at+1)!=sample.key_end-1 || str_byte(raw,comma)!=44 || str_byte(raw,name)!=34 ||
+      json_plain_end(raw,name+1)!=name+9 || !json_key_equal(raw,name,name+10,"document") || str_byte(raw,colon)!=58 ||
+      json_space(raw,colon+1)!=sample.document_at || str_byte(raw,sample.document_at)!=123 ||
+      json_space(raw,sample.document_end)!=sample.end-1 || str_byte(raw,sample.end-1)!=125 then none else
+    DocumentRawShape {valid=true,start=start,head=sample.key_at-start,mid_at=sample.key_end,mid=sample.document_at-sample.key_end,command=sample}
+fn document_raw_command_shaped(borrow raw:Arr u8 _,start:i64,borrow shape:DocumentRawShape) -> DocumentRawCommand
+  = let key_at=start+shape.head in
+    if !shape.valid || key_at+2>len(raw) || str_byte(raw,key_at)!=34 || !document_raw_same(raw,start,shape.start,shape.head) then document_raw_command(raw,start) else
+    let plain=json_plain_end(raw,key_at+1) in let key_end=plain+1 in let document_at=key_end+shape.mid in
+    if str_byte(raw,plain)!=34 || document_at>=len(raw) || str_byte(raw,document_at)!=123 || !document_raw_same(raw,key_end,shape.mid_at,shape.mid) then document_raw_command(raw,start) else
+    let document_end=json_skip(raw,document_at) in let close=json_space(raw,document_end) in
+    if str_byte(raw,close)!=125 then document_raw_command(raw,start) else
+    shape.command with {end=close+1,key_at=key_at,key_end=key_end,document_at=document_at,document_end=document_end}
 ; Where the next operation starts, or the array's closing bracket.
 private fn document_raw_following(borrow raw:Arr u8 _,end:i64) -> i64
   = let after=json_space(raw,end) in if str_byte(raw,after)==44 then json_space(raw,after+1) else after
@@ -618,8 +652,8 @@ private fn document_raw_bulk_step(move state:DocumentBulk,borrow raw:Arr u8 _,bo
       DocumentBulk { status=0,catalog=state.catalog,prefix_preserved=state.prefix_preserved,dirty=if !state.prefix_preserved || at>=state.base_count then state.dirty else bitset_insert(state.dirty,at),base_count=state.base_count,pending=if schemas[schema].tracked then vec_push(state.pending,DocChange {collection=collection,key=key,before=prior,after=computed.value}) else state.pending,rows=rows,
         positions=positions }
 type DocumentRawBulk = {bulk:DocumentBulk,at:i64}
-private fn document_raw_bulk_next(move state:DocumentRawBulk,borrow raw:Arr u8 _,borrow schemas:Arr DocumentWriteSchema _,detach:bool) -> DocumentRawBulk
-  = let command=document_raw_command(raw,state.at) in
+private fn document_raw_bulk_next(move state:DocumentRawBulk,borrow raw:Arr u8 _,borrow schemas:Arr DocumentWriteSchema _,detach:bool,borrow shape:DocumentRawShape) -> DocumentRawBulk
+  = let command=document_raw_command_shaped(raw,state.at,shape) in
     DocumentRawBulk {bulk=document_raw_bulk_step(state.bulk,raw,command,schemas,detach),at=document_raw_following(raw,command.end)}
 fn document_bulk_applicable(operations:Arr Json n) -> bool
   = loop(i=0,valid=true) while valid && i<n next(i+1,check i>=0 && i<n in let op=doc_text(doc_field(operations[i],"op")) in
@@ -680,8 +714,8 @@ fn document_bulk_delete_attempt(borrow tx:DocumentTx,borrow schemas:Arr Document
 type DocumentReplacement = {position:i64,value:DocValue,tracked:bool}
 type DocumentReplacementStage = {at:i64,rows:Vec<DocumentReplacement>,status:i64}
 private fn document_stage_replacement(move state:DocumentReplacementStage,borrow raw:Arr u8 _,borrow tx:DocumentTx,
-    borrow schemas:Arr DocumentWriteSchema _) -> DocumentReplacementStage
-  = let command=document_raw_command(raw,state.at) in let schema=document_raw_schema(raw,command,schemas) in
+    borrow schemas:Arr DocumentWriteSchema _,borrow shape:DocumentRawShape) -> DocumentReplacementStage
+  = let command=document_raw_command_shaped(raw,state.at,shape) in let schema=document_raw_schema(raw,command,schemas) in
     let key=document_raw_text(raw,command.key_at,command.key_end) in
     if !command.object || (command.mode!=3 && command.mode!=2) ||
        schema<0 || len(key)==0 || len(key)>4032 then state with {status= -2} else
@@ -701,13 +735,13 @@ private fn document_apply_replacement(move tx:DocumentTx,borrow patch:DocumentRe
     let dirty=if tx.prefix_preserved && at<tx.base_count then bitset_insert(tx.dirty,at) else tx.dirty in
     tx with {records=set(tx.records,at,previous with {document=patch.value,at= -1,key_at= -1}),
       needs_refresh=true,pending=pending,dirty=dirty}
-private fn document_bulk_replace_attempt(borrow tx:DocumentTx,borrow schemas:Arr DocumentWriteSchema _,borrow raw:Arr u8 _,first:i64,borrow sample:DocumentRawCommand) -> DocumentBulkAttempt
+private fn document_bulk_replace_attempt(borrow tx:DocumentTx,borrow schemas:Arr DocumentWriteSchema _,borrow raw:Arr u8 _,first:i64,borrow sample:DocumentRawCommand,borrow shape:DocumentRawShape) -> DocumentBulkAttempt
   = let fallback=DocumentBulkAttempt {applicable=false,tx=tx} in
     if !tx.positions_valid || len(tx.records)==0 then fallback else
     if !sample.object || (sample.mode!=3 && sample.mode!=2) then fallback else
     let stage=loop(state=DocumentReplacementStage {at=first,rows=vec_empty::<DocumentReplacement>(),status=0})
       while state.status==0 && state.at<len(raw) && str_byte(raw,state.at)!=93
-      next(document_stage_replacement(state,raw,tx,schemas)) yield state in
+      next(document_stage_replacement(state,raw,tx,schemas,shape)) yield state in
     if stage.status== -2 then fallback else if stage.status!=0 || str_byte(raw,stage.at)!=93 then
       DocumentBulkAttempt {applicable=true,tx=document_tx_error(tx,if stage.status!=0 then stage.status else 22)} else
     let patched=loop(i=0,out=tx) while i<vec_len(stage.rows) next(i+1,
@@ -724,7 +758,8 @@ fn document_bulk_views(move tx:DocumentTx,borrow operations:JsonView) -> Documen
     let first=json_space(raw,1) in let sample=document_raw_command(raw,first) in
     let deleted=document_bulk_delete_attempt(tx,schemas,raw,first,sample) in
     if deleted.applicable then deleted else
-    let replaced=document_bulk_replace_attempt(tx,schemas,raw,first,sample) in
+    let shape=document_raw_shape(raw,first,sample) in
+    let replaced=document_bulk_replace_attempt(tx,schemas,raw,first,sample,shape) in
     if replaced.applicable then replaced else
     let width=sample.end-first+1 in let even=if width>1 then len(raw)/width else 0 in
     let n=if len(tx.records)==0 && even>0 then even+even/16+1 else len(raw)/64+1 in check n>=0 in
@@ -734,7 +769,7 @@ fn document_bulk_views(move tx:DocumentTx,borrow operations:JsonView) -> Documen
     let positions=document_positions_reserve_vector(initial_positions,rows,reserve) in
     let final=loop(state=DocumentRawBulk {bulk=DocumentBulk {status=0,rows=rows,positions=positions,catalog=tx.catalog,pending=tx.pending,prefix_preserved=tx.prefix_preserved,dirty=tx.dirty,base_count=tx.base_count},at=first})
       while state.bulk.status==0 && state.at<len(raw) && str_byte(raw,state.at)!=93
-      next(document_raw_bulk_next(state,raw,schemas,len(raw)>8388608)) yield state in
+      next(document_raw_bulk_next(state,raw,schemas,len(raw)>8388608,shape)) yield state in
     let built=if final.bulk.status==0 && str_byte(raw,final.at)!=93 then final.bulk with {status=22} else final.bulk in
     if built.status== -2 then DocumentBulkAttempt {applicable=false,tx=tx} else DocumentBulkAttempt {applicable=true,tx=document_bulk_finish(tx,built)}
 fn document_create_index(move tx:DocumentTx,collection:Arr u8 _,name:Arr u8 _,fields:Json,unique:bool,sparse:bool,nulls_distinct:bool) -> DocumentTx

@@ -46,7 +46,9 @@ effect(fs,unsafe) fn document_storage_current(borrow db:DocumentDB) -> bool
 fn document_initial_capacity() -> i64 = 262144
 fn document_reserved_capacity(previous:i64,required:i64) -> i64
   = check previous>=128 && required>previous && required<=4611686018427387903 in
-    (required+131071)/131072*131072
+    ; An eighth more than is needed, so that the commit after a large one (a replacement of
+    ; a tenth of the documents, say) overwrites blocks this growth has already written.
+    (required+required/8+131071)/131072*131072
 ; Zeros from the end of what a commit is about to write to the new capacity.
 effect(fs,unsafe) fn document_capacity_fill(fd:i64,from:i64,capacity:i64) -> i64
   = let size=capacity-from in if size<=0 then 0 else check size>=0 in
