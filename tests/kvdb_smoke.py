@@ -181,7 +181,8 @@ def main():
                     for at in range(256,256+table_size,4096):data[at]^=1
                 elif variant=='order':data[256+table_size]^=1
                 else:
-                    for at in range(body_end,len(data),8):data[at]^=1
+                    # Only the index pages' checksums: a wrong checksum for the store's last page sends the open to the log instead.
+                    for at in range(body_end,struct.unpack_from('<q',data,160)[0],8):data[at]^=1
                 index.write_bytes(data)
             result,rows=execute(directory,[{'op':'scan'} if variant=='order' else get(b'cache-key')],check=False)
             if variant in ('table','order','checksum'):
@@ -192,8 +193,18 @@ def main():
             if variant!='order':assert rows[0]['value']==b'cache-value'.hex(),(variant,rows)
         directory=root/'external-log-change';execute(directory,[put(b'key',b'value')]);file=directory/'store.axkv';data=bytearray(file.read_bytes());data[-17]^=1;file.write_bytes(data)
         result,_=execute(directory,[get(b'key')],check=False);assert result.returncode!=0 and 'open failed' in result.stderr
-        print('PASS missing/stale/truncated/forged checkpoint fallback; lazy page corruption rejection and cache invalidation; changed-log corruption cannot hide behind a checkpoint',flush=True)
-        directory=root/'silent-data-corruption';execute(directory,[put(b'silent',b'protected')]);file=directory/'store.axkv';index=directory/'index.axki';data=bytearray(file.read_bytes());data[-17]^=1;file.write_bytes(data)
+        # A store rewritten with other bytes of the same size while its file times and
+        # the checkpoint's stay equal (set here, as a coarse clock does by itself) is replayed from the log.
+        directory=root/'same-size-rewrite';execute(directory,[put(b'key',b'old-value')]);file=directory/'store.axkv';index=directory/'index.axki'
+        data=bytearray(file.read_bytes());at=data.index(b'old-value');payload_at=4096+32;size=struct.unpack_from('<Q',data,4096+8)[0];count=struct.unpack_from('<Q',data,4096+16)[0]
+        data[at:at+9]=b'new-value';struct.pack_into('<Q',data,4096+24,fnv(bytes(data[payload_at:payload_at+size]),fnv(bytes(data[4096:4096+24]))));file.write_bytes(data)
+        patched=bytearray(index.read_bytes());st=file.stat();struct.pack_into('<7q',patched,96,st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns//10**9,st.st_mtime_ns%10**9,st.st_ctime_ns//10**9,st.st_ctime_ns%10**9)
+        struct.pack_into('<Q',patched,24,fnv(patched[32:256],fnv(patched[:24])));index.write_bytes(patched)
+        _,rows=execute(directory,[get(b'key')]);assert rows[0]['value']==b'new-value'.hex(),rows
+        print('PASS missing/stale/truncated/forged checkpoint fallback; lazy page corruption rejection and cache invalidation; a same-size rewrite and changed-log corruption cannot hide behind a checkpoint',flush=True)
+        # The open hashes the last data page, so the damaged value sits in an earlier one:
+        # the store keeps keys in order, and 'tail' sorts after 'silent'.
+        directory=root/'silent-data-corruption';execute(directory,[put(b'silent',b'protected'),put(b'tail',__import__('random').Random(1).randbytes(9000))]);file=directory/'store.axkv';index=directory/'index.axki';data=bytearray(file.read_bytes());at=data.index(b'protected');assert at//4096<(len(data)-1)//4096;data[at]^=1;file.write_bytes(data)
         # Bind to the changed stat to simulate hardware corruption with unchanged
         # metadata. Per-data-page checksums must still reject the returned value.
         data=bytearray(index.read_bytes());st=file.stat();identity=(st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns//10**9,st.st_mtime_ns%10**9,st.st_ctime_ns//10**9,st.st_ctime_ns%10**9)

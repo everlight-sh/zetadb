@@ -442,7 +442,12 @@ effect(fs,unsafe) fn kv_checkpoint_load(state: ptr, end: i64) -> bool
       load_i64(index,72) == 256 + cap * 8 + n * 4 && load_i64(index,88) == (cap * 8 + n * 4 + 4095) / 4096 &&
       load_i64(index,80) == size && load_i64(index,160) == load_i64(index,72) + load_i64(index,88) * 8 && load_i64(index,168) == (end + 4095) / 4096 && size == load_i64(index,160) + load_i64(index,168) * 8 &&
       load_i64(index,152) >= n && load_i64(index,152) <= cap && stat == 0 && kv_equal(identity,ptr_add(index,96),56) in
-    if !valid || rt_seek(load_i64(state,0),end) != end then let freed = kv_memory_free(index,size) in false else
+    ; The file's identity cannot tell a store rewritten with other bytes of the same size inside one
+    ; clock tick, so the last data page is hashed here too: a store whose tail changed is replayed from the log.
+    let current = if !valid then false else
+      let last = (end - 1) / 4096 in let begin = last * 4096 in
+      kv_page_hash(ptr_add(load_ptr(state,24),begin),end - begin) == load_i64(index,load_i64(index,160) + last * 8) in
+    if !current || rt_seek(load_i64(state,0),end) != end then let freed = kv_memory_free(index,size) in false else
     let snapshot = store_ptr(state,152,index) in let bytes = store_i64(state,160,size) in
     let table = store_ptr(state,48,ptr_add(index,256)) in let capacity = store_i64(state,56,cap) in
     let live = store_i64(state,64,n) in let occupied = store_i64(state,72,load_i64(index,152)) in
