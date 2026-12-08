@@ -18,7 +18,7 @@ The `./neo` wrapper runs the external [Neo](https://github.com/everlight-sh/neo)
 compiler: `NEO_HOME` if set, otherwise the first usable one of `../neo`,
 `../axon` and `~/.neo` (a release, an install from Neo's `install.sh`, or a
 checkout built with `compiler/bootstrap.sh`). The current sources are built and
-tested with Neo 0.2.15. Neo needs only Clang and a linker; the test and
+tested with Neo 0.2.16. Neo needs only Clang and a linker; the test and
 benchmark scripts here need Python 3.11+. From this directory:
 
 ```sh
