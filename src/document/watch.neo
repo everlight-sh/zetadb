@@ -12,7 +12,7 @@ fn document_watch_cursor(borrow events:DocumentHistory,after:i64,ordinal:i64,lim
 ; have deeper nesting than the current write API allows.
 fn document_watch_cursor_fits(borrow events:DocumentHistory,borrow collection:Arr u8 _,borrow cursor:DocumentWatchCursor) -> bool
   = let chunks=events.chunks in let first=events.skip+cursor.at in let end=events.skip+events.count in
-    loop(c=first/512,j=first%512,i=first,left=cursor.left,ok=true) while ok && i<end && left>0 next(
+    loop(c=first/64,j=first%64,i=first,left=cursor.left,ok=true) while ok && i<end && left>0 next(
       check c>=0 && c<len(chunks) in if j+1==document_history_chunk_len(chunks[c]) then c+1 else c,
       check c>=0 && c<len(chunks) in if j+1==document_history_chunk_len(chunks[c]) then 0 else j+1,
       i+1,
@@ -55,7 +55,7 @@ effect(fs,unsafe) fn document_watch_cursor_next(borrow db:DocumentDB,borrow enco
     let first=events.skip+cursor.at in let fd=document_fd(db) in
     let limit=if cursor.left<4096 then cursor.left else 4096 in
     let initial=DocumentWatchEncoding {journal=cursor.journal,writer=json_writer_begin_array(json_writer())} in
-    let batch=loop(i=cursor.at,c=first/512,j=first%512,state=initial)
+    let batch=loop(i=cursor.at,c=first/64,j=first%64,state=initial)
       while i<n && state.writer.ok && state.writer.count<limit && len(state.writer.raw)<2097152 next(i+1,
         check c>=0 && c<len(chunks) in if j+1==document_history_chunk_len(chunks[c]) then c+1 else c,
         check c>=0 && c<len(chunks) in if j+1==document_history_chunk_len(chunks[c]) then 0 else j+1,

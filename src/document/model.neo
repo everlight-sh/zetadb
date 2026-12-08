@@ -50,9 +50,12 @@ fn document_events_parse(borrow values:Arr Json n) -> Arr DocumentEvent _
   = arr(i in 0..n) document_event_parse(values[i])
 ; Retained change history as immutable fixed-size chunks. Commits share every
 ; full chunk with older snapshots and copy at most one partial chunk plus the
-; chunk table, so appending is O(delta + history/512) instead of O(history).
+; chunk table, so appending is O(delta + history/64) instead of O(history).
 ; Expiry advances a logical skip offset and drops whole leading chunks.
-; Every chunk except the last holds exactly 512 events.
+; Every chunk except the last holds exactly 64 events.
+; A commit that adds to a partly filled last chunk rebuilds that chunk, so the
+; size (64 here and in the watch and checkpoint readers) bounds what a small commit copies: with 512 a commit of a few events
+; copied up to 511 earlier ones, and allocated the block to hold them.
 type DocumentHistoryInsert = {key:Arr u8 _,value:DocValue,key_at:i64}
 ; null_at is -1 when each insert's null image follows its key (AXDTB003), or
 ; the offset of the one null byte a put frame (AXDTB005) shares, with each
@@ -104,7 +107,7 @@ fn document_history_empty() -> DocumentHistory
 fn document_history_len(borrow history:DocumentHistory) -> i64 = history.count
 fn document_history_bytes(borrow history:DocumentHistory) -> i64 = history.bytes
 fn document_history_get(borrow history:DocumentHistory,index:i64) -> DocumentEvent
-  = let at=history.skip+index in let c=512 in
+  = let at=history.skip+index in let c=64 in
     if index<0 || index>=history.count || at<0 then document_event_packed("","",doc_value_null(),doc_value_null(),0,0) else
     let chunk=at/c in let offset=at%c in
     if chunk<0 || chunk>=len(history.chunks) then document_event_packed("","",doc_value_null(),doc_value_null(),0,0) else check chunk>=0 && chunk<len(history.chunks) in
@@ -112,7 +115,7 @@ fn document_history_get(borrow history:DocumentHistory,index:i64) -> DocumentEve
 fn document_history_append(borrow history:DocumentHistory,borrow delta:Arr DocumentEvent m) -> DocumentHistory
   = document_history_append_sized(history,delta,sum(i in 0..m) document_event_bytes(delta[i]))
 fn document_history_append_sized(borrow history:DocumentHistory,borrow delta:Arr DocumentEvent m,added_bytes:i64) -> DocumentHistory
-  = if m==0 then history else let c=512 in let chunks=history.chunks in let k=len(chunks) in
+  = if m==0 then history else let c=64 in let chunks=history.chunks in let k=len(chunks) in
     let tail=if k==0 then 0 else check k-1>=0 && k-1<k in document_history_chunk_len(chunks[k-1]) in
     let partial=if tail>0 && tail<c then 1 else 0 in let kept=k-partial in
     let pending=(if partial==1 then tail else 0)+m in let added=(pending+c-1)/c in
@@ -127,7 +130,7 @@ fn document_history_trim(borrow history:DocumentHistory,floor:i64) -> DocumentHi
   = let removed=loop(i=0) while i<history.count && document_history_get(history,i).sequence<=floor next(i+1) yield i in
     if removed==0 then history else
     let freed=sum(i in 0..removed) document_event_bytes(document_history_get(history,i)) in
-    let c=512 in let skip=history.skip+removed in let dropped=skip/c in let chunks=history.chunks in
+    let c=64 in let skip=history.skip+removed in let dropped=skip/c in let chunks=history.chunks in
     let remaining=len(chunks)-dropped in check dropped>=0 && remaining>=0 in
     DocumentHistory {chunks=arr(i in 0..remaining) check i+dropped>=0 && i+dropped<len(chunks) in chunks[i+dropped],skip=skip-dropped*c,count=history.count-removed,bytes=history.bytes-freed}
 fn document_history_from(borrow events:Arr DocumentEvent n) -> DocumentHistory
@@ -492,6 +495,29 @@ fn document_replace_derived(move tx:DocumentTx,borrow name:Arr u8 _,borrow repla
       if str_equal(tx.records[i].collection,name) then out else vec_push(out,i)) yield out in
     let n=vec_len(kept) in check n>=0 in tx with {positions_valid=false,prefix_preserved=false,records=arr(i in 0..n+m) if i>=n then check i-n>=0 && i-n<m in replacement[i-n] else
       match vec_get(kept,i) {None=>document_record_packed("","",doc_value_null()),Some(at)=>check at>=0 && at<len(tx.records) in tx.records[at]}}
+; A pipeline that starts with a group over integers reads the source documents where
+; they are, without first collecting them into an array of their own. Status -1 means
+; this path does not apply (or failed): the caller then takes the general one, which
+; reports any error.
+fn document_group_records(borrow records:Arr DocumentRecord n,borrow collection:Arr u8 _,pipeline:Json,max_bytes:i64,max_rows:i64) -> DocRows
+  = if pipeline.kind!=5 || json_array_len(pipeline)>64 || max_bytes<1 || max_rows<1 then doc_rows_error( -1) else
+    let stages=json_array_values(pipeline) in
+    if len(stages)==0 then doc_rows_error( -1) else check len(stages)>0 in let first=stages[0] in
+    if len(json_object_keys(first))!=1 || !json_get_atom(first,"$group").present then doc_rows_error( -1) else
+    let plan=doc_group_prepare(json_get(first,"$group").value) in if plan.status!=0 then doc_rows_error( -1) else
+    let prepared=doc_packed_group_plan(plan) in if !prepared.allowed then doc_rows_error( -1) else
+    let metrics=prepared.metrics in
+    let built=loop(i=0,used=0,count=0,state=doc_packed_group_empty()) while state.status==0 && i<n next(i+1,
+      check i>=0 && i<n in if str_equal(records[i].collection,collection) then used+len(records[i].document.raw)+64 else used,
+      check i>=0 && i<n in if str_equal(records[i].collection,collection) then count+1 else count,
+      check i>=0 && i<n in if str_equal(records[i].collection,collection) then doc_packed_group_step(state,records[i].document,plan,metrics) else state)
+      yield DocumentGroupRecords {state=state,used=used,count=count} in
+    if built.state.status!=0 || built.used>max_bytes || built.count>max_rows then doc_rows_error( -1) else
+    let grouped=doc_packed_group_finish(built.state,plan,metrics,built.count) in
+    if grouped.status!=0 then doc_rows_error( -1) else
+    let rest=len(stages)-1 in check rest>=0 in
+    doc_pipeline(grouped.rows,json_value_array(arr(i in 0..rest) check i+1>=0 && i+1<len(stages) in stages[i+1]).value,doc_object(),max_bytes,max_rows)
+type DocumentGroupRecords = {state:DocIntGroups,used:i64,count:i64}
 fn document_refresh_one(move tx:DocumentTx,name:Arr u8 _,options:DocumentOptions) -> DocumentTx
   = let metadata=doc_field(tx.catalog,name) in let source=doc_text(doc_field(metadata,"source")) in
     if tx.status!=0 || doc_field(metadata,"source").kind==1 then tx else
@@ -499,7 +525,8 @@ fn document_refresh_one(move tx:DocumentTx,name:Arr u8 _,options:DocumentOptions
     let grouped=loop(i=0,found=false) while !found && i<len(stages) next(i+1,check i>=0 && i<len(stages) in json_get_atom(stages[i],"$group").present) yield found in
     if grouped then
       let delta=if tx.full_refresh then doc_rows_error( -1) else doc_delta_rows(document_collection_rows_at(tx.records,document_tx_collection_slots(tx,name)),tx.pending,source,pipeline) in
-      let results=if delta.status!= -1 then delta else doc_pipeline_packed(document_collection_values(tx.records,source),pipeline,doc_object(),options.max_memory,options.max_records) in
+      let direct=if delta.status!= -1 then delta else document_group_records(tx.records,source,pipeline,options.max_memory,options.max_records) in
+      let results=if direct.status!= -1 then direct else doc_pipeline_packed(document_collection_values(tx.records,source),pipeline,doc_object(),options.max_memory,options.max_records) in
       if results.status!=0 then document_tx_error(tx,results.status) else
       document_replace_derived(tx,name,arr(i in 0..len(results.rows)) check i>=0 && i<len(results.rows) in
         document_record(name,json_compact(doc_field(results.rows[i],"_id").raw),results.rows[i]))
@@ -939,7 +966,7 @@ fn document_watch_page(borrow events:DocumentHistory,borrow encoder:DocumentEven
   = let n=document_history_len(events) in
     ; Walk chunks directly; events are read in place, never copied out.
     let chunks=events.chunks in let first=events.skip+start in
-    loop(i=start,c=first/512,j=first%512,count=0,writer=json_writer_begin_array(json_writer())) while i<n && count<limit && c>=0 && c<len(chunks) next(i+1,
+    loop(i=start,c=first/64,j=first%64,count=0,writer=json_writer_begin_array(json_writer())) while i<n && count<limit && c>=0 && c<len(chunks) next(i+1,
       check c>=0 && c<len(chunks) in if j+1>=document_history_chunk_len(chunks[c]) then c+1 else c,check c>=0 && c<len(chunks) in if j+1>=document_history_chunk_len(chunks[c]) then 0 else j+1,
       check c>=0 && c<len(chunks) in let chunk=chunks[c] in if j<0 || j>=document_history_chunk_len(chunk) then count else check j>=0 && j<document_history_chunk_len(chunk) in
         count+(if document_watch_selected(document_history_chunk_at(chunk,j),after,ordinal,collection) then 1 else 0),

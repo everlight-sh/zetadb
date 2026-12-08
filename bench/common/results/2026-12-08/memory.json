@@ -3,7 +3,7 @@
     "engine": "native",
     "rows": 1000,
     "trial": 0,
-    "client_kib": 4888,
+    "client_kib": 4772,
     "server_kib": 0,
     "server_idle_kib": 0
   },
@@ -11,7 +11,7 @@
     "engine": "native",
     "rows": 1000,
     "trial": 1,
-    "client_kib": 4888,
+    "client_kib": 4772,
     "server_kib": 0,
     "server_idle_kib": 0
   },
@@ -19,7 +19,7 @@
     "engine": "native",
     "rows": 1000,
     "trial": 2,
-    "client_kib": 4888,
+    "client_kib": 4772,
     "server_kib": 0,
     "server_idle_kib": 0
   },
@@ -27,7 +27,7 @@
     "engine": "sqlite",
     "rows": 1000,
     "trial": 0,
-    "client_kib": 16444,
+    "client_kib": 16336,
     "server_kib": 0,
     "server_idle_kib": 0
   },
@@ -35,7 +35,7 @@
     "engine": "sqlite",
     "rows": 1000,
     "trial": 1,
-    "client_kib": 16500,
+    "client_kib": 16396,
     "server_kib": 0,
     "server_idle_kib": 0
   },
@@ -43,7 +43,7 @@
     "engine": "sqlite",
     "rows": 1000,
     "trial": 2,
-    "client_kib": 16584,
+    "client_kib": 16424,
     "server_kib": 0,
     "server_idle_kib": 0
   },
@@ -51,7 +51,7 @@
     "engine": "native",
     "rows": 10000,
     "trial": 0,
-    "client_kib": 13080,
+    "client_kib": 13604,
     "server_kib": 0,
     "server_idle_kib": 0
   },
@@ -59,7 +59,7 @@
     "engine": "native",
     "rows": 10000,
     "trial": 1,
-    "client_kib": 13080,
+    "client_kib": 13604,
     "server_kib": 0,
     "server_idle_kib": 0
   },
@@ -67,7 +67,7 @@
     "engine": "native",
     "rows": 10000,
     "trial": 2,
-    "client_kib": 13080,
+    "client_kib": 13604,
     "server_kib": 0,
     "server_idle_kib": 0
   },
@@ -75,7 +75,7 @@
     "engine": "sqlite",
     "rows": 10000,
     "trial": 0,
-    "client_kib": 24092,
+    "client_kib": 28388,
     "server_kib": 0,
     "server_idle_kib": 0
   },
@@ -83,7 +83,7 @@
     "engine": "sqlite",
     "rows": 10000,
     "trial": 1,
-    "client_kib": 24136,
+    "client_kib": 24244,
     "server_kib": 0,
     "server_idle_kib": 0
   },
@@ -91,7 +91,7 @@
     "engine": "sqlite",
     "rows": 10000,
     "trial": 2,
-    "client_kib": 24524,
+    "client_kib": 24012,
     "server_kib": 0,
     "server_idle_kib": 0
   },
@@ -99,7 +99,7 @@
     "engine": "go-driver-floor",
     "rows": 0,
     "trial": 0,
-    "client_kib": 12564,
+    "client_kib": 12492,
     "server_kib": 0,
     "server_idle_kib": 0
   }

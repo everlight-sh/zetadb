@@ -33,7 +33,7 @@ fn document_reference_ready(borrow state:DocumentState) -> bool
   = let n=len(state.records) in let h=document_history_len(state.events) in
     loop(i=0,ok=true) while ok && i<n next(i+1,check i>=0 && i<n in state.records[i].at>=128 && state.records[i].key_at>=128) yield ok &&
     let chunks=state.events.chunks in let skip=state.events.skip in
-    loop(i=0,c=skip/512,j=skip%512,ok=true) while ok && i<h && c>=0 && c<len(chunks) next(i+1,
+    loop(i=0,c=skip/64,j=skip%64,ok=true) while ok && i<h && c>=0 && c<len(chunks) next(i+1,
       check c>=0 && c<len(chunks) in if j+1>=document_history_chunk_len(chunks[c]) then c+1 else c,check c>=0 && c<len(chunks) in if j+1>=document_history_chunk_len(chunks[c]) then 0 else j+1,
       check c>=0 && c<len(chunks) in let chunk=chunks[c] in j>=0 && j<document_history_chunk_len(chunk) && (let event=document_history_chunk_at(chunk,j) in
         event.before_at>=128 && event.after_at>=128 && (len(event.key)==0 || event.key_at>=128))) yield ok
@@ -43,7 +43,7 @@ fn document_reference_encode(borrow state:DocumentState,history_at:i64) -> Docum
   = let n=len(state.records) in let h=document_history_len(state.events) in check n>=0 && h>=0 in
     let named=loop(i=0,names=document_reference_names_empty()) while i<n next(i+1,check i>=0 && i<n in document_reference_name(names,state.records[i].collection)) yield names in
     let chunks=state.events.chunks in let skip=state.events.skip in
-    let named=loop(i=0,c=skip/512,j=skip%512,names=named) while i<h && c>=0 && c<len(chunks) next(i+1,
+    let named=loop(i=0,c=skip/64,j=skip%64,names=named) while i<h && c>=0 && c<len(chunks) next(i+1,
       check c>=0 && c<len(chunks) in if j+1>=document_history_chunk_len(chunks[c]) then c+1 else c,check c>=0 && c<len(chunks) in if j+1>=document_history_chunk_len(chunks[c]) then 0 else j+1,
       check c>=0 && c<len(chunks) in let chunk=chunks[c] in if j<0 || j>=document_history_chunk_len(chunk) then names else check j>=0 && j<document_history_chunk_len(chunk) in document_reference_name(names,document_history_chunk_collection(chunk,j))) yield names in
     let count=vec_len(named.names) in check count>=0 in
@@ -62,7 +62,7 @@ fn document_reference_encode(borrow state:DocumentState,history_at:i64) -> Docum
       check i>=0 && i<n in let row=state.records[i] in let at=records_at+8+32*i in let id=document_reference_lookup(ids,last,last_id,row.collection) in
         byte_write_le(byte_write_le(byte_write_le(byte_write_le(byte_write_le(out,at,id,4),at+4,len(row.key),4),at+8,row.key_at,8),at+16,len(row.document.raw),4),at+24,row.at,8)) yield DocumentReferenceWrite {stats=stats,out=out} in
     let out=byte_write_le(written.out,events_at,h,8) in
-    let events=loop(i=0,c=skip/512,j=skip%512,last="",last_id= -1,out=out) while i<h && c>=0 && c<len(chunks) next(i+1,
+    let events=loop(i=0,c=skip/64,j=skip%64,last="",last_id= -1,out=out) while i<h && c>=0 && c<len(chunks) next(i+1,
       check c>=0 && c<len(chunks) in if j+1>=document_history_chunk_len(chunks[c]) then c+1 else c,check c>=0 && c<len(chunks) in if j+1>=document_history_chunk_len(chunks[c]) then 0 else j+1,
       check c>=0 && c<len(chunks) in let chunk=chunks[c] in if j<0 || j>=document_history_chunk_len(chunk) then last else check j>=0 && j<document_history_chunk_len(chunk) in document_history_chunk_collection(chunk,j),
       check c>=0 && c<len(chunks) in let chunk=chunks[c] in if j<0 || j>=document_history_chunk_len(chunk) then last_id else check j>=0 && j<document_history_chunk_len(chunk) in document_reference_lookup(ids,last,last_id,document_history_chunk_collection(chunk,j)),
