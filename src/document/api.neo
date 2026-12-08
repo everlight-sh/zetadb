@@ -169,9 +169,15 @@ fn document_find_cursor(borrow snapshot:DocumentSnapshot,fingerprint:i64,offset:
   = doc_string(concat("{\"origin\":",json_quote(document_hex(snapshot.origin)),",\"revision\":",int_text(snapshot.state.revision),
       ",\"query\":",int_text(fingerprint),",\"offset\":",int_text(offset),"}"))
 
+; A find result as response bytes. Callers that need a Json value parse `raw`.
+type DocumentFound = {status:i64,raw:Arr u8 _}
+fn document_found_error(status:i64) -> DocumentFound = DocumentFound {status=status,raw="null"}
+fn document_found_json(result:DocResult) -> DocumentFound
+  = DocumentFound {status=result.status,raw=if result.status!=0 || result.value.kind==0 then "null" else result.value.raw}
+
 fn document_find_packed_page(borrow snapshot:DocumentSnapshot,borrow records:Arr DocumentRecord _,borrow rows:Arr i64 _,
-    index:Arr u8 _,examined:i64,offset:i64,limit:i64,fingerprint:i64,options:DocumentOptions) -> DocResult
-  = if len(rows)>options.max_records then doc_error(27) else
+    index:Arr u8 _,examined:i64,offset:i64,limit:i64,fingerprint:i64,options:DocumentOptions) -> DocumentFound
+  = if len(rows)>options.max_records then document_found_error(27) else
     let available=if offset>=len(rows) then 0 else len(rows)-offset in
     let count=if available<limit then available else limit in
     let more=count<available in
@@ -183,16 +189,16 @@ fn document_find_packed_page(borrow snapshot:DocumentSnapshot,borrow records:Arr
     check count>=0 in let size=len(head)+len(tail)+sum(i in 0..count)
       check i+offset>=0 && i+offset<len(rows) in let at=rows[i+offset] in check at>=0 && at<len(records) in
       let record=records[at] in 20+(if i==0 then 0 else 1)+doc_value_quoted_size(record.key,0,len(record.key))+doc_value_text_size(record.document) in
-    if size<0 || size>options.max_memory then doc_error(27) else
-    let output=loop(i=0,at=len(head),bytes=byte_copy(arr(j in 0..size) u8(0),0,head)) while i<count
+    if size<0 || size>options.max_memory then document_found_error(27) else
+    let written=loop(i=0,state=DocValueWrite {bytes=byte_copy(arr(j in 0..size) u8(0),0,head),end=len(head)}) while i<count
       next(i+1,check i+offset>=0 && i+offset<len(rows) in let row=rows[i+offset] in check row>=0 && row<len(records) in
-        at+20+(if i==0 then 0 else 1)+doc_value_quoted_size(records[row].key,0,len(records[row].key))+doc_value_text_size(records[row].document),
-        check i+offset>=0 && i+offset<len(rows) in let row=rows[i+offset] in check row>=0 && row<len(records) in
-        document_find_write_record(bytes,at,records[row],i!=0).bytes) yield byte_copy(bytes,at,tail) in
-    let encoded=json_parse(output) in if encoded.ok then doc_ok(encoded.value) else doc_error(22)
+        let at=state.end in document_find_write_record(state.bytes,at,records[row],i!=0)) yield state in
+    let end=written.end in
+    ; Every part is a checked document, a quoted key or a literal, so the bytes are not parsed again here.
+    if end+len(tail)!=size then document_found_error(22) else DocumentFound {status=0,raw=byte_copy(written.bytes,end,tail)}
 
 fn document_find_packed(borrow snapshot:DocumentSnapshot,collection:Arr u8 _,filter:Json,index:Arr u8 _,
-    offset:i64,limit:i64,fingerprint:i64,options:DocumentOptions) -> DocResult
+    offset:i64,limit:i64,fingerprint:i64,options:DocumentOptions) -> DocumentFound
   = let indexed=len(index)>0 in
     let live=if indexed then DocumentLiveRange {range=DocumentCollectionRange {start=0,count=0,cached=arr(i in 0..0) document_cached_empty()},slots=arr(i in 0..0) 0}
       else document_live_range(snapshot.state,collection) in let range=live.range in
@@ -202,16 +208,40 @@ fn document_find_packed(borrow snapshot:DocumentSnapshot,collection:Arr u8 _,fil
     let ordered=document_find_key_order(selected,records) in
     document_find_packed_page(snapshot,records,ordered,index,count,offset,limit,fingerprint,options)
 
-fn document_find(snapshot:DocumentSnapshot,collection:Arr u8 _,request:Json,options:DocumentOptions) -> DocResult
-  = if !json_get_atom(snapshot.state.catalog,collection).present then doc_error(404) else
+; One equality on a field that leads an index, with no sort, projection or cursor and
+; at most one key in the bucket: the index and the key come from the lookup map.
+; Status -1 sends every other request through the general path.
+fn document_find_direct(borrow snapshot:DocumentSnapshot,collection:Arr u8 _,request:Json,options:DocumentOptions) -> DocumentFound
+  = let miss=DocumentFound {status= -1,raw=""} in
+    if request.kind!=6 || json_get_view(request,"sort").kind!=0 || json_get_view(request,"project").kind!=0 || json_get_view(request,"cursor").kind!=0 then miss else
+    let filter=doc_field(request,"filter") in if filter.kind!=6 || filter.count!=1 then miss else
+    let field=json_object_key_at(filter,0).value in let wanted=json_object_value_at(filter,0).value in
+    let limit=document_integer(request,"limit",100) in
+    if len(field)==0 || str_starts(field,"$") || str_find(field,".").present || limit<1 || limit>10000 ||
+      !(wanted.kind==4 || wanted.kind==3 && json_int(wanted).ok) then miss else
+    let plan=bytesmap_get(snapshot.state.lookup,document_plan_key(collection,field)) in if !plan.present then miss else
+    let index=plan.value in
+    let bucket=bytesmap_get(snapshot.state.lookup,document_bucket_key(collection,index,wanted)) in
+    let raw=if bucket.present then bucket.value else "" in
+    let close=if len(raw)>4 && str_byte(raw,0)==91 && str_byte(raw,1)==34 then json_plain_end(raw,2) else -1 in
+    if bucket.present && (close<2 || close+2!=len(raw) || str_byte(raw,close)!=34) then miss else
+    let at=if !bucket.present then -1 else match document_live_position(snapshot.state,collection,byte_slice(raw,2,close)) {None=> -1,Some(found)=>found} in
+    let matched=if at<0 || at>=len(snapshot.state.records) then false else check at>=0 && at<len(snapshot.state.records) in
+      document_find_match_clause(snapshot.state.records[at].document,document_find_clause(field,wanted)) in
+    let count=if matched then 1 else 0 in check count>=0 in let rows=arr(i in 0..count) at in
+    document_find_packed_page(snapshot,snapshot.state.records,rows,index,if at>=0 then 1 else 0,0,limit,0,options)
+
+fn document_find_bytes(snapshot:DocumentSnapshot,collection:Arr u8 _,request:Json,options:DocumentOptions) -> DocumentFound
+  = let direct=document_find_direct(snapshot,collection,request,options) in if direct.status>=0 then direct else
+    if !json_get_atom(snapshot.state.catalog,collection).present then document_found_error(404) else
     let filter=document_default(request,"filter",doc_object()) in let ordering=document_default(request,"sort",doc_object()) in
     let projection=document_default(request,"project",doc_object()) in let index=document_index_choice(snapshot,collection,filter) in
     let limit=document_integer(request,"limit",100) in let cursor=doc_text(doc_field(request,"cursor")) in
     let fingerprint=document_checksum(concat(collection,filter.raw,ordering.raw,projection.raw)) in
     let token=if len(cursor)==0 then doc_object() else json_parse(cursor).value in let offset=if len(cursor)==0 then 0 else document_integer(token,"offset", -1) in
-    if request.kind!=6 || doc_validate_filter(filter,0)!=0 || ordering.kind!=6 || projection.kind!=6 || limit<1 || limit>10000 || offset<0 then doc_error(22) else
-    if len(cursor)>0 && (!str_equal(doc_text(doc_field(token,"origin")),document_hex(snapshot.origin)) || document_integer(token,"revision", -1)!=snapshot.state.revision || document_integer(token,"query",0)!=fingerprint) then doc_error(409) else
-    if document_bool(request,"requireIndex") && len(index)==0 then doc_error(22) else
+    if request.kind!=6 || doc_validate_filter(filter,0)!=0 || ordering.kind!=6 || projection.kind!=6 || limit<1 || limit>10000 || offset<0 then document_found_error(22) else
+    if len(cursor)>0 && (!str_equal(doc_text(doc_field(token,"origin")),document_hex(snapshot.origin)) || document_integer(token,"revision", -1)!=snapshot.state.revision || document_integer(token,"query",0)!=fingerprint) then document_found_error(409) else
+    if document_bool(request,"requireIndex") && len(index)==0 then document_found_error(22) else
     if ordering.count==0 && projection.count==0 then document_find_packed(snapshot,collection,filter,index,offset,limit,fingerprint,options) else
     let candidates=document_candidates(snapshot,collection,index,filter) in
     let selected=loop(i=0,out=vec_empty::<Json>(),status=0,examined=0) while status==0 && i<len(candidates)
@@ -222,10 +252,10 @@ fn document_find(snapshot:DocumentSnapshot,collection:Arr u8 _,request:Json,opti
         check i>=0 && i<len(candidates) in examined+(if str_equal(candidates[i].collection,collection) then 1 else 0))
       yield doc_set(doc_set(doc_object(),"rows",doc_list(doc_vec(out))),"examined",json_value_int(if status!=0 then 0-status else examined)) in
     let examined=document_integer(selected,"examined",0) in let records=json_array_values(doc_field(selected,"rows")) in
-    if examined<0 then doc_error(0-examined) else if len(records)>options.max_records then doc_error(27) else
+    if examined<0 then document_found_error(0-examined) else if len(records)>options.max_records then document_found_error(27) else
     let sortkeys=json_object_keys(ordering) in let plan=loop(i=0,out=doc_object()) while i<len(sortkeys) next(i+1,check i>=0 && i<len(sortkeys) in
       doc_set(out,concat("document.",sortkeys[i]),doc_field(ordering,sortkeys[i]))) yield doc_set(out,"key",json_value_int(1)) in
-    let sorted=doc_sort(records,plan) in if sorted.status!=0 then doc_error(sorted.status) else
+    let sorted=doc_sort(records,plan) in if sorted.status!=0 then document_found_error(sorted.status) else
     let available=len(sorted.rows)-offset in let count=if available<0 then 0 else if available<limit then available else limit in
     check count>=0 in let rows=arr(i in 0..count) check i+offset>=0 && i+offset<len(sorted.rows) in
       let record=sorted.rows[i+offset] in let projected=doc_project(doc_field(record,"document"),projection) in doc_set(doc_set(doc_object(),"key",doc_field(record,"key")),"document",projected.value) in
@@ -233,9 +263,14 @@ fn document_find(snapshot:DocumentSnapshot,collection:Arr u8 _,request:Json,opti
     let following=doc_set(doc_set(doc_set(doc_set(doc_object(),"origin",doc_string(document_hex(snapshot.origin))),"revision",json_value_int(snapshot.state.revision)),"query",json_value_int(fingerprint)),"offset",json_value_int(offset+count)) in
     let stats=doc_set(doc_set(doc_set(doc_object(),"access",doc_string(if len(index)==0 then "collection-scan" else "index-filter")),"index",doc_string(index)),"examined",json_value_int(examined)) in
     let result=doc_set(doc_set(doc_set(doc_set(doc_set(doc_object(),"records",doc_list(rows)),"hasMore",json_value_bool(more)),"cursor",if more then doc_string(following.raw) else json_value_null()),"revision",json_value_int(snapshot.state.revision)),"plan",stats) in
-    if len(result.raw)>options.max_memory then doc_error(27) else doc_ok(result)
+    if len(result.raw)>options.max_memory then document_found_error(27) else document_found_json(doc_ok(result))
 
 type DocumentSmallSortKey = {value:i64,at:i64,valid:bool}
+fn document_find(snapshot:DocumentSnapshot,collection:Arr u8 _,request:Json,options:DocumentOptions) -> DocResult
+  = let found=document_find_bytes(snapshot,collection,request,options) in
+    if found.status!=0 then doc_error(found.status) else
+    let encoded=json_parse(found.raw) in if encoded.ok then doc_ok(encoded.value) else doc_error(22)
+
 fn document_small_sort_insert(move keys:Arr DocumentSmallSortKey n,index:i64,direction:i64) -> Arr DocumentSmallSortKey n
   = check index>=0 && index<n in let held=keys[index] in
     loop(at=index,out=keys) while at>0 && (check at-1>=0 && at-1<len(out) in if direction==1 then held.value<out[at-1].value else held.value>out[at-1].value)

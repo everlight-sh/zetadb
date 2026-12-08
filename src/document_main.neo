@@ -103,6 +103,13 @@ effect(fs,time,process,unsafe) fn document_cli_command(move state:DocumentCLISta
       let key=json_view_text(json_get_view(command,"key")).value in
       let hint=document_cli_point(state.session.db.snapshot,collection,key,state.hint,timed,started) in
       state with {hint=hint}
+    else if str_equal(op,"find") && document_state_complete(state.session.db.snapshot.state) && !json_get_atom(command,"snapshot").present then
+      ; The find result is already response bytes: print them without building a Json value.
+      let collection=json_view_text(json_get_view(command,"collection")).value in
+      let found=document_find_bytes(state.session.db.snapshot,collection,command,state.session.db.options) in
+      let elapsed=if timed then rt_clock_ns()-started else 0 in
+      let output=document_cli_show(found.status,found.raw,timed,elapsed) in
+      state with {hint=document_cli_no_hint()}
     else
       let limit=if str_equal(op,"watch") then document_integer(command,"limit",1000) else 0 in
       let filter=if limit>4096 then document_default(command,"filter",doc_object()) else json_none().value in

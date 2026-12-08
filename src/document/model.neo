@@ -249,7 +249,20 @@ fn document_lookup_build(borrow records:Arr DocumentRecord _,borrow indexes:Arr 
       if len(fields)==0 then out else check len(fields)>0 in
       let key=document_bucket_key(collection,name,doc_field(doc_field(entry,"tuple"),fields[0])) in let found=bytesmap_get(out,key) in
       let previous=if found.present then json_array_values(json_parse(found.value).value) else arr(j in 0..0) json_value_null() in
-      bytesmap_put(out,key,doc_list(doc_append(previous,doc_field(entry,"key"))).raw)) yield out
+      bytesmap_put(out,key,doc_list(doc_append(previous,doc_field(entry,"key"))).raw)) yield document_lookup_plans(out,catalog)
+; For one equality on `field`, the index a find picks: the first in catalog order led by
+; that field, skipping sparse indexes with more fields. Kept beside the buckets so a
+; lookup does not walk the catalog.
+fn document_plan_key(borrow collection:Arr u8 _,borrow field:Arr u8 _) -> Arr u8 _ = concat("p",json_quote(collection),json_quote(field))
+fn document_lookup_plans(move map:BytesMap,catalog:Json) -> BytesMap
+  = let collections=json_object_keys(catalog) in
+    loop(i=0,out=map) while i<len(collections) next(i+1,check i>=0 && i<len(collections) in
+      let indexes=doc_field(doc_field(catalog,collections[i]),"indexes") in let names=json_object_keys(indexes) in
+      loop(j=0,inner=out) while j<len(names) next(j+1,check j>=0 && j<len(names) in
+        let definition=doc_field(indexes,names[j]) in let fields=json_object_keys(doc_field(definition,"fields")) in
+        if len(fields)==0 || json_bool(doc_field(definition,"sparse")).value && len(fields)!=1 then inner else check len(fields)>0 in
+        let key=document_plan_key(collections[i],fields[0]) in
+        if bytesmap_get(inner,key).present then inner else bytesmap_put(inner,key,names[j])) yield inner) yield out
 
 fn document_index_owners(borrow indexes:Arr Json _,borrow records:Arr DocumentRecord _,borrow positions:DocumentPositions) -> Arr i64 _
   = arr(i in 0..len(indexes)) check i>=0 && i<len(indexes) in
