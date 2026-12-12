@@ -9,20 +9,35 @@ and `zetadb-server`.
 
 Linux binaries use kernel system calls directly: no C runtime, libc, shared
 libraries or ELF interpreter. LLVM is a build tool, and the tests and
-benchmarks are Python scripts. macOS binaries import no functions, but its
-loader still requires a libSystem load command.
+benchmarks are Python scripts. On macOS, Neo 0.2.22 uses
+`dladdr` from libSystem for stack traces. The binary audit allows only this
+import on macOS and requires zero imports on Linux.
 
-## Build and use
+## Install and use
 
-The `./neo` wrapper runs the external [Neo](https://github.com/everlight-sh/neo)
-compiler: `NEO_HOME` if set, otherwise the first usable one of `../neo`,
-`../axon` and `~/.neo` (a release, an install from Neo's `install.sh`, or a
-checkout built with `compiler/bootstrap.sh`). The current sources are built and
-tested with Neo 0.2.16. Neo needs only Clang and a linker; the test and
-benchmark scripts here need Python 3.11+. From this directory:
+Download the [zetaDB 0.1.0 release](https://github.com/everlight-sh/zetadb/releases/tag/v0.1.0)
+for Linux x86-64, Linux ARM64 or macOS ARM64. Verify the archive against
+`SHA256SUMS`, then extract it and enter its directory. Each archive includes
+`build/zetadb` and `build/zetadb-server`. Running them requires no Neo installation.
+
+### Build from source
+
+The release uses [Neo 0.2.22](https://github.com/everlight-sh/neo/releases/tag/v0.2.22),
+Clang and a linker. The tests and benchmarks need Python 3.11 or newer.
+Set `NEO_HOME` to an extracted compiler release to select it explicitly.
+Otherwise, `./neo` prefers the version named in `.neo-version` under
+`~/.neo/versions/`, then tries `../neo`, `../axon` and `~/.neo`.
 
 ```sh
+./neo --version
 sh scripts/build-documents.sh
+```
+
+### Run a command file
+
+From either the extracted release or the source directory after building, run
+
+```sh
 cat > /tmp/commands.json <<'JSON'
 [
   {"op":"create_collection","collection":"orders"},
@@ -139,7 +154,7 @@ held snapshots, uniqueness/rollback, every cut of a sample transaction tail,
 old/new storage interoperability, checksummed malformed binary frames,
 authenticated concurrent HTTP clients, SSE replay, SIGKILL after
 acknowledgement, and Linux syscall fault injection. `tests/documents_freestanding.py`
-runs the database in an empty Linux root. Runtime binary audits reject undefined
+runs the database in an empty Linux root. Linux binary audits reject undefined
 imports, ELF interpreters and shared-library dependencies.
 
 [`bench/common`](bench/common/README.md) runs one document workflow on zetaDB,
@@ -237,15 +252,16 @@ bytes retain their existing names so existing databases remain readable.
 
 ## Containers and historical KV
 
+Extract the Neo 0.2.22 **Linux** archive for the target architecture into
+`../neo-linux` so that `../neo-linux/bin/neoc` exists. From the source directory, run
+
 ```sh
-docker build --build-context neo=../axon -t zetadb .
-docker run --rm -p 8080:8080 -e ZETADB_TOKEN='a-local-development-token' zetadb
+docker build --build-context neo=../neo-linux -t zetadb .
+docker run --rm -p 127.0.0.1:8080:8080 -e ZETADB_TOKEN='a-local-development-token' zetadb
 ```
 
 The release image contains the standalone server and runs as a non-root user.
 Use the `release-cli` target for a command-file CLI image. `test-tools` includes
-the Linux verification tools. The Dockerfile still takes its compiler from a Neo
-checkout older than 0.2.5 as the `neo` build context; it has not been moved to
-the native Neo releases yet. The historical raw KV implementation is retained
+the Linux verification tools. The historical raw KV implementation is retained
 for compatibility; its separate instructions are in
 [docs/legacy-kv.md](docs/legacy-kv.md). Build it explicitly from `src/main.neo`.

@@ -1,7 +1,7 @@
 #!/bin/sh
 # Run the external Neo compiler from the project root. NEO_HOME (or the older
-# AXON_HOME) selects it; otherwise the first usable one of ../neo, ../axon and
-# ~/.neo is used. scripts/toolchain.py applies the same rules.
+# AXON_HOME) selects it. Prefer the installed release in .neo-version,
+# then try sibling toolchains and ~/.neo. Keep scripts/toolchain.py in sync.
 #
 # Accepted: native Neo 0.2.4 or later, as a release (bin/neoc), a checkout
 # built with compiler/bootstrap.sh (.neo-build/bin/neoc) or an install made by
@@ -63,7 +63,8 @@ if [ -n "$NEO_HOME" ]; then
 else
     root=
     reasons=
-    for candidate in "$PROJECT_ROOT/../neo" "$PROJECT_ROOT/../axon" "${HOME:-}/.neo"; do
+    preferred=$(cat "$PROJECT_ROOT/.neo-version")
+    for candidate in "${HOME:-}/.neo/versions/$preferred" "$PROJECT_ROOT/../neo" "$PROJECT_ROOT/../axon" "${HOME:-}/.neo"; do
         found=$(neo_root "$candidate")
         [ -n "$found" ] || continue
         problem=$(neo_problem "$found")

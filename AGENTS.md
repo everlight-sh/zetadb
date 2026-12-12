@@ -5,8 +5,8 @@ checkout is named `zetadb`; keep its identity separate from the language.
 
 - Database implementation: `src/`. Compiler and standard library: external
   Neo (native 0.2.4+ release, install or built checkout, or a Python-era
-  checkout), selected by `NEO_HOME` (auto-detects `../neo`, `../axon`, then
-  `~/.neo`). `AXON_HOME` remains a compatibility fallback.
+  checkout), selected by `NEO_HOME` (prefers the installed `.neo-version`,
+  then tries `../neo`, `../axon` and `~/.neo`). `AXON_HOME` remains a compatibility fallback.
 - Use `sh scripts/build-documents.sh` for `build/zetadb` and
   `build/zetadb-server`; use `python3 tests/integration.py` for all
   correctness suites.

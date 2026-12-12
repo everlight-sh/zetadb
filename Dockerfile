@@ -1,15 +1,16 @@
 # syntax=docker/dockerfile:1
-# docker build --build-context neo=../axon -t zetadb .
+# docker build --build-context neo=../neo-linux -t zetadb .
 FROM ubuntu:24.04 AS build
 RUN apt-get update && apt-get install -y --no-install-recommends python3 clang lld binutils && rm -rf /var/lib/apt/lists/*
-COPY --from=neo /neoc /toolchain/neo/neoc
+COPY --from=neo /bin/neoc /toolchain/neo/bin/neoc
 COPY --from=neo /runtime /toolchain/neo/runtime
 COPY --from=neo /stdlib /toolchain/neo/stdlib
-COPY --from=neo /neo /toolchain/neo/neo
+COPY --from=neo /neo /VERSION /toolchain/neo/
 ENV NEO_HOME=/toolchain/neo
 WORKDIR /project
 COPY neo neo
-COPY neo.toml neo.toml
+COPY neo.toml .neo-version ./
+RUN test "$(./neo --version)" = "Neo $(cat .neo-version)"
 COPY src src
 COPY scripts scripts
 RUN sh scripts/build-documents.sh

@@ -9,12 +9,12 @@ The historical single-owner embedded database, now built with Neo: binary keys/v
 atomic batches, replacement, deletes, ordered cursors, persistent indexes,
 compaction, crash recovery, and numeric aggregation. Linux executables are
 static ELF files without C, libc, a loader or shared-library dependencies.
-macOS requires its system loader/libSystem command but imports no functions.
+On macOS, Neo 0.2.22 uses `dladdr` from libSystem for stack traces.
 Python/LLVM remain build tools.
 
 AxonKV is the historical name; the current document database is zetaDB.
 The compiler and standard library are external Neo build dependencies. The
-`./neo` helper auto-detects `../neo` or `../axon`; set `NEO_HOME` to override it.
+`./neo` helper prefers the installed version in `.neo-version`. Set `NEO_HOME` to override it.
 
 ## Layout
 
@@ -157,6 +157,6 @@ To run the full Linux correctness suite, including an
 empty-root test, use the Docker test target:
 
 ```sh
-docker build --build-context neo=../axon --target test-tools -t zetadb-tests .
+docker build --build-context neo=../neo-linux --target test-tools -t zetadb-tests .
 docker run --rm zetadb-tests
 ```

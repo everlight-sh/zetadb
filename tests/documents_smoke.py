@@ -17,6 +17,7 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT/'scripts'))
 from toolchain import compiler_home
+from binary_audit import audit
 BUILD = Path(os.environ.get('ZETADB_DOCUMENT_BUILD', ROOT / 'build' / 'native-documents'))
 ENV = {**os.environ, 'NEO_THREADS': '1'}
 
@@ -38,10 +39,7 @@ def build(source, name):
             raise AssertionError(report.get('errors', report.get('error')))
         except json.JSONDecodeError:
             raise AssertionError((result.stdout+result.stderr)[-3000:])
-    assert not subprocess.check_output(['nm','-u',str(binary)],text=True).strip()
-    if os.uname().sysname=='Linux':
-        assert 'INTERP' not in subprocess.check_output(['readelf','-l',str(binary)],text=True)
-        assert 'NEEDED' not in subprocess.check_output(['readelf','-d',str(binary)],text=True)
+    audit(binary)
     return binary
 
 

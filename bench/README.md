@@ -7,7 +7,7 @@ accepted. A second runner there measures key reads, scans, index lookups and
 deletes separately.
 
 Run from the zetaDB root on native Linux. `NEO_HOME` selects the Neo compiler
-(otherwise `../neo`, `../axon` or `~/.neo`). The Go driver for the other
+(otherwise the version in `.neo-version`, then `../neo`, `../axon` or `~/.neo`). The Go driver for the other
 engines needs Go 1.25+ and a C compiler for SQLite; `--engines native sqlite`
 needs no database server.
 

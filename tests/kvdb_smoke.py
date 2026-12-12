@@ -18,7 +18,7 @@ import sys
 import tempfile
 import time
 
-from binary_audit import audit
+from binary_audit import audit, check_imports
 ROOT=Path(__file__).resolve().parents[1]
 RUNNER=shlex.split(os.environ.get('NEO_RUNNER',''))
 
@@ -81,7 +81,8 @@ def main():
         root=Path(temp);binary=root/'zetadb-kv';probe=root/'fault-probe'
         for source,target in [('src/main.neo',binary),('src/fault_probe.neo',probe)]:
             result=subprocess.run([str(ROOT/'neo'),'build',source,'--report','-o',str(target)],cwd=ROOT,capture_output=True,text=True,check=True)
-            assert not json.loads(result.stdout)['undefined_symbols'];audit(target)
+            check_imports(json.loads(result.stdout)['undefined_symbols'])
+            audit(target)
         counter=0
         def execute(directory,ops,go=False,preexec=None,check=True):
             nonlocal counter

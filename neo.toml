@@ -1,6 +1,6 @@
 [package]
 name = "zetadb"
-version = "0.1.0-dev.1"
+version = "0.1.0"
 entry = "src/document_main.neo"
 
 [tool.neo]

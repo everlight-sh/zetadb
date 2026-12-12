@@ -49,7 +49,9 @@ def compiler_home(root):
             raise ValueError(f'NEO_HOME: {problem}.')
         return home
     reasons = []
-    for candidate in (root.parent/'neo', root.parent/'axon', Path.home()/'.neo'):
+    preferred = (root/'.neo-version').read_text().strip()
+    for candidate in (Path.home()/'.neo/versions'/preferred, root.parent/'neo',
+                      root.parent/'axon', Path.home()/'.neo'):
         home = neo_root(candidate)
         if home is None:
             continue
