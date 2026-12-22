@@ -5,6 +5,7 @@ import "std:http"
 ; One owning event loop admits concurrent connections. Watches never wait inside
 ; a request handler: partial sends and replay positions are per connection.
 type DocumentClient = { fd:i64,input:Arr u8 _,pending:Arr u8 _,offset:i64,stream:bool,collection:Arr u8 _,filter:Json,project:Json,sequence:i64,ordinal:i64,last:i64,birth:i64,close_after:bool }
+type DocumentClientBatch = {bytes:Arr u8 _,count:i64,full:bool}
 type DocumentClientStep = { session:DocumentSession,client:DocumentClient }
 fn document_client(fd:i64,now:i64) -> DocumentClient
   = DocumentClient { fd=fd,input="",pending="",offset=0,stream=false,collection="",filter=doc_object(),project=doc_object(),sequence=0,ordinal=9223372036854775807,last=now,birth=now,close_after=false }
@@ -33,19 +34,25 @@ fn document_http_framing(request:Arr u8 n) -> DocumentFraming
         let value=int_parse(str_trim(str_slice(line,colon.value+1,len(line)))) in
         if length>=0 || !value.ok || value.value<0 || value.value>1048576 then 22 else 0)
       yield DocumentFraming { status=if status!=0 then status else if length<0 then 22 else if n>boundary.value+4+length then 22 else 0,
-        length=length,complete=length>=0 && n==boundary.value+4+length,body=boundary.value+4 }
+        length=length,complete=status==0 && n==boundary.value+4+length,body=boundary.value+4 }
 fn document_http_response(code:i64,body:Arr u8 _) -> Arr u8 _
   = concat("HTTP/1.1 ",int_text(code)," ",if code==200 then "OK" else "Error","\r\nContent-Type: application/json\r\nContent-Length: ",int_text(len(body)),"\r\nConnection: close\r\n\r\n",body)
 fn document_chunk(bytes:Arr u8 _) -> Arr u8 _
   = let digits=loop(value=len(bytes),out="") while value>0 next(value/16,concat(arr(i in 0..1) json_hex_digit(value%16),out)) yield out in
     concat(if len(digits)==0 then "0" else digits,"\r\n",bytes,"\r\n")
+; Compares every byte whatever the first difference is.
+fn document_secret_equal(borrow a:Arr u8 n,borrow b:Arr u8 m) -> bool
+  = n==m && (loop(i=0,difference=0) while i<n next(i+1,check i>=0 && i<n && i<m in bit_or(difference,bit_xor(i64(a[i]),i64(b[i])))) yield difference)==0
 fn document_sse(event:Arr u8 _,value:Json,sequence:i64,ordinal:i64) -> Arr u8 _
   = concat("id: ",int_text(sequence),":",int_text(ordinal),"\nevent: ",event,"\ndata: ",json_compact(value.raw),"\n\n")
+; Whether a watcher has yet to look at some commit.
+fn document_client_behind(borrow client:DocumentClient,revision:i64) -> bool
+  = client.stream && (client.ordinal!=9223372036854775807 || client.sequence!=revision)
 effect(fs,net,time,process,unsafe) fn document_client_route(session:DocumentSession,client:DocumentClient,token:Arr u8 _,now:i64) -> DocumentClientStep
   = let frame=document_http_framing(client.input) in
     if frame.status!=0 then DocumentClientStep { session=session,client=client with { pending=document_http_response(400,document_response_bytes(doc_error(frame.status))),close_after=true } } else
     if !frame.complete then DocumentClientStep { session=session,client=client } else
-    if !str_equal(document_http_header(client.input,"authorization"),concat("Bearer ",token)) then
+    if !document_secret_equal(document_http_header(client.input,"authorization"),concat("Bearer ",token)) then
       DocumentClientStep { session=session,client=client with { pending=document_http_response(401,document_response_bytes(doc_error(401))),close_after=true } } else
     let path=http_path(client.input) in let command=json_parse(str_slice(client.input,frame.body,len(client.input))) in
     if !str_equal(http_method(client.input),"POST") || !command.ok || command.value.kind!=6 then
@@ -58,7 +65,7 @@ effect(fs,net,time,process,unsafe) fn document_client_route(session:DocumentSess
       let ordinal=if colon.present then int_parse(str_slice(last_id,colon.value+1,len(last_id))).value else document_integer(options,"ordinal",9223372036854775807) in
       let checked=document_watch(document_view(session.db),sequence,ordinal,collection,filter,project,128) in
       if checked.status!=0 then DocumentClientStep { session=session,client=client with { pending=document_http_response(if checked.status==410 then 410 else 400,document_response_bytes(checked)),close_after=true } } else
-      let selected=doc_filter(document_collection_rows(session.db.snapshot.state.records,collection),filter) in
+      let selected=if !initial then doc_rows(arr(i in 0..0) json_value_null()) else doc_filter(document_snapshot_rows(session.db.snapshot,collection),filter) in
       let projected=doc_project_rows(selected.rows,project) in
       if initial && (len(collection)==0 || !json_get_atom(session.db.snapshot.state.catalog,collection).present || projected.status!=0) then
         DocumentClientStep { session=session,client=client with { pending=document_http_response(400,document_response_bytes(doc_error(22))),close_after=true } } else
@@ -78,26 +85,30 @@ effect(net,unsafe) fn document_client_close(client:DocumentClient) -> DocumentCl
   = let closed=if client.fd<0 then 0 else rt_close(client.fd) in client with { fd= -1,pending="",input="" }
 effect(fs,net,time,process,unsafe) fn document_client_tick(session:DocumentSession,client:DocumentClient,token:Arr u8 _,now:i64) -> DocumentClientStep
   = if client.fd<0 then DocumentClientStep { session=session,client=client } else
-    if now-client.last>30000 && len(client.pending)>0 || !client.stream && now-client.birth>30000 then
+    if now-client.last>30000 && len(client.pending)>0 || !client.stream && len(client.pending)==0 && now-client.birth>30000 then
       DocumentClientStep { session=session,client=document_client_close(client) } else
-    let incoming=if client.stream || len(client.pending)>0 then bytes_ok("") else
+    let incoming=if len(client.pending)>0 then bytes_ok("") else
       let buffer=stack_alloc(16384) in let count=rt_read(client.fd,buffer,16384) in
       if count>0 then (check count>=0 in bytes_ok(view(buffer,count))) else if count==0 then bytes_error(32,"closed",0) else
       let code=i64(load_i32(rt_errno(),0)) in if code==rt_again() || code==4 then bytes_ok("") else bytes_error(code,"read failed",0) in
     if !incoming.ok then DocumentClientStep { session=session,client=document_client_close(client) } else
-    let read=client with { input=concat(client.input,incoming.value) } in
+    ; A watcher has nothing more to say; reading only notices that it left.
+    let read=if client.stream then client else client with { input=concat(client.input,incoming.value) } in
     let routed=if read.stream || len(read.pending)>0 || len(incoming.value)==0 then DocumentClientStep { session=session,client=read } else document_client_route(session,read,token,now) in
     let current=routed.client in
-    let watched=if !current.stream || len(current.pending)>0 then current else
+    let caught_up=!document_client_behind(current,routed.session.db.snapshot.state.revision) && now-current.last<=15000 in
+    let watched=if !current.stream || len(current.pending)>0 || caught_up then current else
       let changes=document_watch(document_view(routed.session.db),current.sequence,current.ordinal,current.collection,current.filter,current.project,128) in
       if changes.status!=0 then current with { pending=concat(document_chunk(concat("event: reset\ndata: ",document_response_bytes(changes),"\n\n")),"0\r\n\r\n"),close_after=true } else
       let events=json_array_values(changes.value) in
       if len(events)==0 then current with { sequence=routed.session.db.snapshot.state.revision,ordinal=9223372036854775807,pending=if now-current.last>15000 then document_chunk(": heartbeat\n\n") else "" } else
-      let bytes=loop(i=0,out="") while i<len(events) next(i+1,check i>=0 && i<len(events) in let event=events[i] in
-        concat(out,document_sse("change",event,json_int(doc_field(event,"sequence")).value,json_int(doc_field(event,"ordinal")).value))) yield out in
-      check len(events)>0 in let final=events[len(events)-1] in
-      if len(bytes)>1048576 then current with { pending=concat(document_chunk("event: reset\ndata: {\"status\":27}\n\n"),"0\r\n\r\n"),close_after=true } else
-      current with { pending=document_chunk(bytes),sequence=json_int(doc_field(final,"sequence")).value,ordinal=json_int(doc_field(final,"ordinal")).value } in
+      ; A send holds about 1 MiB, and always at least one event; the rest follow it.
+      let batch=loop(i=0,out=DocumentClientBatch {bytes="",count=0,full=false}) while !out.full && i<len(events) next(i+1,check i>=0 && i<len(events) in let event=events[i] in
+        let text=document_sse("change",event,json_int(doc_field(event,"sequence")).value,json_int(doc_field(event,"ordinal")).value) in
+        if out.count>0 && len(out.bytes)+len(text)>1048576 then out with {full=true} else
+        DocumentClientBatch {bytes=concat(out.bytes,text),count=out.count+1,full=false}) yield out in
+      check batch.count>0 && batch.count<=len(events) in let final=events[batch.count-1] in
+      current with { pending=document_chunk(batch.bytes),sequence=json_int(doc_field(final,"sequence")).value,ordinal=json_int(doc_field(final,"ordinal")).value } in
     if len(watched.pending)==0 then DocumentClientStep { session=routed.session,client=watched } else
     let pending=watched.pending in let count=rt_send(watched.fd,ptr_add(data(pending),watched.offset),len(pending)-watched.offset) in
     if count<0 then let code=i64(load_i32(rt_errno(),0)) in
@@ -105,16 +116,28 @@ effect(fs,net,time,process,unsafe) fn document_client_tick(session:DocumentSessi
     let position=watched.offset+count in
     if position==len(watched.pending) then DocumentClientStep { session=routed.session,client=if watched.close_after then document_client_close(watched) else watched with { pending="",offset=0,last=now } } else
       DocumentClientStep { session=routed.session,client=watched with { offset=position,last=if count>0 then now else watched.last } }
+type DocumentAdmission = {clients:Vec<DocumentClient>,open:bool}
+effect(net,time,unsafe) fn document_admit(move state:DocumentAdmission,fd:i64) -> DocumentAdmission
+  = let accepted=rt_accept_fd(fd) in if accepted<0 then state with {open=false} else
+    if rt_nonblock(accepted)<0 then let closed=rt_close(accepted) in state else
+    state with {clients=vec_push(state.clients,document_client(accepted,monotonic_ms().value))}
+; Sleeps until a socket is ready: a new connection while there is room for it, a
+; request to read, or space for a pending reply or for events a watcher has yet
+; to get. The timeout serves heartbeats and expiry.
+effect(net,unsafe) fn document_server_wait(borrow clients:Vec<DocumentClient>,fd:i64,revision:i64,milliseconds:i64) -> i64
+  = let count=vec_len(clients) in let listening=count<128 in let table=stack_alloc(1040) in
+    let first=store_i32(table,0,i32(if listening then fd else -1)) in let mask=store_i32(table,4,i32(1)) in
+    let filled=loop(i=0,done=noop()) while i<count && i<129 next(i+1,match vec_get(clients,i) {None=>noop(),Some(client)=>
+      let socket=store_i32(table,8*i+8,i32(client.fd)) in store_i32(table,8*i+12,i32(if len(client.pending)>0 then 4 else if document_client_behind(client,revision) then 5 else 1))}) yield done in
+    rt_poll_timeout(table,count+1,milliseconds)
 type DocumentRound = { session:DocumentSession,clients:Vec<DocumentClient> }
 effect(fs,net,time,process,unsafe) fn document_server_round(previous:DocumentRound,fd:i64,token:Arr u8 _) -> DocumentRound
   = let stepped=loop(i=0,round=DocumentRound { session=previous.session,clients=vec_empty::<DocumentClient>() }) while i<vec_len(previous.clients)
       next(i+1,match vec_get(previous.clients,i) { None=>round,Some(client)=>
         let step=document_client_tick(round.session,client,token,monotonic_ms().value) in
         DocumentRound { session=step.session,clients=if step.client.fd<0 then round.clients else vec_push(round.clients,step.client) } }) yield round in
-    let accepted=if vec_len(stepped.clients)>=128 then -1 else rt_accept_fd(fd) in
-    let admitted=if accepted<0 then stepped.clients else let nonblocking=rt_nonblock(accepted) in
-      if nonblocking<0 then let closed=rt_close(accepted) in stepped.clients else vec_push(stepped.clients,document_client(accepted,monotonic_ms().value)) in
-    let waited=rt_wait_ready(fd,1,2) in DocumentRound { session=stepped.session,clients=admitted }
+    let admitted=loop(state=DocumentAdmission {clients=stepped.clients,open=true}) while state.open && vec_len(state.clients)<128 next(document_admit(state,fd)) yield state.clients in
+    let waited=document_server_wait(admitted,fd,stepped.session.db.snapshot.state.revision,1000) in DocumentRound { session=stepped.session,clients=admitted }
 effect(fs,net,time,process,unsafe) fn document_serve(db:DocumentDB,listener:Listener,token:Arr u8 _) -> unit
   = let fd=rt_handle_fd(listener_identity(listener),3) in
     let finished=loop(round=DocumentRound { session=document_session(db),clients=vec_empty::<DocumentClient>() }) while round.session.db.poison==0

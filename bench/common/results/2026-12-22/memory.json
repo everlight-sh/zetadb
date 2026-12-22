@@ -1,0 +1,106 @@
+[
+  {
+    "engine": "native",
+    "rows": 1000,
+    "trial": 0,
+    "client_kib": 5356,
+    "server_kib": 0,
+    "server_idle_kib": 0
+  },
+  {
+    "engine": "native",
+    "rows": 1000,
+    "trial": 1,
+    "client_kib": 5356,
+    "server_kib": 0,
+    "server_idle_kib": 0
+  },
+  {
+    "engine": "native",
+    "rows": 1000,
+    "trial": 2,
+    "client_kib": 5356,
+    "server_kib": 0,
+    "server_idle_kib": 0
+  },
+  {
+    "engine": "sqlite",
+    "rows": 1000,
+    "trial": 0,
+    "client_kib": 16440,
+    "server_kib": 0,
+    "server_idle_kib": 0
+  },
+  {
+    "engine": "sqlite",
+    "rows": 1000,
+    "trial": 1,
+    "client_kib": 16392,
+    "server_kib": 0,
+    "server_idle_kib": 0
+  },
+  {
+    "engine": "sqlite",
+    "rows": 1000,
+    "trial": 2,
+    "client_kib": 16428,
+    "server_kib": 0,
+    "server_idle_kib": 0
+  },
+  {
+    "engine": "native",
+    "rows": 10000,
+    "trial": 0,
+    "client_kib": 14060,
+    "server_kib": 0,
+    "server_idle_kib": 0
+  },
+  {
+    "engine": "native",
+    "rows": 10000,
+    "trial": 1,
+    "client_kib": 14060,
+    "server_kib": 0,
+    "server_idle_kib": 0
+  },
+  {
+    "engine": "native",
+    "rows": 10000,
+    "trial": 2,
+    "client_kib": 14060,
+    "server_kib": 0,
+    "server_idle_kib": 0
+  },
+  {
+    "engine": "sqlite",
+    "rows": 10000,
+    "trial": 0,
+    "client_kib": 22888,
+    "server_kib": 0,
+    "server_idle_kib": 0
+  },
+  {
+    "engine": "sqlite",
+    "rows": 10000,
+    "trial": 1,
+    "client_kib": 24240,
+    "server_kib": 0,
+    "server_idle_kib": 0
+  },
+  {
+    "engine": "sqlite",
+    "rows": 10000,
+    "trial": 2,
+    "client_kib": 24256,
+    "server_kib": 0,
+    "server_idle_kib": 0
+  },
+  {
+    "engine": "go-driver-floor",
+    "rows": 0,
+    "trial": 0,
+    "client_kib": 12588,
+    "server_kib": 0,
+    "server_idle_kib": 0
+  }
+]

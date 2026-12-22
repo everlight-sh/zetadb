@@ -37,8 +37,19 @@ frame is invalid if a name is not a distinct collection of the catalog, an
 insert names a live key, a replacement names a missing key, a key appears twice,
 or the previous revision has index entries.
 
-An indexed delete-only commit whose survivors retain their order uses
-`AXDTB004`. Its body is history floor (u64),
+A commit that only changes documents, but with index entries before or after it
+or with deletes among its changes, uses `AXDTB006`. Its body is that of
+`AXDTB005`, plus operation 3: a delete, with a value length of zero and no value
+bytes. The shared null byte is its image after. The frame holds no index
+entries. Recovery derives them from the changed documents, and a frame whose
+documents break an index rule is invalid. A small commit is therefore small in
+the file however large its indexes are; before `AXDTB006` it repeated every
+entry. Catalog changes still use `AXDTB003`, which writes the entries.
+Recovery applies a run of put frames to one table and brings the read cache,
+index entries and lookup up to date once, at the end of the run. A commit does
+the same for its own changed rows.
+
+A delete-only commit in a database with index entries uses `AXDTB004`. Its body is history floor (u64),
 delete count (u64), one packed null byte, then each deleted identity as two
 u64 lengths followed by collection and key bytes. Order supplies the event
 ordinals. Recovery inherits the catalog, restores change-feed before images
@@ -49,8 +60,8 @@ older snapshots. A bitmap masks removed row positions and filters candidates
 returned by index lookups. Checkpoints and writes that change the row layout
 can reclaim those positions. Memory-limit enforcement can also reclaim
 them before deciding whether a commit fits.
-Current readers accept all three formats. A reader that predates `AXDTB004`
-or `AXDTB005` cannot open a journal containing one of those frames.
+Current readers accept all four formats. A reader that predates `AXDTB004`,
+`AXDTB005` or `AXDTB006` cannot open a journal containing one of those frames.
 
 A full typed snapshot uses `AXDSB003`;
 compact snapshots use `AXDSB004`. Readers also accept the original JSON
@@ -243,15 +254,23 @@ checkpoints write and sync a temporary file, rename it over the old generation,
 then sync the directory. Reference checkpoints append and sync once (above). No
 sync is omitted by either encoding.
 
-An incomplete trailing journal frame is truncated to the last complete frame.
+In version 1, an incomplete trailing journal frame is truncated to the last
+complete frame, unless the file still ends with a finished frame: then a stored
+length is damaged and the file is refused.
+A version 2 commit writes its frame and its marker with one sync, so a power
+loss can keep the marker without all of the frame. Reopening takes such a commit
+back to the marker before it, when a 512-byte sector of the frame is still all
+zeros, or when the marker names an end past a file whose size is a multiple of
+4 KiB, as every size the file grows to or is trimmed to is. Any other damage to
+an acknowledged frame, and any other shorter file, is refused.
 A complete frame with a bad checksum or malformed structure fails recovery.
 An interrupted restore remains protected by an incomplete marker. Old readers
 cannot read new snapshot tags, so rollback requires a retained pre-upgrade backup.
 
 Independent byte encoders and malformed-frame tests are in
 `tests/documents_binary.py`, `tests/documents_packed.py`, and
-`tests/documents_compact.py`. The first checks the exact `AXDTB004` and
-`AXDTB005` bytes, their before images, torn tails and checksummed invalid
+`tests/documents_compact.py`. The first checks the exact `AXDTB004`,
+`AXDTB005` and `AXDTB006` bytes, their before images, torn tails and checksummed invalid
 bodies. `tests/documents_compact.py` checks the complete compact byte layout,
 all table references and model results, mixed-format restart, empty/dropped
 collections, and checksummed malformed bodies.
@@ -263,16 +282,11 @@ torn-root recovery with a compacted twin, and checks damaged frames and values.
 
 ## Current performance status
 
-In the run of 22 November 2026 (`bench/common/results/2026-11-22b/`, Neo
-0.2.15, two shared vCPUs) the whole workflow is 2.3x faster than SQLite at
-10,000 documents and 2.6x at 1,000. zetaDB is less than twice as good as SQLite
-on creating the maintained collection at 1,000 documents (1.88x); replacing 10%
-of the documents (1.87x at 10,000 documents, 1.82x at 1,000); reading the
-maintained collection at 10,000 documents (1.87x); peak memory at 10,000
-documents (1.54x). The file on disk is 1.53 MB against SQLite's 1.51 MB at
-10,000 documents and 0.156 MB against 0.172 MB at 1,000. Most of it is the
-documents: a packed document repeats its field names and an offset table per
-field (about 130 bytes for the benchmark's five-field document).
+The figures of the latest run are in the README and in
+`bench/common/results/2026-12-22/`. The file on disk is as large as SQLite's at
+10,000 documents. Most of it is the documents: a packed document repeats its
+field names and an offset table per field (about 130 bytes for the benchmark's
+five-field document).
 
 ### Checked scalar ingestion
 

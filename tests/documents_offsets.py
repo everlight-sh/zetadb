@@ -21,6 +21,9 @@ def main():
             if rng.randrange(6)==0: ops.append(cmd('delete',key=key))
             else: ops.append(cmd('upsert',key=key,document={'n':rng.randrange(-50,50),'team':rng.randrange(5),'s':'é'*rng.randrange(3)}))
         commands.append(cmd('batch',operations=ops))
+        if turn%60==30: commands.append(cmd('create_index',name='by_team'+str(turn),fields={'team':1}))
+        if turn%3==0: commands.append(cmd('delete',key=str(rng.randrange(90))))
+        if turn%7==0: commands.append(cmd('batch',operations=[cmd('delete',key=str(rng.randrange(90))) for _ in range(4)]))
         if turn%17==0: commands.append(cmd('upsert',key='solo'+str(turn),document={'n':turn,'team':1}))
         if turn%40==39: commands.append(cmd('checkpoint'))
     with tempfile.TemporaryDirectory(prefix='zetadb-offsets-') as temp:

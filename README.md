@@ -9,7 +9,7 @@ and `zetadb-server`.
 
 Linux binaries use kernel system calls directly: no C runtime, libc, shared
 libraries or ELF interpreter. LLVM is a build tool, and the tests and
-benchmarks are Python scripts. On macOS, Neo 0.2.22 uses
+benchmarks are Python scripts. On macOS, Neo 0.2.28 uses
 `dladdr` from libSystem for stack traces. The binary audit allows only this
 import on macOS and requires zero imports on Linux.
 
@@ -22,7 +22,7 @@ for Linux x86-64, Linux ARM64 or macOS ARM64. Verify the archive against
 
 ### Build from source
 
-The release uses [Neo 0.2.22](https://github.com/everlight-sh/neo/releases/tag/v0.2.22),
+The release uses [Neo 0.2.28](https://github.com/everlight-sh/neo/releases/tag/v0.2.28),
 Clang and a linker. The tests and benchmarks need Python 3.11 or newer.
 Set `NEO_HOME` to an extracted compiler release to select it explicitly.
 Otherwise, `./neo` prefers the version named in `.neo-version` under
@@ -113,7 +113,9 @@ New writes use typed binary journal (`AXDTB003`) and compact checkpoint
 (`AXDSB004`) frames. A commit that only inserts and replaces documents in
 collections without index entries writes a smaller put frame (`AXDTB005`),
 which names the image a replaced document had in an earlier frame instead of
-writing it again; a delete-only commit with indexes writes `AXDTB004`. Compact
+writing it again. With index entries, or with deletes as well, the same frame is
+tagged `AXDTB006` and recovery derives the entries from the documents; a
+delete-only commit with indexes writes `AXDTB004`. Compact
 checkpoints use bounded string/document table references to share repeated
 values across current rows and retained history.
 Logical backups retain the independently readable `AXDSB003` envelope. Documents have typed null/bool/integer/number/string/array/object values,
@@ -171,52 +173,70 @@ python3 bench/common/run.py --native "$PWD/build/zetadb" --common build/common-b
   --rows 1000 10000 --rounds 5 --memory-rounds 3 --cpu 1 --out build/benchmarks/NEW-RUN
 ```
 
-Latest run against SQLite: 8 December 2026, Neo 0.2.16, a cloud machine with
+Latest run against SQLite: 22 December 2026, Neo 0.2.28, a cloud machine with
 two shared vCPUs (AMD EPYC Genoa); medians of eleven rounds. In brackets is the
 other engine's figure divided by zetaDB's, so a number above 1 means zetaDB is
 ahead. Raw samples and the environment are in
-[bench/common/results/2026-12-08](bench/common/results/2026-12-08/).
+[bench/common/results/2026-12-22](bench/common/results/2026-12-22/).
 
 | 10,000 documents | zetaDB | SQLite |
 | --- | ---: | ---: |
-| Whole workflow | 42.8 ms | 97.6 (2.3x) |
-| Ingest | 17.8 ms | 39.0 (2.2x) |
-| Group over the source documents | 0.787 ms | 4.74 (6.0x) |
-| Create the maintained collection | 1.85 ms | 5.35 (2.9x) |
-| Replace 10% of the documents | 2.25 ms | 5.87 (2.6x) |
-| Replay the change feed | 7.59 ms | 25.7 (3.4x) |
-| Checkpoint | 0.600 ms | 4.05 (6.8x) |
-| Reopen and read | 2.27 ms | 11.7 (5.1x) |
-| Peak memory | 13.3 MiB | 23.7 (1.78x) |
+| Whole workflow | 42.7 ms | 110 (2.6x) |
+| Ingest | 17.6 ms | 45.4 (2.6x) |
+| Group over the source documents | 0.894 ms | 5.65 (6.3x) |
+| Create the maintained collection | 1.73 ms | 5.53 (3.2x) |
+| Replace 10% of the documents | 2.36 ms | 6.30 (2.7x) |
+| Replay the change feed | 8.14 ms | 27.3 (3.4x) |
+| Checkpoint | 0.636 ms | 4.13 (6.5x) |
+| Reopen and read | 2.35 ms | 11.7 (5.0x) |
+| Peak memory | 13.7 MiB | 23.7 (1.72x) |
 | Disk | 1.53 MB | 1.51 (0.98x) |
 
-At 1,000 documents the whole workflow is 2.3x faster than SQLite.
+At 1,000 documents the whole workflow is 2.4x faster than SQLite.
 
 The operation runner on the same machine and build, also medians of eleven
 rounds:
 
 | 10,000 documents | zetaDB | SQLite |
 | --- | ---: | ---: |
-| 1,000 key reads, hits | 0.379 ms | 6.10 (16.1x) |
-| 1,000 key reads, misses | 0.0686 ms | 5.17 (75x) |
-| Read every document | 2.57 ms | 7.99 (3.1x) |
-| Eight filtered scans | 3.27 ms | 27.7 (8.5x) |
-| 1,000 index lookups, hits | 2.09 ms | 7.63 (3.7x) |
-| 1,000 index lookups, misses | 1.01 ms | 5.64 (5.6x) |
-| Delete 10% of the documents | 1.29 ms | 5.93 (4.6x) |
+| 1,000 key reads, hits | 0.370 ms | 6.06 (16.4x) |
+| 1,000 key reads, misses | 0.0722 ms | 5.15 (71x) |
+| Read every document | 2.56 ms | 8.21 (3.2x) |
+| Eight filtered scans | 3.35 ms | 26.4 (7.9x) |
+| 1,000 index lookups, hits | 2.05 ms | 7.52 (3.7x) |
+| 1,000 index lookups, misses | 0.907 ms | 5.62 (6.2x) |
+| Delete 10% of the documents | 1.39 ms | 6.13 (4.4x) |
 
 Key reads are timed as one interval over typed lookups in both engines; the
 other rows are timed per command.
 
-zetaDB is less than twice as good as SQLite on these rows:
+`bench/common/small_commits.py` times one small durable commit at a time, and
+reopening afterwards:
 
-- peak memory at 10,000 documents: 1.78x;
-- disk: 0.98x at 10,000 documents (SQLite's file is smaller), 1.11x at 1,000
-  documents.
+| 10,000 documents, one change per commit | zetaDB | SQLite |
+| --- | ---: | ---: |
+| Insert, no index | 0.27 ms | 0.34 (1.23x) |
+| Replace, no index | 0.24 ms | 0.34 (1.43x) |
+| Delete, no index | 0.13 ms | 0.37 (3.0x) |
+| Insert, one index | 0.41 ms | 0.39 (0.96x) |
+| Replace, one index | 0.44 ms | 0.40 (0.92x) |
+| Delete, one index | 0.16 ms | 0.15 (0.93x) |
+| Insert, a maintained total | 0.35 ms | 0.41 (1.15x) |
+| Replace, a maintained total | 0.34 ms | 0.39 (1.14x) |
+| Delete, a maintained total | 0.66 ms | 0.36 (0.55x) |
+| Reopen after 300 such commits, no index | 23.2 ms | 0.5 (0.02x) |
+| Reopen after 300 such commits, one index | 58.3 ms | 0.5 (0.01x) |
+| Reopen after 300 such commits, a maintained total | 24.5 ms | 0.5 (0.02x) |
 
-At 1,000 documents creating the maintained collection is 2.1x faster than
-SQLite and replacing 10% of the documents 2.2x; about a third of each of those
-small commits is its one disk sync.
+zetaDB is less than twice as good as SQLite on these rows of the workflow:
+
+- peak memory at 10,000 documents: 1.72x;
+- disk at 10,000 documents: 0.98x;
+- disk at 1,000 documents: 1.11x.
+
+It is also behind or close to SQLite when one row changes per commit: most of
+such a commit is its disk sync, and part of the rest still grows with the
+database. Reopening reads the whole database, where SQLite opens a file.
 
 PostgreSQL and MongoDB were last measured on 22 November 2026 with Neo 0.2.15,
 on a machine of the same kind; the four engines of that run are in
@@ -252,7 +272,7 @@ bytes retain their existing names so existing databases remain readable.
 
 ## Containers and historical KV
 
-Extract the Neo 0.2.22 **Linux** archive for the target architecture into
+Extract the Neo 0.2.28 **Linux** archive for the target architecture into
 `../neo-linux` so that `../neo-linux/bin/neoc` exists. From the source directory, run
 
 ```sh

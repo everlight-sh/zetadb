@@ -9,7 +9,7 @@ The historical single-owner embedded database, now built with Neo: binary keys/v
 atomic batches, replacement, deletes, ordered cursors, persistent indexes,
 compaction, crash recovery, and numeric aggregation. Linux executables are
 static ELF files without C, libc, a loader or shared-library dependencies.
-On macOS, Neo 0.2.22 uses `dladdr` from libSystem for stack traces.
+On macOS, Neo 0.2.28 uses `dladdr` from libSystem for stack traces.
 Python/LLVM remain build tools.
 
 AxonKV is the historical name; the current document database is zetaDB.

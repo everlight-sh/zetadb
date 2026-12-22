@@ -1,5 +1,6 @@
 import "std:json"
 import "std:vec"
+import "packed.neo"
 
 ; Database JSON semantics live here, outside the compiler and raw KV engine.
 type DocResult = { status:i64, value:Json }
@@ -44,10 +45,14 @@ fn doc_compare(a:Json,b:Json) -> i64
       else if !x.ok && y.ok then 0-doc_compare(b,a)
       else if xf<yf then -1 else if xf>yf then 1 else 0
     else if a.kind==4 then doc_compare_bytes(doc_text(a),doc_text(b))
-    else doc_compare_bytes(json_compact(a.raw),json_compact(b.raw))
+    else doc_compare_bytes(json_compact(doc_plain(a).raw),json_compact(doc_plain(b).raw))
 fn doc_equal(a:Json,b:Json) -> bool = doc_compare(a,b)==0
+; The spelling a stored value has: a client may escape any character of a string,
+; and equal strings must have equal bytes where bytes are compared.
+fn doc_plain(value:Json) -> Json
+  = if value.kind<4 || !str_find(value.raw,"\\").present then value else doc_value_json(doc_value_pack(value))
 fn doc_scalar_identity(value:Json) -> Arr u8 _
-  = if value.kind<=1 then "null" else if value.kind!=3 then json_compact(value.raw) else
+  = if value.kind<=1 then "null" else if value.kind!=3 then json_compact(doc_plain(value).raw) else
     let integer=json_int(value) in if integer.ok then int_text(integer.value) else let number=json_float(value).value in
     if number>= -9223372036854775808.0 && number<9223372036854775808.0 then
       let rounded=i64(number) in if number==f64(rounded) then int_text(rounded) else json_value_float(number).value.raw
@@ -72,6 +77,7 @@ fn doc_checked_mul(a:i64,b:i64) -> DocResult
   = if a==0 || b==0 then doc_ok(json_value_int(0)) else
     if (a== -9223372036854775808 && b== -1) || (b== -9223372036854775808 && a== -1) then doc_error(34) else
     let product=wrapping_mul(a,b) in if product/b!=a then doc_error(34) else doc_ok(json_value_int(product))
+type DocConcat = {status:i64,text:Arr u8 _}
 fn doc_expression(row:Json,expression:Json,depth:i64) -> DocResult
   = if depth>32 then doc_error(27) else
     if expression.kind==4 && str_starts(doc_text(expression),"$") then
@@ -87,10 +93,11 @@ fn doc_expression(row:Json,expression:Json,depth:i64) -> DocResult
     else if argument.kind!=5 then doc_error(22) else
       let args=json_array_values(argument) in
       if str_equal(op,"$concat") then
-        let result=loop(i=0,out="",status=0) while status==0 && i<len(args)
-          next(i+1,check i>=0 && i<len(args) in let v=doc_expression(row,args[i],depth+1) in concat(out,doc_text(v.value)),
-            check i>=0 && i<len(args) in let v=doc_expression(row,args[i],depth+1) in if v.status!=0 then v.status else if v.value.kind!=4 then 22 else 0)
-          yield DocResult { status=status,value=doc_string(out) } in result
+        let result=loop(i=0,out=DocConcat {status=0,text=""}) while out.status==0 && i<len(args)
+          next(i+1,check i>=0 && i<len(args) in let v=doc_expression(row,args[i],depth+1) in
+            if v.status!=0 then out with {status=v.status} else if v.value.kind!=4 then out with {status=22} else
+            DocConcat {status=0,text=concat(out.text,doc_text(v.value))}) yield out in
+        DocResult { status=result.status,value=doc_string(result.text) }
       else if len(args)!=2 then doc_error(22) else
         let left=doc_expression(row,check len(args)==2 in args[0],depth+1) in
         let right=doc_expression(row,check len(args)==2 in args[1],depth+1) in
@@ -164,7 +171,12 @@ fn doc_validate_filter(filter:Json,depth:i64) -> i64
           else if str_equal(op,"$prefix") then if arg.kind==4 then 0 else 22
           else if str_equal(op,"$in") then if arg.kind==5 then doc_validate(arg,0) else 22 else 22) yield code) yield status
 fn doc_match_field(value:Json,wanted:Json) -> DocResult
-  = if value.kind==5 then let values=json_array_values(value) in
+  = ; An array exists whatever it holds; the other operators look at its elements.
+    let exists=if value.kind==5 && wanted.kind==6 then doc_field(wanted,"$exists") else json_none().value in
+    if exists.kind!=0 then
+      let present=doc_predicate(value,"$exists",exists) in
+      if present.status!=0 || !json_bool(present.value).value || wanted.count==1 then present else doc_match_field(value,doc_remove(wanted,"$exists")) else
+    if value.kind==5 then let values=json_array_values(value) in
       loop(i=0,result=doc_ok(json_value_bool(false))) while result.status==0 && !json_bool(result.value).value && i<len(values)
         next(i+1,check i>=0 && i<len(values) in doc_match_field(values[i],wanted)) yield result
     else if wanted.kind!=6 then doc_predicate(value,"$eq",wanted) else

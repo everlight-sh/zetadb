@@ -1,0 +1,13 @@
+                                rows   load ms  insert us replace us  delete us  reopen ms
+zetadb-new plain                1000       1.9        175        176        147        4.9
+sqlite plain                    1000       3.6        426        385        410        0.5
+zetadb-new indexed              1000       5.2        209        214        151        8.7
+sqlite indexed                  1000       4.9        434        424        388        0.4
+zetadb-new maintained           1000       2.2        232        225        257        5.6
+sqlite maintained               1000       4.4        389        375        384        0.4
+zetadb-new plain               10000      17.6        272        238        126       23.2
+sqlite plain                   10000      32.7        335        341        373        0.5
+zetadb-new indexed             10000      54.0        409        436        160       58.3
+sqlite indexed                 10000      37.8        391        402        149        0.5
+zetadb-new maintained          10000      20.8        353        340        658       24.5
+sqlite maintained              10000      42.6        406        389        360        0.5

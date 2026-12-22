@@ -135,6 +135,14 @@ effect(unsafe) fn kv_apply_frame(state: ptr, start: i64, count: i64) -> unit
       next(at + 8 + i64(load_i32(base,at)) + (if load_i32(base,at + 4) < i32(0) then 0 else i64(load_i32(base,at + 4))),
            let updated = kv_apply(state,at) in seen + 1) yield seen in noop()
 
+; A store that still ends with a whole frame was not cut short: a size that runs
+; past its end is damage, and the frames after it must not be dropped.
+effect(unsafe) fn kv_tail_finished(base: ptr, at: i64, length: i64) -> bool
+  = if length - at < 48 || load_i64(base,length - 8) != 3544386015341008961 then false else
+    let whole = load_i64(base,length - 16) in
+    if whole < 48 || whole > length - at then false else
+      load_i64(base,length - whole) == 3544386019788085313 && (length - whole == at || load_i64(base,length - whole + 8) + 48 == whole)
+
 effect(fs,unsafe) fn kv_recover(state: ptr, length: i64) -> i64
   = let base = load_ptr(state,24) in
     loop(at = 4096, status = 0, tail = false) while status == 0 && !tail && at < length
@@ -146,7 +154,7 @@ effect(fs,unsafe) fn kv_recover(state: ptr, length: i64) -> i64
            if at + 32 > length then 0 else
              let size = load_i64(base,at + 8) in let count = load_i64(base,at + 16) in
              if size < 0 || size > 67108864 || count < 0 || count > 1000000 then 84 else
-             if at + size + 48 > length then 0 else
+             if at + size + 48 > length then (if kv_tail_finished(base,at,length) then 84 else 0) else
              if load_i64(base,at) != 3544386019788085313 || load_i64(base,at + size + 40) != 3544386015341008961 ||
                 load_i64(base,at + size + 32) != size + 48 then 84 else
              if kv_hash_extend(kv_hash(ptr_add(base,at),24),ptr_add(base,at + 32),size) != load_i64(base,at + 24) ||

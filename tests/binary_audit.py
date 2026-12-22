@@ -4,7 +4,7 @@ import subprocess
 
 
 def check_imports(symbols):
-    # Neo 0.2.22 uses libSystem's dladdr for macOS stack traces.
+    # Neo 0.2.28 uses libSystem's dladdr for macOS stack traces.
     allowed = {'_dladdr'} if platform.system() == 'Darwin' else set()
     assert not set(symbols) - allowed, symbols
 

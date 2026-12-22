@@ -17,26 +17,57 @@ effect(fs,unsafe) fn document_close_handles(borrow db:DocumentDB) -> i64
     let data=rt_handle_drop(db.fd,1) in let directory=rt_handle_drop(db.directory,1) in let lock=rt_handle_drop(db.lock,1) in status
 effect(fs,unsafe) fn document_close(move db:DocumentDB) -> i64
   = document_close_handles(db)
-type DocumentRoot = {status:i64,end:i64,revision:i64,generation:i64,degraded:bool}
+; unwritten: the newer root names an end past the end of the file, and the file
+; still has a size it grew to earlier, so the growth of that commit never reached
+; the disk. Any other size means the file was cut, which is refused.
+type DocumentRoot = {status:i64,end:i64,revision:i64,generation:i64,degraded:bool,unwritten:bool}
 fn document_root_encode(end:i64,revision:i64,generation:i64) -> Arr u8 _
   = let prefix=concat("AXDRT001",document_le64(end),document_le64(revision),document_le64(generation)) in concat(prefix,document_le64(document_checksum(prefix)))
 fn document_root_decode(borrow bytes:Arr u8 n,capacity:i64) -> DocumentRoot
-  = if n!=40 then DocumentRoot {status=84,end=0,revision=0,generation=0,degraded=true} else
+  = if n!=40 then DocumentRoot {status=84,end=0,revision=0,generation=0,degraded=true,unwritten=false} else
     let end=bytes_le64(bytes,8) in let revision=bytes_le64(bytes,16) in let generation=bytes_le64(bytes,24) in
-    let valid=str_equal(byte_slice(bytes,0,8),"AXDRT001") && end>=128 && end<=capacity && revision>=0 && generation>=0 && generation==revision && document_checksum(byte_slice(bytes,0,32))==bytes_le64(bytes,32) in
-    DocumentRoot {status=if valid then 0 else 84,end=end,revision=revision,generation=generation,degraded=false}
+    let intact=str_equal(byte_slice(bytes,0,8),"AXDRT001") && end>=128 && revision>=0 && generation>=0 && generation==revision && document_checksum(byte_slice(bytes,0,32))==bytes_le64(bytes,32) in
+    DocumentRoot {status=if intact && end<=capacity then 0 else 84,end=end,revision=revision,generation=generation,degraded=false,unwritten=intact && end>capacity}
 effect(fs,unsafe) fn document_root_read(fd:i64,capacity:i64) -> DocumentRoot
   = let positioned=rt_seek(fd,40) in let bytes=document_read_bytes(fd,80) in
-    if positioned<0 || !bytes.ok || len(bytes.value)!=80 then DocumentRoot {status=84,end=0,revision=0,generation=0,degraded=true} else
+    if positioned<0 || !bytes.ok || len(bytes.value)!=80 then DocumentRoot {status=84,end=0,revision=0,generation=0,degraded=true,unwritten=false} else
     let first=document_root_decode(byte_slice(bytes.value,0,40),capacity) in let second=document_root_decode(byte_slice(bytes.value,40,80),capacity) in
     ; A reference checkpoint republishes the same generation with a longer end.
     let chosen=if first.status==0 && (second.status!=0 || first.generation>second.generation || first.generation==second.generation && first.end>=second.end) then first else second in
-    chosen with {degraded=first.status!=0 || second.status!=0}
+    let ahead=if first.unwritten then first else second in
+    let grown=ahead.unwritten && capacity%4096==0 && chosen.status==0 && (ahead.generation==chosen.generation || ahead.generation==chosen.generation+1) in
+    chosen with {degraded=(first.status!=0 || second.status!=0) && !grown,unwritten=grown}
+; The root the newer one replaced: one commit back, or the same revision before
+; a checkpoint.
+effect(fs,unsafe) fn document_root_previous(fd:i64,capacity:i64,borrow newest:DocumentRoot) -> DocumentRoot
+  = let none=DocumentRoot {status=84,end=0,revision=0,generation=0,degraded=false,unwritten=false} in
+    let positioned=rt_seek(fd,40) in let bytes=document_read_bytes(fd,80) in
+    if positioned<0 || !bytes.ok || len(bytes.value)!=80 then none else
+    let first=document_root_decode(byte_slice(bytes.value,0,40),capacity) in let second=document_root_decode(byte_slice(bytes.value,40,80),capacity) in
+    let older=if first.end==newest.end && first.generation==newest.generation then second else first in
+    if older.status==0 && older.end<newest.end && (older.generation==newest.generation || older.generation+1==newest.generation) then older else none
+; A commit writes its frame and its root with one sync, and a power loss can keep
+; the root without all of the frame. The file was zeros there, so a sector that
+; is still all zeros shows a frame that was never written; a frame starts and
+; ends with text. Damage to a stored frame leaves no such sector.
+fn document_sector_missing(borrow bytes:Arr u8 n,start:i64) -> bool
+  = loop(at=0,missing=false) while !missing && at<n next(
+      at+512-(start+at)%512,
+      let stop=at+512-(start+at)%512 in let end=if stop<n then stop else n in
+      loop(i=at,zero=true) while zero && i<end next(i+1,check i>=0 && i<n in bytes[i]==u8(0)) yield zero) yield missing
+effect(fs,unsafe) fn document_frame_missing(fd:i64,start:i64,end:i64) -> bool
+  = let positioned=rt_seek(fd,start) in let bytes=document_read_bytes(fd,end-start) in
+    positioned>=0 && bytes.ok && len(bytes.value)==end-start && document_sector_missing(bytes.value,start)
+; Takes back a commit that never finished: zeros after the last whole frame, and
+; both roots naming it.
+effect(fs,unsafe) fn document_unwritten_clear(fd:i64,from:i64,to:i64) -> bool
+  = let size=if to-from<268435456 then to-from else 268435456 in
+    size<=0 || (check size>=0 in rt_seek(fd,from)>=0 && file_write(fd,arr(i in 0..size) u8(0)).ok)
 effect(fs,unsafe) fn document_storage_current(borrow db:DocumentDB) -> bool
   = let size=rt_file_size(document_fd(db)) in
     if !db.reserved then size==db.end else if size!=db.capacity then false else
     let root=document_root_read(document_fd(db),size) in
-    root.status==0 && !root.degraded && root.end==db.end && root.revision==db.snapshot.state.revision && root.generation==db.generation
+    root.status==0 && !root.degraded && !root.unwritten && root.end==db.end && root.revision==db.snapshot.state.revision && root.generation==db.generation
 ; The file grows a chunk at a time and its new capacity is written, not left
 ; sparse. A later commit that fits in it overwrites blocks the file already
 ; has, so its sync has no new blocks to map: on ext4 that is a third of the
@@ -82,9 +113,12 @@ fn document_dirty_changes(borrow before:Arr DocumentRecord n,borrow after:Arr Do
           let prior=if at>=n then doc_value_null() else check at>=0 && at<n in
             check str_equal(record.collection,before[at].collection) && str_equal(record.key,before[at].key) in before[at].document in
           if prior.kind!=1 && str_equal(prior.raw,record.document.raw) then out else
-          vec_push(out,document_event_packed(record.collection,record.key,prior,record.document,sequence,vec_len(out)))}) yield out in
+          vec_push(out,document_event_packed(record.collection,record.key,prior,record.document,sequence,vec_len(out)) with {before_at=if at<n then (check at>=0 && at<n in before[at].at) else -1})}) yield out in
     loop(i=n,out=replaced) while i<m next(i+1,check i>=0 && i<m in let record=after[i] in
       vec_push(out,document_event_packed(record.collection,record.key,doc_value_null(),record.document,sequence,vec_len(out)))) yield document_events_vector(out)
+fn document_events_deleted(borrow puts:Arr DocumentEvent k,borrow before:DocumentState,borrow gone:BitSet,sequence:i64) -> Arr DocumentEvent _
+  = let deletes=document_deleted_events(before,gone,sequence) in let d=len(deletes) in
+    arr(i in 0..k+d) if i<k then check i>=0 && i<k in puts[i] else check i-k>=0 && i-k<d in deletes[i-k] with {ordinal=i}
 fn document_catalog_events(before:Json,after:Json,events:Arr DocumentEvent _,sequence:i64) -> Arr DocumentEvent _
   = let names=json_object_keys(after) in let created=loop(i=0,out=events) while i<len(names) next(i+1,check i>=0 && i<len(names) in
       if json_get_atom(before,names[i]).present then out else
@@ -105,7 +139,7 @@ fn document_replay_event(move state:DocumentBulk,event:DocumentEvent) -> Documen
     let record=document_record_packed(collection,text,value) with {key_at=event.key_at,at=event.after_at} in let target=if at<0 then document_rows_len(state.rows) else at in
     let rows=if at<0 then document_rows_push(state.rows,record) else document_rows_set(state.rows,at,record) in
     let positions=if at<0 then document_positions_put_vector(state.positions,rows,collection,text,target) else state.positions in
-    DocumentBulk {status=0,catalog=state.catalog,pending=state.pending,prefix_preserved=false,dirty=state.dirty,base_count=state.base_count,rows=rows,
+    DocumentBulk {status=0,catalog=state.catalog,pending=state.pending,prefix_preserved=false,dirty=if at<0 || at>=state.base_count then state.dirty else bitset_insert(state.dirty,at),base_count=state.base_count,rows=rows,
       positions=positions}
 fn document_replay_records(borrow previous:Arr DocumentRecord _,borrow events:Arr DocumentEvent _) -> Arr DocumentRecord _
   = let initial=loop(i=0,out=document_rows_empty()) while i<len(previous) next(i+1,check i>=0 && i<len(previous) in document_rows_push(out,previous[i])) yield out in
@@ -124,7 +158,6 @@ fn document_history(borrow before:Arr DocumentEvent n,borrow after:Arr DocumentE
 ; matching document_history above, which remains the array reference model.
 fn document_history_extend(borrow before:DocumentHistory,borrow delta:Arr DocumentEvent _,floor:i64) -> DocumentHistory
   = document_history_append(document_history_trim(before,floor),delta)
-type DocumentCommitHistory = {delta:Arr DocumentEvent _,stable_deletes:bool}
 type DocumentHistoryBuild = {events:Arr DocumentEvent _,first:i64,end:i64}
 fn document_history_push(move state:DocumentHistoryBuild,collection:Arr u8 _,key:Arr u8 _,before:DocValue,after:DocValue,sequence:i64) -> DocumentHistoryBuild
   = document_history_push_at(state,collection,key,before,after,sequence, -1)
@@ -137,35 +170,9 @@ fn document_history_catalog_push(move state:DocumentHistoryBuild,collection:Arr 
   = let at=state.end in check at>=0 && at<len(state.events) in
     state with {events=set(state.events,at,document_event(collection,"",json_value_null(),json_value_null(),sequence,at-state.first) with {operation=operation}),end=at+1}
 
-fn document_delete_survivor(borrow before:DocumentRecord,borrow after:Arr DocumentRecord _,index:i64) -> bool
-  = if index<0 || index>=len(after) then false else check index>=0 && index<len(after) in
-    let row=after[index] in
-    str_equal(before.collection,row.collection) && str_equal(before.key,row.key) && str_equal(before.document.raw,row.document.raw)
-
-; A stable subsequence proves both the delete events and the preservation of
-; surviving index-entry order. Abandon the probe as soon as too many rows
-; would need to be deleted, so mixed batches still take the general diff.
-fn document_delete_events(borrow before:Arr DocumentRecord _,borrow after:Arr DocumentRecord _,sequence:i64) -> Option<Arr DocumentEvent _>
-  = let count=len(before)-len(after) in
-    if count<=0 then None::<Arr DocumentEvent _>() else
-    loop(i=0,j=0,out=vec_with_capacity::<DocumentEvent>(count)) while i<len(before) && vec_len(out)<=count
-      next(i+1,check i>=0 && i<len(before) in if document_delete_survivor(before[i],after,j) then j+1 else j,
-        check i>=0 && i<len(before) in let row=before[i] in
-        if document_delete_survivor(row,after,j) then out else
-        vec_push(out,document_event_packed(row.collection,row.key,row.document,doc_value_null(),sequence,vec_len(out)) with {before_at=row.at})) yield
-      if j!=len(after) || vec_len(out)!=count then None::<Arr DocumentEvent _>() else
-      let events=document_events_vector(out) in check count-1>=0 && count-1<len(events) in
-      Some::<Arr DocumentEvent _>(set(events,count-1,events[count-1] with {end=true}))
-
-fn document_commit_history(borrow before:DocumentState,borrow tx:DocumentTx,following:DocumentPositions,sequence:i64,floor:i64) -> DocumentCommitHistory
+fn document_commit_history(borrow before:DocumentState,borrow tx:DocumentTx,following:DocumentPositions,sequence:i64) -> Arr DocumentEvent _
   = if !tx.prefix_preserved then
-      let deletes=if str_equal(before.catalog.raw,tx.catalog.raw) then document_delete_events(before.records,tx.records,sequence)
-        else None::<Arr DocumentEvent _>() in
-      match deletes {
-        Some(delta)=>DocumentCommitHistory {delta=delta,stable_deletes=true},
-        None=>let delta=document_catalog_events(before.catalog,tx.catalog,document_changes(before.records,tx.records,before.read.positions,following,sequence),sequence) in
-          DocumentCommitHistory {delta=delta,stable_deletes=false}
-      } else
+      document_catalog_events(before.catalog,tx.catalog,document_changes(before.records,tx.records,before.read.positions,following,sequence),sequence) else
     let n=len(before.records) in let m=len(tx.records) in check m>=n in
     let changed=loop(position=bitset_next(tx.dirty,0),count=0) while option_is_some::<i64>(position)
       next(match position {None=>None::<i64>(),Some(at)=>bitset_next(tx.dirty,at+1)},
@@ -187,7 +194,7 @@ fn document_commit_history(borrow before:DocumentState,borrow tx:DocumentTx,foll
     let removed=loop(i=0,out=added) while i<len(previous) next(i+1,check i>=0 && i<len(previous) in if json_get_atom(tx.catalog,previous[i]).present then out else document_history_catalog_push(out,previous[i],5,sequence)) yield out in
     check removed.end==kept+count in let events=removed.events in
     let delta=if count==0 then events else check count-1>=0 && count-1<len(events) in set(events,count-1,events[count-1] with {end=true}) in
-    DocumentCommitHistory {delta=delta,stable_deletes=false}
+    delta
 
 ; With a preserved prefix only dirty rows can differ from the base and later
 ; rows are appended, so the cached estimate is adjusted by those rows alone.
@@ -200,7 +207,7 @@ fn document_commit_record_bytes(borrow before:DocumentState,borrow tx:DocumentTx
           delta+document_record_bytes(tx.records[at])-document_record_bytes(before.records[at])}) yield delta in
     before.record_bytes+changed+(sum(i in n..m) check i>=0 && i<m in document_record_bytes(tx.records[i]))
 ; Absolute offsets of each event's key and value bytes inside a journal body
-; (AXDTB003), or inside a put frame (AXDTB005), where the image before an
+; (AXDTB003), or inside a put frame, where the image before an
 ; insert is the frame's null byte and a replacement keeps the offset the
 ; commit took from the record. One loop for both, so the array is moved once
 ; and updated in place.
@@ -209,7 +216,7 @@ fn document_event_offsets_at(move delta:Arr DocumentEvent n,first:i64,base:i64,p
       check k>=0 && k<len(out) in at+(if put then document_put_event_size(out[k]) else document_binary_event_size(out[k])),
       check k>=0 && k<len(out) in let event=out[k] in
         if put then let key_at=base+at+8 in
-          set(out,k,event with {key_at=key_at,before_at=if event.operation==1 then base+16 else event.before_at,after_at=key_at+len(event.key)})
+          set(out,k,event with {key_at=key_at,before_at=if event.operation==1 then base+16 else event.before_at,after_at=if event.operation==3 then base+16 else key_at+len(event.key)})
         else let key_at=base+at+64+len(event.collection) in
           set(out,k,event with {key_at=key_at,before_at=key_at+len(event.key),after_at=key_at+len(event.key)+len(event.before.raw)})) yield out
 fn document_delete_event_offsets(move events:Arr DocumentEvent n,base:i64) -> Arr DocumentEvent _
@@ -273,6 +280,11 @@ fn document_apply_binary(previous:DocumentState,payload:DocumentBinary,sequence:
     let valid=loop(i=0,ok=true) while ok && !snapshot && i<len(payload.events) next(i+1,check i>=0 && i<len(payload.events) in
       payload.events[i].sequence==sequence && payload.events[i].ordinal==i && payload.events[i].end==(i==len(payload.events)-1)) yield ok in
     if !valid then DocumentRecovery {status=84,state=previous,end=0} else
+    let removed=if snapshot || len(payload.events)==0 || len(payload.indexes)!=0 || len(previous.indexes)!=0 || !str_equal(payload.catalog.raw,previous.catalog.raw) ||
+        (loop(i=0,puts=false) while !puts && i<len(payload.events) next(i+1,check i>=0 && i<len(payload.events) in payload.events[i].operation!=3) yield puts)
+      then bitset_empty() else document_delete_positions(previous,payload.events) in
+    if bitset_len(removed)>0 && bitset_len(removed)==len(payload.events) then
+      DocumentRecovery {status=0,end=0,state=document_deleted_state(previous,removed,payload.events,sequence,payload.floor)} else
     let records=if snapshot then payload.records else document_replay_records(document_live_records(previous),payload.events) in
     let events=if snapshot then document_history_from(payload.events) else document_history_extend(previous.events,payload.events,payload.floor) in
     let read=document_read_cache(records) in if document_positions_len(read.positions)!=len(records) then DocumentRecovery {status=84,state=previous,end=0} else
@@ -288,15 +300,47 @@ fn document_apply_delete_binary(borrow before:DocumentState,borrow payload:Docum
     let events=payload.events in let deleted=document_delete_positions(previous,events) in
     if bitset_len(deleted)!=len(events) then invalid else
     DocumentRecovery {status=0,end=0,state=document_deleted_state(previous,deleted,events,sequence,payload.floor)}
-; A put frame is replayed like a general frame once the previous revision has
-; supplied its catalog and the images before its replacements. Each insert
-; adds one row, so a key inserted twice leaves fewer rows than counted.
-fn document_apply_put_binary(borrow before:DocumentState,borrow payload:DocumentBinary,sequence:i64) -> DocumentRecovery
-  = let invalid=DocumentRecovery {status=84,state=before,end=0} in
-    if payload.status!=0 || len(before.indexes)!=0 then invalid else
-    let inserts=sum(i in 0..len(payload.events)) check i>=0 && i<len(payload.events) in if payload.events[i].operation==1 then 1 else 0 in
-    let applied=document_apply_binary(before,payload,sequence,false) in
-    if applied.status==0 && len(applied.state.records)!=len(before.records)-bitset_len(before.deleted)+inserts then invalid else applied
+; Put frames in a row are applied to one growing table, and what the state
+; derives from its rows is brought up to date once, after the last of them. A
+; frame names a key once: a key inserted twice leaves fewer rows than counted.
+type DocumentPutFrame = {valid:bool,magic:Arr u8 _,sequence:i64,body:Arr u8 _}
+type DocumentPutReplay = {status:i64,sequence:i64,floor:i64,events:DocumentHistory,gone:i64,bulk:DocumentBulk}
+fn document_put_replay_step(move replay:DocumentPutReplay,borrow frame:DocumentPutFrame,base:i64) -> DocumentPutReplay
+  = let sequence=frame.sequence in
+    let payload=document_binary_put_decode(frame.body,replay.bulk.catalog,replay.bulk.rows,replay.bulk.positions,sequence,base,str_equal(frame.magic,"AXDTB006")) in
+    if payload.status!=0 || payload.floor<replay.floor then replay with {status=84} else
+    let floor=payload.floor in let events=payload.events in
+    let inserts=sum(i in 0..len(events)) check i>=0 && i<len(events) in if events[i].operation==1 then 1 else 0 in
+    let deletes=sum(i in 0..len(events)) check i>=0 && i<len(events) in if events[i].operation==3 then 1 else 0 in
+    let expected=document_rows_len(replay.bulk.rows)+inserts in let live=document_positions_len(replay.bulk.positions)+inserts-deletes in
+    let history=document_history_extend(replay.events,events,floor) in let gone=replay.gone+deletes in
+    let bulk=loop(i=0,state=replay.bulk) while i<len(events) next(i+1,check i>=0 && i<len(events) in document_replay_event(state,events[i])) yield state in
+    let status=if document_rows_len(bulk.rows)!=expected || document_positions_len(bulk.positions)!=live then 84 else 0 in
+    DocumentPutReplay {status=status,sequence=sequence,floor=floor,events=history,gone=gone,bulk=bulk}
+; Rows a frame deleted are null documents in the table until the run is over.
+private fn document_replay_gone(borrow rows:DocumentRows) -> BitSet
+  = loop(i=0,out=bitset_empty()) while i<document_rows_len(rows) next(i+1,if document_rows_document(rows,i).kind==1 then bitset_insert(out,i) else out) yield out
+private fn document_replay_moved(borrow dirty:BitSet,borrow gone:BitSet,borrow remap:Arr i64 n) -> BitSet
+  = loop(position=bitset_next(dirty,0),out=bitset_empty()) while option_is_some::<i64>(position)
+      next(match position {None=>None::<i64>(),Some(at)=>bitset_next(dirty,at+1)},
+        match position {None=>out,Some(at)=>if bitset_has(gone,at) || at<0 || at>=n then out else check at>=0 && at<n in bitset_insert(out,remap[at])}) yield out
+private fn document_bits_below(borrow bits:BitSet,limit:i64) -> BitSet
+  = loop(position=bitset_next(bits,0),out=bitset_empty()) while option_is_some::<i64>(position)
+      next(match position {None=>None::<i64>(),Some(at)=>if at>=limit then None::<i64>() else bitset_next(bits,at+1)},
+        match position {None=>out,Some(at)=>if at>=limit then out else bitset_insert(out,at)}) yield out
+fn document_put_replay_done(borrow before:DocumentState,move replay:DocumentPutReplay,indexed:bool) -> DocumentRecovery
+  = if replay.status!=0 then DocumentRecovery {status=84,state=before,end=0} else
+    let every=document_rows_records(replay.bulk.rows) in
+    let gone=if replay.gone==0 then bitset_empty() else document_replay_gone(replay.bulk.rows) in
+    let some=bitset_len(gone)>0 in let records=if some then document_records_without(every,gone) else every in
+    let base=if some then document_state_dense(before with {deleted=document_bits_below(gone,len(before.records))}) else before in
+    let dirty=if some then document_replay_moved(replay.bulk.dirty,gone,document_delete_remap(len(every),gone)) else replay.bulk.dirty in
+    let positions=if some then document_primary_positions(records) else replay.bulk.positions in
+    let read=document_read_cache_append(base.read,records,positions,len(base.records)) in
+    let derived=document_derive_changed(base,records,read,dirty) in
+    if derived.status!=0 || !indexed && len(derived.indexes)!=0 then DocumentRecovery {status=84,state=before,end=0} else
+    DocumentRecovery {status=0,end=0,state=before with {revision=replay.sequence,records=records,deleted=bitset_empty(),indexes=derived.indexes,index_bytes=derived.index_bytes,
+      index_owners=derived.owners,events=replay.events,floor=replay.floor,lookup=derived.lookup,read=derived.read,record_bytes=document_records_bytes(records)}}
 type DocumentRead = { at:i64,status:i64,done:bool }
 effect(fs,unsafe) fn document_read_step(fd:i64,buffer:ptr,size:i64,at:i64) -> DocumentRead
   = let count=rt_read(fd,ptr_add(buffer,at),size-at) in
@@ -309,6 +353,40 @@ effect(fs,unsafe) fn document_read_bytes(fd:i64,size:i64) -> BytesResult
     let result=loop(step=DocumentRead {at=0,status=0,done=false}) while step.status==0 && !step.done && step.at<size
       next(document_read_step(fd,data(buffer),size,step.at)) yield step in
     if result.status!=0 then bytes_error(result.status,"document read failed",result.at) else bytes_ok(byte_slice(buffer,0,result.at))
+; A file that still ends with a finished frame was not cut short: the length that
+; runs past its end is damaged, and later commits must not be dropped.
+effect(fs,unsafe) fn document_tail_finished(fd:i64,size:i64,from:i64) -> bool
+  = if size-from<48 then false else
+    let positioned=rt_seek(fd,size-16) in let footer=document_read_bytes(fd,16) in
+    if positioned<0 || !footer.ok || len(footer.value)!=16 || !str_equal(byte_slice(footer.value,8,16),"AXDONE01") then false else
+    let whole=bytes_le64(footer.value,0) in if whole<48 || whole>size-from then false else
+    let positioned=rt_seek(fd,size-whole) in let header=document_read_bytes(fd,16) in
+    if positioned<0 || !header.ok || len(header.value)!=16 then false else
+    str_starts(header.value,"AXD") && (size-whole==from || bytes_le64(header.value,8)==whole-48)
+fn document_put_magic(borrow magic:Arr u8 _) -> bool = str_equal(magic,"AXDTB005") || str_equal(magic,"AXDTB006")
+; free: no index is defined, so AXDTB005 and AXDTB006 may follow each other.
+; The put frame at a place, or valid=false for anything else, which the caller
+; reads again and judges.
+effect(fs,unsafe) fn document_put_frame_read(fd:i64,at:i64,size:i64,borrow magic:Arr u8 _,free:bool,sequence:i64,options:DocumentOptions) -> DocumentPutFrame
+  = let none=DocumentPutFrame {valid=false,magic="",sequence=0,body=""} in
+    if at<0 || size-at<48 then none else
+    let positioned=rt_seek(fd,at) in let header=document_read_bytes(fd,32) in
+    if positioned<0 || !header.ok || len(header.value)!=32 || !document_put_magic(byte_slice(header.value,0,8)) || !free && !bytes_match_at(header.value,0,magic) || bytes_le64(header.value,16)!=sequence then none else
+    let length=bytes_le64(header.value,8) in if length<0 || length>options.max_transaction || length>size-at-48 then none else
+    let body=document_read_bytes(fd,length) in let footer=document_read_bytes(fd,16) in
+    if !body.ok || !footer.ok || len(body.value)!=length || len(footer.value)!=16 || bytes_le64(footer.value,0)!=length+48 ||
+      !str_equal(byte_slice(footer.value,8,16),"AXDONE01") || document_frame_hash(byte_slice(header.value,0,24),body.value)!=bytes_le64(header.value,24) then none else
+    DocumentPutFrame {valid=true,magic=byte_slice(header.value,0,8),sequence=sequence,body=body.value}
+effect(fs,unsafe) fn document_recover_puts(fd:i64,size:i64,options:DocumentOptions,borrow state:DocumentState,first:DocumentPutFrame,at:i64) -> DocumentRecovery
+  = let before=document_state_dense(state) in let magic=first.magic in let indexed=str_equal(magic,"AXDTB006") in let free=!document_index_defined(before.catalog) in
+    if !indexed && len(before.indexes)!=0 then DocumentRecovery {status=84,state=before,end=0} else
+    let bulk=DocumentBulk {status=0,catalog=before.catalog,pending=vec_empty::<DocChange>(),prefix_preserved=false,dirty=bitset_empty(),base_count=len(before.records),
+      rows=document_rows_from(before.records,len(before.records)/8+8),positions=before.read.positions} in
+    loop(at=at,frame=first,replay=DocumentPutReplay {status=0,sequence=before.revision,floor=before.floor,events=before.events,gone=0,bulk=bulk})
+      while frame.valid && replay.status==0 next(at+len(frame.body)+48,
+        document_put_frame_read(fd,at+len(frame.body)+48,size,magic,free,frame.sequence+1,options),
+        document_put_replay_step(replay,frame,at+32))
+      yield document_put_replay_done(before,replay,indexed) with {end=at}
 effect(fs,unsafe) fn document_recover_from(fd:i64,size:i64,start:i64,options:DocumentOptions,repair:bool,initial:DocumentRecovery) -> DocumentRecovery
   = loop(result=initial) while result.status==0 && result.end<size
       next(if size-result.end<32 then if !repair then DocumentRecovery {status=84,state=result.state,end=result.end} else let truncated=rt_truncate(fd,result.end) in
@@ -316,7 +394,7 @@ effect(fs,unsafe) fn document_recover_from(fd:i64,size:i64,start:i64,options:Doc
         let positioned=rt_seek(fd,result.end) in let header=document_read_bytes(fd,32) in
         if positioned<0 || !header.ok || len(header.value)!=32 then DocumentRecovery { status=5,state=result.state,end=size } else
         let length=bytes_le64(header.value,8) in let sequence=bytes_le64(header.value,16) in
-        let magic=str_slice(header.value,0,8) in let compact=str_equal(magic,"AXDSB004") in let delete_delta=str_equal(magic,"AXDTB004") in let put_delta=str_equal(magic,"AXDTB005") in let word_hash=delete_delta || put_delta || compact || str_equal(magic,"AXDTB003") || str_equal(magic,"AXDSB003") in let packed=word_hash || str_equal(magic,"AXDTB002") || str_equal(magic,"AXDSB002") in let binary=packed || str_equal(magic,"AXDTB001") || str_equal(magic,"AXDSB001") in
+        let magic=str_slice(header.value,0,8) in let compact=str_equal(magic,"AXDSB004") in let delete_delta=str_equal(magic,"AXDTB004") in let put_delta=document_put_magic(magic) in let word_hash=delete_delta || put_delta || compact || str_equal(magic,"AXDTB003") || str_equal(magic,"AXDSB003") in let packed=word_hash || str_equal(magic,"AXDTB002") || str_equal(magic,"AXDSB002") in let binary=packed || str_equal(magic,"AXDTB001") || str_equal(magic,"AXDSB001") in
         let checkpoint=(str_equal(magic,"AXDSNP01") || str_equal(magic,"AXDSB001") || str_equal(magic,"AXDSB002") || str_equal(magic,"AXDSB003") || compact) && result.end==start in
         ; A reference checkpoint repeats state already established by earlier
         ; frames; sequential replay only verifies and skips it.
@@ -324,7 +402,7 @@ effect(fs,unsafe) fn document_recover_from(fd:i64,size:i64,start:i64,options:Doc
         if (!str_equal(magic,"AXDTX001") && !str_equal(magic,"AXDTB001") && !str_equal(magic,"AXDTB002") && !str_equal(magic,"AXDTB003") && !delete_delta && !put_delta && !checkpoint && !reference) || length<0 || length>options.max_transaction ||
           (!checkpoint && !reference && sequence!=result.state.revision+1) || (reference && sequence!=result.state.revision) || sequence<0 then
           DocumentRecovery { status=84,state=result.state,end=size } else
-        if length>size-result.end-48 then if !repair then DocumentRecovery {status=84,state=result.state,end=result.end} else let truncated=rt_truncate(fd,result.end) in
+        if length>size-result.end-48 then if !repair || document_tail_finished(fd,size,result.end) then DocumentRecovery {status=84,state=result.state,end=size} else let truncated=rt_truncate(fd,result.end) in
           DocumentRecovery { status=if truncated<0 then 5 else 0,state=result.state,end=size } else
         let body=document_read_bytes(fd,length) in let footer=document_read_bytes(fd,16) in
         let parsed=json_parse(if binary || reference then "null" else body.value) in
@@ -334,7 +412,7 @@ effect(fs,unsafe) fn document_recover_from(fd:i64,size:i64,start:i64,options:Doc
         if reference then DocumentRecovery {status=0,state=result.state,end=result.end+length+48} else
         let dump=parsed.value in
         let applied=if delete_delta then document_apply_delete_binary(result.state,document_binary_delete_decode(body.value,result.state,sequence,result.end+32),sequence)
-          else if put_delta then document_apply_put_binary(result.state,document_binary_put_decode(body.value,result.state,sequence,result.end+32),sequence)
+          else if put_delta then document_recover_puts(fd,size,options,result.state,DocumentPutFrame {valid=true,magic=magic,sequence=sequence,body=body.value},result.end)
           else if binary then document_apply_binary(result.state,(if compact then document_compact_decode(body.value,sequence,options,result.end+32) else document_binary_decode(body.value,sequence,options,checkpoint,packed,result.end+32)),sequence,checkpoint) else if !checkpoint then document_apply_payload(result.state,dump,sequence) else
           if doc_field(dump,"catalog").kind!=6 || doc_field(dump,"records").kind!=5 || doc_field(dump,"indexes").kind!=5 || doc_field(dump,"events").kind!=5 then DocumentRecovery { status=84,state=result.state,end=0 } else
           let records=document_records_parse(json_array_values(doc_field(dump,"records"))) in let indexes=json_array_values(doc_field(dump,"indexes")) in let read=document_read_cache(records) in
@@ -344,7 +422,7 @@ effect(fs,unsafe) fn document_recover_from(fd:i64,size:i64,start:i64,options:Doc
         let resident=document_state_size(recovered) in let optional=if resident>options.max_memory then document_state_optional_bytes(recovered) else 0 in
         let state=if optional==0 then recovered else document_state_drop_caches(recovered) in
         if resident-optional>options.max_memory || document_live_count(state)>options.max_records then DocumentRecovery { status=27,state=result.state,end=size }
-        else DocumentRecovery { status=applied.status,state=state,end=result.end+length+48 }) yield result
+        else DocumentRecovery { status=applied.status,state=state,end=if put_delta then applied.end else result.end+length+48 }) yield result
 effect(fs,unsafe) fn document_recover_range(fd:i64,size:i64,start:i64,options:DocumentOptions,repair:bool) -> DocumentRecovery
   = document_recover_from(fd,size,start,options,repair,DocumentRecovery {status=0,state=document_empty(),end=start})
 effect(fs,unsafe) fn document_recover(fd:i64,size:i64,options:DocumentOptions) -> DocumentRecovery
@@ -440,10 +518,11 @@ effect(fs,unsafe) fn document_recover_reserved_lazy(fd:i64,roots:DocumentRoot,op
     let frames=if head.status!=0 then DocumentFrames {status=84,at=0,starts=vec_empty::<i64>()} else document_frame_starts(fd,frame,4096) in
     if head.status!=0 || frames.status!=0 then document_recover_reserved(fd,roots,options) else
     let count=len(head.names) in check count>=0 in
-    let derived=arr(i in 0..count) doc_field(doc_field(head.catalog,head.names[i]),"source").kind!=1 in
+    let known=arr(i in 0..count) json_get_atom(head.catalog,head.names[i]).present in
+    let derived=arr(i in 0..count) check i>=0 && i<len(known) in known[i] && doc_field(doc_field(head.catalog,head.names[i]),"source").kind!=1 in
     let rows=loop(i=0,state=DocumentLazyRows {status=0,rows=vec_empty::<DocumentRecord>(),frame=DocumentLoadedFrame {start= -1,bytes=""}}) while state.status==0 && i<head.records next(i+1,
       let at=head.records_at+32*i in let id=bytes_le32(body,at) in
-      if id<0 || id>=count then state with {status=84} else check id>=0 && id<count && id<len(derived) in if !derived[id] then state else
+      if id<0 || id>=count then state with {status=84} else check id>=0 && id<count && id<len(derived) && id<len(known) in if !known[id] then state with {status=84} else if !derived[id] then state else
       let key_size=bytes_le32(body,at+4) in let key_at=bytes_le64(body,at+8) in let value_size=bytes_le32(body,at+16) in let value_at=bytes_le64(body,at+24) in
       let low=if key_at<value_at then key_at else value_at in let high=if key_at+key_size>value_at+value_size then key_at+key_size else value_at+value_size in
       let loaded=if state.frame.start>=0 && low>=state.frame.start && high<=state.frame.start+len(state.frame.bytes) then state.frame else document_load_frame(fd,frames.starts,frame,low,high-low) in
@@ -491,12 +570,18 @@ effect(fs,process,unsafe) fn document_open_mode(path:Arr u8 _,options:DocumentOp
     let version=if header.ok && len(header.value)==40 then bytes_le64(header.value,8) else 0 in
     let valid=header.ok && len(header.value)==40 && str_equal(str_slice(header.value,0,8),"AXDOC001") && (version==1 || version==2) && document_checksum(str_slice(header.value,0,32))==bytes_le64(header.value,32) in
     let capacity=if length==0 then document_initial_capacity() else length in
-    let roots=if valid && version==2 then document_root_read(fd,capacity) else DocumentRoot {status=0,end=capacity,revision= -1,generation=0,degraded=false} in
+    let roots=if valid && version==2 then document_root_read(fd,capacity) else DocumentRoot {status=0,end=capacity,revision= -1,generation=0,degraded=false,unwritten=false} in
     let prefix=if fd<0 || directory<0 || !entropy.ok || !initialized || !valid || roots.status!=0 then DocumentRecovery { status=if locked<0 then 16 else 84,state=empty,end=0 }
       else if version==2 then (if lazy then document_recover_reserved_lazy(fd,roots,options) else document_recover_reserved(fd,roots,options)) else document_recover_range(fd,roots.end,40,options,true) in
+    let previous=if version==2 && roots.status==0 && prefix.status==84 && !roots.unwritten then document_root_previous(fd,capacity,roots) else roots with {status=84} in
+    let missing=previous.status==0 && document_frame_missing(fd,previous.end,roots.end) in
+    let cleared=if missing then roots.end else capacity in
+    let roots=if missing then previous with {unwritten=true} else roots in
+    let prefix=if missing then document_recover_reserved(fd,roots,options) else prefix in
     let trusted=if prefix.status==0 && version==2 && (prefix.end!=roots.end || prefix.state.revision!=roots.revision) then prefix with {status=84} else prefix in
     let recovered=if trusted.status==0 && version==2 && roots.degraded then document_reserved_salvage(fd,capacity,options,trusted) else trusted in
-    let repaired=if recovered.status!=0 || version!=2 || !roots.degraded then true else
+    let repaired=if recovered.status!=0 || version!=2 || !roots.degraded && !roots.unwritten then true else
+      if roots.unwritten && !document_unwritten_clear(fd,recovered.end,cleared) then false else
       let root=document_root_encode(recovered.end,recovered.state.revision,recovered.state.revision) in let positioned=rt_seek(fd,40) in
       let written=file_write(fd,concat(root,root)) in positioned>=0 && written.ok && rt_sync_data(fd)>=0 in
     let status=if recovered.status!=0 then recovered.status else if !repaired then 5 else 0 in
@@ -515,13 +600,27 @@ fn document_deleted_events(borrow state:DocumentState,borrow deleted:BitSet,sequ
           let row=state.records[at] in set(events,i,document_event_packed(row.collection,row.key,row.document,doc_value_null(),sequence,i)
             with {before_at=row.at,end=i==count-1})}) yield events
 
+; With index entries a delete is written as its keys alone (AXDTB004), else as
+; the deletes of a put frame. Either way the rows are only marked.
 effect(fs,unsafe) fn document_commit_delete_frame(move db:DocumentDB,borrow before:DocumentState,borrow deleted:BitSet,
     move events:Arr DocumentEvent _,sequence:i64,floor:i64) -> DocumentDB
-  = let serialized=document_binary_delete_encode(floor,events) in
-    let placed=document_delete_event_offsets(events,db.end+32) in
+  ; An AXDTB004 frame has no entries, and the others are written when there are
+  ; none: "[]".
+  = let keyed=len(before.indexes)>0 in let index_bytes=2 in
+    let names=if !keyed && document_put_events_fit(events) then document_put_names(events) else arr(i in 0..0) "" in let put=len(names)>0 in
+    let first=if put then document_put_head_size(names) else document_binary_event_start(len(before.catalog.raw),index_bytes) in
+    let length=if keyed then 17+(sum(i in 0..len(events)) check i>=0 && i<len(events) in document_binary_delete_size(events[i]))
+      else first+(sum(i in 0..len(events)) check i>=0 && i<len(events) in if put then document_put_event_size(events[i]) else document_binary_event_size(events[i])) in
+    let streamed=!keyed && length>document_journal_chunk_size() in
+    let keys=if keyed then document_binary_delete_encode(floor,events) else "" in
+    let placed=if keyed then document_delete_event_offsets(events,db.end+32) else document_event_offsets_at(events,first,db.end+32,put) in
     let next_state=document_deleted_state(before,deleted,placed,sequence,floor) in
-    let frame=DocumentCommitFrame {bytes=serialized,length=len(serialized),index_bytes=0,magic="AXDTB004",names=arr(i in 0..0) ""} in
+    let serialized=if keyed then keys else if streamed then "" else if put then document_binary_put_encode(floor,names,placed) else document_binary_encode(next_state,placed,false) in
+    let frame=DocumentCommitFrame {bytes=serialized,length=length,index_bytes=index_bytes,magic=if keyed then "AXDTB004" else if put then "AXDTB006" else "AXDTB003",names=names} in
+    if streamed then document_publish_commit(db,next_state with {events=document_history_trim(before.events,floor)},frame,sequence,placed) else
     document_publish_commit(db,next_state,frame,sequence,arr(i in 0..0) document_event_packed("","",doc_value_null(),doc_value_null(),0,0))
+fn document_put_events_fit(borrow events:Arr DocumentEvent n) -> bool
+  = n>0 && (loop(i=0,ok=true) while ok && i<n next(i+1,check i>=0 && i<n in document_put_event_fits(events[i])) yield ok)
 
 effect(fs,unsafe) fn document_commit_deletes(move db:DocumentDB,borrow deleted:BitSet) -> DocumentDB
   = if document_fd(db)<0 then db with {status=9} else if db.poison!=0 then db with {status=db.poison} else
@@ -531,44 +630,113 @@ effect(fs,unsafe) fn document_commit_deletes(move db:DocumentDB,borrow deleted:B
     let sequence=before.revision+1 in let floor=if sequence>db.options.history then sequence-db.options.history else 0 in
     document_commit_delete_frame(db,before,deleted,document_deleted_events(before,deleted,sequence),sequence,floor)
 
+; Replay updates rows where they are and appends new ones. A transaction that
+; removed a row and wrote it again has it at the end instead: put such rows back,
+; so that a reopened database has the same order as the running one.
+type DocumentOrderWalk = {next_at:i64,fresh:bool,ordered:bool}
+private fn document_order_step(borrow before:DocumentState,borrow row:DocumentRecord,walk:DocumentOrderWalk) -> DocumentOrderWalk
+  = let p=walk.next_at in let n=len(before.records) in
+    let same=p<n && (check p>=0 && p<n in str_equal(before.records[p].key,row.key) && str_equal(before.records[p].collection,row.collection)) in
+    let at=if same then p else match document_positions_get(before.read.positions,before.records,row.collection,row.key) {Some(v)=>v,None=> -1} in
+    if at<0 then walk with {fresh=true} else DocumentOrderWalk {next_at=at+1,fresh=false,ordered=!walk.fresh && at>=p}
+fn document_commit_order(borrow before:DocumentState,move tx:DocumentTx) -> DocumentTx
+  = let n=len(before.records) in let m=len(tx.records) in
+    if tx.prefix_preserved || n==0 then tx else
+    let walk=loop(i=0,walk=DocumentOrderWalk {next_at=0,fresh=false,ordered=true}) while walk.ordered && i<m
+      next(i+1,check i>=0 && i<m in document_order_step(before,tx.records[i],walk)) yield walk in
+    if walk.ordered then tx else
+    let following=document_primary_positions(tx.records) in
+    let kept=loop(i=0,out=vec_with_capacity::<i64>(m)) while i<n next(i+1,check i>=0 && i<n in
+      match document_positions_get(following,tx.records,before.records[i].collection,before.records[i].key) {Some(at)=>vec_push(out,at),None=>out}) yield out in
+    let order=loop(i=0,out=kept) while i<m next(i+1,check i>=0 && i<m in
+      match document_positions_get(before.read.positions,before.records,tx.records[i].collection,tx.records[i].key) {Some(at)=>out,None=>vec_push(out,i)}) yield out in
+    check vec_len(order)==m in
+    let records=arr(i in 0..m) let at=match vec_get(order,i) {Some(v)=>v,None=>0} in check at>=0 && at<m in tx.records[at] in
+    document_tx_reordered(tx,records)
+
+; Rows a delete only marked are dropped once, before a transaction reads the
+; state and its commit compares against it.
+fn document_settled(move db:DocumentDB) -> DocumentDB
+  = if bitset_len(db.snapshot.state.deleted)==0 then db else
+    db with {snapshot=document_snapshot(db.origin,document_state_dense(db.snapshot.state))}
+; What a commit that also deleted rows changed, read off both tables in one
+; walk: the rows that stay keep their order and new rows follow them.
+type DocumentDiff = {valid:bool,puts:i64,deleted:BitSet,dirty:BitSet,events:Arr DocumentEvent _}
+private fn document_same_row(borrow before:Arr DocumentRecord n,borrow after:Arr DocumentRecord m,i:i64,j:i64) -> bool
+  = i>=0 && i<n && j>=0 && j<m && (check i>=0 && i<n && j>=0 && j<m in str_equal(before[i].key,after[j].key) && str_equal(before[i].collection,after[j].collection))
+private fn document_same_document(borrow before:Arr DocumentRecord n,borrow after:Arr DocumentRecord m,i:i64,j:i64) -> bool
+  = i>=0 && i<n && j>=0 && j<m && (check i>=0 && i<n && j>=0 && j<m in before[i].document.kind!=1 && str_equal(before[i].document.raw,after[j].document.raw))
+private fn document_diff_step(move walk:DocumentDiffWalk,borrow before:Arr DocumentRecord n,borrow after:Arr DocumentRecord m,i:i64,sequence:i64) -> DocumentDiffWalk
+  = let j=walk.kept in
+    if !document_same_row(before,after,i,j) then walk with {deleted=bitset_insert(walk.deleted,i)} else
+    if document_same_document(before,after,i,j) then walk with {kept=j+1} else
+    if i<0 || i>=n || j<0 || j>=m then walk else check i>=0 && i<n && j>=0 && j<m in let record=after[j] in
+    let event=document_event_packed(record.collection,record.key,before[i].document,record.document,sequence,vec_len(walk.events)) with {before_at=before[i].at} in
+    walk with {kept=j+1,dirty=bitset_insert(walk.dirty,j),events=vec_push(walk.events,event)}
+fn document_commit_diff(borrow before:Arr DocumentRecord n,borrow after:Arr DocumentRecord m,sequence:i64) -> DocumentDiff
+  = let walked=loop(i=0,walk=DocumentDiffWalk {kept=0,deleted=bitset_empty(),dirty=bitset_empty(),events=vec_empty::<DocumentEvent>()}) while i<n
+      next(i+1,document_diff_step(walk,before,after,i,sequence)) yield walk in
+    let added=loop(j=walked.kept,out=walked.events) while j<m next(j+1,check j>=0 && j<m in let record=after[j] in
+      vec_push(out,document_event_packed(record.collection,record.key,doc_value_null(),record.document,sequence,vec_len(out)))) yield out in
+    let puts=vec_len(added) in
+    let every=loop(position=bitset_next(walked.deleted,0),out=added) while option_is_some::<i64>(position)
+      next(match position {None=>None::<i64>(),Some(at)=>bitset_next(walked.deleted,at+1)},
+        match position {None=>out,Some(at)=>check at>=0 && at<n in let record=before[at] in
+          vec_push(out,document_event_packed(record.collection,record.key,record.document,doc_value_null(),sequence,vec_len(out)) with {before_at=record.at})}) yield out in
+    let count=vec_len(every) in let events=document_events_vector(every) in
+    DocumentDiff {valid=true,puts=puts,deleted=walked.deleted,dirty=walked.dirty,
+      events=if count<1 || count!=len(events) then events else check count-1>=0 && count-1<len(events) in set(events,count-1,events[count-1] with {end=true})}
+type DocumentDiffWalk = {kept:i64,deleted:BitSet,dirty:BitSet,events:Vec<DocumentEvent>}
+
 effect(fs,unsafe) fn document_commit(move db:DocumentDB,move tx:DocumentTx) -> DocumentDB
   = if document_fd(db)<0 then db with { status=9 } else if db.poison!=0 then db with { status=db.poison } else if tx.status!=0 then db with { status=tx.status } else
     if !document_storage_current(db) || tx.base!=db.snapshot.state.revision || !str_equal(tx.origin,db.origin) then db with { status=409 } else
     let refreshed=document_refresh(tx,db.options) in
     if refreshed.status!=0 then db with {status=refreshed.status} else
-    let previous=document_state_dense(db.snapshot.state) in
+    let previous=document_state_dense(db.snapshot.state) in let started=len(refreshed.start)>0 in
+    let start=if len(refreshed.start)>0 then check len(refreshed.start)>0 in refreshed.start[0] else DocumentTxStart {state=previous,gone=bitset_empty()} in
+    ; Later deletes in such a transaction are told from the snapshot's own rows.
+    let refreshed=if started && refreshed.prefix_preserved then refreshed else document_commit_order(previous,refreshed) in
     let sequence=previous.revision+1 in let floor=if sequence>db.options.history then sequence-db.options.history else 0 in
-    let read=if refreshed.prefix_preserved && len(previous.records)==len(refreshed.records) then document_read_cache_refresh(previous.read,refreshed.records) else document_read_cache_positions(refreshed.records,if refreshed.positions_valid then refreshed.positions else document_primary_positions(refreshed.records)) in
-    let history=document_commit_history(previous,refreshed,read.positions,sequence,floor) in
-    let before=if history.stable_deletes then document_state_index_refs(previous) else previous in
-    if history.stable_deletes && len(before.indexes)>0 && document_index_owners_complete(before) then
-      document_commit_delete_frame(db,before,document_delete_positions(before,history.delta),history.delta,sequence,floor)
+    let kept=refreshed.prefix_preserved && len(refreshed.records)>=refreshed.base_count in
+    let same_catalog=str_equal(previous.catalog.raw,refreshed.catalog.raw) in
+    let none=document_history_array(document_history_empty()) in
+    let diff=if same_catalog && !kept then document_commit_diff(previous.records,refreshed.records,sequence) else
+      if !started then DocumentDiff {valid=false,puts=0,deleted=bitset_empty(),dirty=refreshed.dirty,events=none} else
+      let puts=document_dirty_changes(start.state.records,refreshed.records,refreshed.dirty,sequence) in
+      DocumentDiff {valid=true,puts=len(puts),deleted=start.gone,dirty=refreshed.dirty,events=document_events_deleted(puts,previous,start.gone,sequence)} in
+    let removed=bitset_len(diff.deleted) in
+    let owned=if removed>0 && diff.puts==0 then document_state_index_refs(previous) else previous in
+    if removed>0 && diff.puts==0 && document_index_owners_complete(owned) then
+      document_commit_delete_frame(db,owned,diff.deleted,diff.events,sequence,floor)
     else
-    let indices=document_index_entries(refreshed) in
-    if indices.status!=0 then db with {status=indices.status} else
-    let record_bytes=document_commit_record_bytes(previous,refreshed) in
-    let index_bytes=document_binary_index_size(indices.rows) in
-    let count=len(history.delta) in let events=history.delta in
-    ; Inserts and replacements alone, with the catalog and the absence of
-    ; index entries unchanged, go into a put frame.
-    let names=if count>0 && len(indices.rows)==0 && len(previous.indexes)==0 && str_equal(previous.catalog.raw,refreshed.catalog.raw) &&
-        (loop(i=0,ok=true) while ok && i<count next(i+1,check i>=0 && i<len(events) in document_put_event_fits(events[i])) yield ok)
-      then document_put_names(events) else arr(i in 0..0) "" in
+    let base=if kept && started then start.state else if removed>0 then document_state_dense(previous with {deleted=diff.deleted}) else previous in
+    let positions=if refreshed.positions_valid then refreshed.positions else if kept && len(previous.records)==len(refreshed.records) then previous.read.positions else document_primary_positions(refreshed.records) in
+    let read=if kept || same_catalog then document_read_cache_append(base.read,refreshed.records,positions,len(base.records)) else document_read_cache_positions(refreshed.records,positions) in
+    let events=if diff.valid then diff.events else document_commit_history(previous,refreshed,read.positions,sequence) in
+    let derived=if same_catalog then document_derive_changed(base,refreshed.records,read,diff.dirty) else document_derive_all(refreshed.records,refreshed.catalog,read) in
+    if derived.status!=0 then db with {status=derived.status} else
+    let anchor=if kept then base else previous in let record_bytes=document_commit_record_bytes(anchor,refreshed) in
+    let index_bytes=if len(derived.indexes)==0 then 2 else derived.index_bytes-127*len(derived.indexes)+1 in
+    let count=len(events) in
+    ; Changes of documents alone go into a put frame. Recovery derives the
+    ; index entries from the documents.
+    let names=if same_catalog && document_put_events_fit(events) then document_put_names(events) else arr(i in 0..0) "" in
     let put=len(names)>0 in
     let first=if put then document_put_head_size(names) else document_binary_event_start(len(refreshed.catalog.raw),index_bytes) in
     let length=first+(sum(i in 0..count) check i>=0 && i<len(events) in if put then document_put_event_size(events[i]) else document_binary_event_size(events[i])) in
     let placed=document_event_offsets_at(events,first,db.end+32,put) in
-    let records=document_record_offsets(refreshed.records,read.positions,placed,previous,refreshed.prefix_preserved,refreshed.dirty) in
+    let records=document_record_offsets(refreshed.records,read.positions,placed,anchor,refreshed.prefix_preserved,refreshed.dirty) in
     let next_state=DocumentState {revision=sequence,catalog=refreshed.catalog,records=records,deleted=bitset_empty(),
-      indexes=indices.rows,index_bytes=document_indexes_bytes(indices.rows),index_owners=document_index_owners(indices.rows,records,read.positions),
-      events=document_history_trim(previous.events,floor),floor=floor,lookup=document_lookup_build(records,indices.rows,refreshed.catalog),
+      indexes=derived.indexes,index_bytes=derived.index_bytes,index_owners=derived.owners,
+      events=document_history_trim(previous.events,floor),floor=floor,lookup=derived.lookup,
       read=read,record_bytes=record_bytes,absent=doc_object()} in
     let serialized=if length>document_journal_chunk_size() then "" else if put then document_binary_put_encode(floor,names,placed) else document_binary_encode(next_state,placed,false) in
-    document_publish_commit(db,next_state,DocumentCommitFrame {bytes=serialized,length=length,index_bytes=index_bytes,magic=if put then "AXDTB005" else "AXDTB003",names=names},sequence,placed)
+    document_publish_commit(db,next_state,DocumentCommitFrame {bytes=serialized,length=length,index_bytes=index_bytes,magic=if !put then "AXDTB003" else if removed==0 && len(previous.indexes)==0 && len(derived.indexes)==0 then "AXDTB005" else "AXDTB006",names=names},sequence,placed)
 
 ; Check the complete history budget before writing, but build its retained
 ; chunks after the serialized journal buffer has been released.
-; names is the collection table of a put frame (AXDTB005), empty otherwise.
+; names is the collection table of a put frame, empty otherwise.
 type DocumentCommitFrame = {bytes:Arr u8 _,length:i64,index_bytes:i64,magic:Arr u8 _,names:Arr Arr u8 _ _}
 effect(fs,unsafe) fn document_publish_commit(move db:DocumentDB,move next_state:DocumentState,
     move frame:DocumentCommitFrame,sequence:i64,move pending:Arr DocumentEvent n) -> DocumentDB
@@ -626,7 +794,7 @@ effect(fs,unsafe) fn document_write_commit_stream(move db:DocumentDB,borrow stat
     let provisional=if seek<0 then int_error(5,"seek failed",0) else
       file_write(fd,if db.reserved then blank else concat(prefix,document_le64(0))) in
     let body=if !provisional.ok then DocumentJournalResult {hash=0,status=provisional.error.code} else
-      if str_equal(magic,"AXDTB005") then document_journal_put_body(fd,prefix,length,state.floor,names,events)
+      if document_put_magic(magic) then document_journal_put_body(fd,prefix,length,state.floor,names,events)
       else document_journal_body(fd,prefix,length,state,index_bytes,events) in
     let status=if body.status!=0 then body.status else
       let header=concat(prefix,document_le64(body.hash)) in

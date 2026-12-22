@@ -174,12 +174,14 @@ fn document_reference_text(borrow file:Arr u8 f,at:i64,size:i64,limit:i64,maximu
     let text=str_slice(file,at,at+size) in if !utf8_valid(text) then DocumentBinarySpan {status=84,end=0,bytes=""} else DocumentBinarySpan {status=0,end=0,bytes=text}
 
 type DocumentReferenceNamesRead = {status:i64,end:i64,names:Arr Arr u8 _ _}
-fn document_reference_read_names(borrow body:Arr u8 n,at:i64,borrow catalog:Json) -> DocumentReferenceNamesRead
+; A name may belong to a dropped collection that only retained history still
+; mentions; records are checked against the catalog where they are read.
+fn document_reference_read_names(borrow body:Arr u8 n,at:i64) -> DocumentReferenceNamesRead
   = let counted=document_binary_count(body,at,24,65536) in if counted.status!=0 then DocumentReferenceNamesRead {status=84,end=n,names=arr(i in 0..0) ""} else
     let count=counted.value in check count>=0 in
     loop(i=0,state=DocumentReferenceNamesRead {status=0,end=counted.end,names=arr(j in 0..count) ""}) while state.status==0 && i<count next(i+1,
       let span=document_binary_span(body,state.end) in
-      if span.status!=0 || len(span.bytes)<1 || len(span.bytes)>255 || !utf8_valid(span.bytes) || !json_get_atom(catalog,span.bytes).present then state with {status=84} else
+      if span.status!=0 || len(span.bytes)<1 || len(span.bytes)>255 || !utf8_valid(span.bytes) then state with {status=84} else
       check i>=0 && i<len(state.names) in DocumentReferenceNamesRead {status=0,end=span.end,names=set(state.names,i,span.bytes)}) yield state
 
 type DocumentReferenceRecords = {status:i64,rows:Arr DocumentRecord _,cache:DocumentReferenceValues}
@@ -198,11 +200,13 @@ fn document_reference_decode(borrow file:Arr u8 f,frame:i64,borrow body:Arr u8 n
     let history=byte_slice(file,history_at+32,history_at+32+length) in let h=head.events in
     if h<0 || h>16777216 || bytes_le64(history,0)!=h || length!=8+64*h then document_binary_error() else
     let m=head.records in let count=len(head.names) in check m>=0 && h>=0 && count>=0 in let names=head.names in
+    let known=arr(i in 0..count) json_get_atom(head.catalog,names[i]).present in
     let records=loop(i=0,state=DocumentReferenceRecords {status=0,rows=arr(j in 0..m) document_record_packed("","",doc_value_null()),cache=document_reference_values(m+h)}) while state.status==0 && i<m next(i+1,
       let at=head.records_at+32*i in let id=bytes_le32(body,at) in let key_size=bytes_le32(body,at+4) in let key_at=bytes_le64(body,at+8) in
       let value_size=bytes_le32(body,at+16) in let value_at=bytes_le64(body,at+24) in
       let key=document_reference_text(file,key_at,key_size,frame,4032) in
-      if id<0 || id>=count || bytes_le32(body,at+20)!=0 || key.status!=0 || key_size<1 then state with {status=84} else check id>=0 && id<count in
+      if id<0 || id>=count || bytes_le32(body,at+20)!=0 || key.status!=0 || key_size<1 then state with {status=84} else check id>=0 && id<count && id<len(known) in
+      if !known[id] then state with {status=84} else
       let read=document_reference_value(state.cache,file,value_at,value_size,frame) in
       if read.cache.status!=0 || read.value.kind!=6 then DocumentReferenceRecords {status=84,rows=state.rows,cache=read.cache} else check i>=0 && i<len(state.rows) in
       DocumentReferenceRecords {status=0,rows=set(state.rows,i,document_record_packed(names[id],key.bytes,read.value) with {key_at=key_at,at=value_at}),cache=read.cache}) yield state in
@@ -230,7 +234,7 @@ fn document_reference_frames_valid(borrow file:Arr u8 f,start:i64,limit:i64) -> 
       let tag=byte_slice(file,at,at+8) in let length=bytes_le64(file,at+8) in
       if length<0 || length>limit-at-48 then -1 else
       let end=at+32+length in
-      let word=str_equal(tag,"AXDTB003") || str_equal(tag,"AXDTB004") || str_equal(tag,"AXDTB005") || str_equal(tag,"AXDSB003") || str_equal(tag,"AXDSB004") || str_equal(tag,"AXDSR005") || str_equal(tag,"AXDSH005") in
+      let word=str_equal(tag,"AXDTB003") || str_equal(tag,"AXDTB004") || str_equal(tag,"AXDTB005") || str_equal(tag,"AXDTB006") || str_equal(tag,"AXDSB003") || str_equal(tag,"AXDSB004") || str_equal(tag,"AXDSR005") || str_equal(tag,"AXDSH005") in
       let legacy=str_equal(tag,"AXDTX001") || str_equal(tag,"AXDTB001") || str_equal(tag,"AXDTB002") || str_equal(tag,"AXDSNP01") || str_equal(tag,"AXDSB001") || str_equal(tag,"AXDSB002") in
       let body=byte_slice(file,at+32,end) in let prefix=byte_slice(file,at,at+24) in
       let checked=if word then document_frame_hash(prefix,body) else document_checksum(concat(prefix,body)) in
@@ -248,7 +252,7 @@ fn document_reference_head(borrow body:Arr u8 n,revision:i64,options:DocumentOpt
     if floor<0 || floor>revision || catalog_span.status!=0 || index_span.status!=0 || !catalog.ok || catalog.value.kind!=6 || !indexes.ok || indexes.value.kind!=5 then document_reference_head_error() else
     let records_count=document_binary_count(body,index_span.end,32,options.max_records) in if records_count.status!=0 then document_reference_head_error() else
     let m=records_count.value in
-    let names=document_reference_read_names(body,records_count.end+32*m,catalog.value) in let count=len(names.names) in
+    let names=document_reference_read_names(body,records_count.end+32*m) in let count=len(names.names) in
     if names.status!=0 || names.end+16*count+24!=n then document_reference_head_error() else check count>=0 in let tail=names.end+16*count in
     DocumentReferenceHead {status=0,catalog=catalog.value,indexes=json_array_values(indexes.value),floor=floor,names=names.names,
       stats=arr(i in 0..2*count) bytes_le64(body,names.end+8*i),records_at=records_count.end,records=m,

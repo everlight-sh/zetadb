@@ -98,3 +98,14 @@ Each sample records individual request times. `median_total_ms` is the median
 sum across measured trials; `p50_request_us` and `p95_request_us` are percentiles
 over measured requests. A bulk read or delete batch is one request; its latency
 is not a per-document latency. Trial zero is excluded, and engine order rotates.
+
+## Small commits
+
+`small_commits.py` times single inserts, replacements and deletes, each its own
+durable commit, and reopening afterwards, against Python's sqlite3 module:
+
+```sh
+python3 bench/common/small_commits.py build/zetadb --rows 1000 10000 --cpu 1 --directory DIR
+```
+
+Give several binaries to compare builds. DIR must be on the disk to measure.

@@ -23,8 +23,8 @@ def word_checksum(data):
     return u64(h)
 def frame(magic,body,sequence):
     prefix=magic+u64(len(body))+u64(sequence)
-    return prefix+(word_checksum(prefix+body) if magic in (b'AXDSB003',b'AXDTB003',b'AXDTB004',b'AXDTB005',b'AXDSB004') else checksum(prefix+body))+body+u64(len(body)+48)+b'AXDONE01'
-# Put frame (AXDTB005): floor, event count, a packed null, the collection
+    return prefix+(word_checksum(prefix+body) if magic in (b'AXDSB003',b'AXDTB003',b'AXDTB004',b'AXDTB005',b'AXDTB006',b'AXDSB004') else checksum(prefix+body))+body+u64(len(body)+48)+b'AXDONE01'
+# Put frame (AXDTB005, or AXDTB006 with index entries or deletes): floor, event count, a packed null, the collection
 # names, then per event one word (name index, operation, key and value
 # lengths), the key and the packed value.
 def put_head(names,count,floor=0,null=b'\1'):
@@ -178,18 +178,47 @@ def check_put_journal(binary, root):
         assert 'open failed: 84' in result.stderr, (i, result.returncode, result.stdout, result.stderr)
         assert journal.read_bytes() == damaged, i
 
-    # Index entries and catalog changes take the general frame, and a put
-    # frame after an index is invalid.
+    # A catalog change takes the general frame, which writes the entries of the
+    # new index; an AXDTB005 frame after it is invalid.
     journal.write_bytes(full)
     assert execute(binary, path, [cmd('create_index', name='by_v', fields={'v': 1})])[0]['status'] == 0
     indexed = journal.read_bytes()
     assert indexed[len(full):len(full) + 8] == b'AXDTB003'
-    assert execute(binary, path, [cmd('insert', key='e', document={'v': 9})])[0]['status'] == 0
-    assert journal.read_bytes()[len(indexed):len(indexed) + 8] == b'AXDTB003'
     damaged = indexed + frame(b'AXDTB005', valid, 8)
     journal.write_bytes(damaged)
     result = execute(binary, path, [cmd('get', key='a')], success=False)
     assert 'open failed: 84' in result.stderr and journal.read_bytes() == damaged, result
+
+    # Later writes hold the documents alone (AXDTB006); recovery derives the
+    # entries. A delete is an event with a key and no value.
+    journal.write_bytes(indexed)
+    assert execute(binary, path, [cmd('insert', key='e', document={'v': 9})])[0]['status'] == 0
+    eight = frame(b'AXDTB006', put_body([('orders', 'e', 'insert', {'v': 9})]), 8)
+    assert journal.read_bytes() == indexed + eight
+    mixed = [cmd('delete', key='a'), cmd('replace', key='b', document={'v': 9.5}), cmd('insert', key='f', document={'v': 9})]
+    assert execute(binary, path, [cmd('batch', operations=mixed)])[0]['status'] == 0
+    nine = frame(b'AXDTB006', put_head(names, 3) + one(0, 2, b'b', {'v': 9.5}) + one(0, 1, b'f', {'v': 9}) + put_event(0, 3, b'a', b''), 9)
+    assert journal.read_bytes() == indexed + eight + nine
+    look = [cmd('get', key='a'), cmd('get', key='f'), cmd('find', filter={'v': 9}), cmd('find', filter={'v': 9.5}), cmd('find', filter={'v': 3}), cmd('watch', after=8), cmd('verify')]
+    seen = execute(binary, path, look)
+    assert seen[0] == {'status': 404, 'value': None} and seen[1]['value'] == {'v': 9} and seen[6]['status'] == 0, seen
+    assert [[r['key'] for r in row['value']['records']] for row in seen[2:5]] == [['e', 'f'], ['b'], []], seen
+    assert [(e['key'], e['before'], e['after'], e['operation'], e['endOfCommit']) for e in seen[5]['value']] == [
+        ('b', {'v': 4}, {'v': 9.5}, 'replace', False), ('f', None, {'v': 9}, 'insert', False), ('a', {'v': 3}, None, 'delete', True)], seen
+    for i, payload in enumerate([
+            put_head(names, 1) + put_event(0, 3, b'z', b''),                              # a delete of a missing key
+            put_head(names, 1) + put_event(0, 3, b'a', b'\0'),                            # a delete with a value
+            put_head(names, 2) + put_event(0, 3, b'a', b'') + put_event(0, 3, b'a', b''),  # one key deleted twice
+            put_head(names, 2) + put_event(0, 3, b'a', b'') + one(0, 1, b'a', {'v': 1}),   # deleted and inserted
+            put_head(names, 2) + one(0, 2, b'a', {'v': 1}) + put_event(0, 3, b'a', b''),   # replaced and deleted
+            put_head(names, 1) + one(0, 4, b'a', {'v': 1}),                                # operation 4
+            put_head(names, 1) + one(0, 1, b'z', {'v': [[1]]}) + b'x',                     # bytes after the last event
+            put_head(names, 1) + one(0, 1, b'z', {'v': {'w': 1}})]):                       # a value the index cannot hold
+        damaged = indexed + frame(b'AXDTB006', payload, 8)
+        journal.write_bytes(damaged)
+        result = execute(binary, path, [cmd('get', key='b')], success=False)
+        assert 'open failed: 84' in result.stderr, (i, result.returncode, result.stdout, result.stderr)
+        assert journal.read_bytes() == damaged, i
 
     # A replacement after a checkpoint names the checkpoint's image.
     journal.write_bytes(full)

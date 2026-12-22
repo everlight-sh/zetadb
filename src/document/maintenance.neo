@@ -1,9 +1,26 @@
 import "api.neo"
 
+; Index entries follow the order rows were written in, which files from earlier
+; releases do not keep across a reopen: compare them as a set.
+private fn document_entries_equal(borrow expected:Arr Json n,borrow stored:Arr Json m) -> bool
+  = if n!=m then false else
+    let known=loop(i=0,out=bytesmap_empty(48271,69621)) while i<m next(i+1,check i>=0 && i<m in bytesmap_put(out,stored[i].raw,"1")) yield out in
+    loop(i=0,ok=true) while ok && i<n next(i+1,check i>=0 && i<n in bytesmap_get(known,expected[i].raw).present) yield ok
+; A group keeps the spelling of the row that opened it, and 1 and 1.0 are one
+; group: compare maintained groups under one spelling.
+private fn document_verify_grouped(pipeline:Json) -> bool
+  = let stages=json_array_values(pipeline) in loop(i=0,found=false) while !found && i<len(stages) next(i+1,check i>=0 && i<len(stages) in json_get_atom(stages[i],"$group").present) yield found
+private fn document_verify_records(borrow records:Arr DocumentRecord n,catalog:Json) -> Arr DocumentRecord _
+  = let names=json_object_keys(catalog) in
+    let grouped=loop(i=0,out=bytesmap_empty(48271,69621)) while i<len(names) next(i+1,check i>=0 && i<len(names) in
+      if document_verify_grouped(doc_field(doc_field(catalog,names[i]),"pipeline")) then bytesmap_put(out,names[i],"1") else out) yield out in
+    arr(i in 0..n) let record=records[i] in if !bytesmap_get(grouped,record.collection).present then record else
+      let value=doc_value_json(record.document) in let id=doc_field(value,"_id") in if id.kind==0 then record else
+      let plain=doc_scalar_identity(id) in document_record(record.collection,plain,doc_set(value,"_id",json_parse(plain).value))
 fn document_verify(snapshot:DocumentSnapshot) -> i64
   = let snapshot=document_snapshot(snapshot.origin,document_state_dense(snapshot.state)) in
     let tx=document_begin_state(snapshot.origin,snapshot.state) in let indices=document_index_entries(tx) in
-    if indices.status!=0 then indices.status else if !str_equal(doc_list(indices.rows).raw,doc_list(snapshot.state.indexes).raw) then 84 else
+    if indices.status!=0 then indices.status else if !document_entries_equal(indices.rows,snapshot.state.indexes) then 84 else
     let checked=loop(i=0,status=0) while status==0 && i<len(snapshot.state.records) next(i+1,check i>=0 && i<len(snapshot.state.records) in
       let record=snapshot.state.records[i] in let collection=record.collection in let key=record.key in let value=doc_value_json(record.document) in
       if len(key)==0 || len(key)>4032 || !json_get_atom(snapshot.state.catalog,collection).present || value.kind!=6 then 84 else
@@ -12,7 +29,8 @@ fn document_verify(snapshot:DocumentSnapshot) -> i64
       if computed.status!=0 then computed.status else if !str_equal(json_compact(value.raw),json_compact(computed.value.raw)) then 84 else 0) yield status in
     if checked!=0 then checked else
     let refreshed=document_refresh_all(tx,document_options()) in if refreshed.status!=0 then refreshed.status else
-    let changes=document_changes(snapshot.state.records,refreshed.records,snapshot.state.read.positions,document_primary_positions(refreshed.records),0) in if len(changes)!=0 then 84 else 0
+    let stored=document_verify_records(snapshot.state.records,snapshot.state.catalog) in let wanted=document_verify_records(refreshed.records,snapshot.state.catalog) in
+    let changes=document_changes(stored,wanted,document_primary_positions(stored),document_primary_positions(wanted),0) in if len(changes)!=0 then 84 else 0
 effect(fs,process,unsafe) fn document_backup(snapshot:DocumentSnapshot,path:Arr u8 _) -> i64
   = let verified=document_verify(snapshot) in if verified!=0 then verified else
     let made=fs_mkdir(path) in if !made.ok then if made.error.code==17 then 17 else made.error.code else

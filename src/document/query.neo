@@ -6,14 +6,27 @@ import "std:hashmap"
 type DocRows = { status:i64, rows:Arr Json _ }
 fn doc_rows(rows:Arr Json _) -> DocRows = DocRows { status=0,rows=rows }
 fn doc_rows_error(status:i64) -> DocRows = DocRows { status=status,rows=arr(i in 0..0) json_value_null() }
+; Rows are gathered in a vector: appending to an array copies all of it.
+type DocRowsBuild = {status:i64,rows:Vec<Json>}
+fn doc_rows_build() -> DocRowsBuild = DocRowsBuild {status=0,rows=vec_empty::<Json>()}
+fn doc_rows_add(move out:DocRowsBuild,result:DocResult) -> DocRowsBuild
+  = if result.status!=0 then out with {status=result.status} else out with {rows=vec_push(out.rows,result.value)}
+fn doc_rows_done(move out:DocRowsBuild) -> DocRows
+  = if out.status!=0 then doc_rows_error(out.status) else doc_rows(doc_vec(out.rows))
 fn doc_filter(rows:Arr Json n,filter:Json) -> DocRows
   = let checked=doc_validate_filter(filter,0) in
     if checked!=0 then doc_rows_error(checked) else
-    loop(i=0,out=vec_empty::<Json>(),status=0) while status==0 && i<n
+    doc_rows_done(loop(i=0,out=doc_rows_build()) while out.status==0 && i<n
       next(i+1,check i>=0 && i<n in let result=doc_match(rows[i],filter,0) in
-        if result.status==0 && json_bool(result.value).value then vec_push(out,rows[i]) else out,
-        check i>=0 && i<n in doc_match(rows[i],filter,0).status)
-      yield if status!=0 then doc_rows_error(status) else doc_rows(doc_vec(out))
+        if result.status==0 && !json_bool(result.value).value then out else
+        doc_rows_add(out,if result.status!=0 then result else doc_ok(rows[i]))) yield out)
+; Removes a dotted path; an array on the way loses it in every element.
+fn doc_remove_path(value:Json,borrow path:Arr u8 _) -> Json
+  = if value.kind==5 then let values=json_array_values(value) in doc_list(arr(i in 0..len(values)) check i>=0 && i<len(values) in doc_remove_path(values[i],path)) else
+    if value.kind!=6 then value else
+    let dot=str_find(path,".") in if !dot.present then doc_remove(value,path) else
+    let head=str_slice(path,0,dot.value) in let child=doc_field(value,head) in
+    if child.kind!=5 && child.kind!=6 then value else doc_set(value,head,doc_remove_path(child,str_slice(path,dot.value+1,len(path))))
 fn doc_project(row:Json,plan:Json) -> DocResult
   = if plan.kind!=6 then doc_error(22) else
     let fields=json_object_keys(plan) in
@@ -22,15 +35,13 @@ fn doc_project(row:Json,plan:Json) -> DocResult
     loop(i=0,result=doc_ok(if include then doc_object() else row)) while result.status==0 && i<len(fields)
       next(i+1,check i>=0 && i<len(fields) in let key=fields[i] in let spec=doc_field(plan,key) in
         if str_equal(spec.raw,"0") || str_equal(spec.raw,"false") then
-          if include && !str_equal(key,"_id") then doc_error(22) else doc_ok(doc_remove(result.value,key))
+          if include && !str_equal(key,"_id") then doc_error(22) else doc_ok(doc_remove_path(result.value,key))
         else if str_equal(spec.raw,"1") || str_equal(spec.raw,"true") then
           let value=doc_path(row,key) in doc_ok(if value.kind==0 then result.value else doc_set(result.value,key,value))
         else let value=doc_expression(row,spec,0) in if value.status!=0 then value else doc_ok(doc_set(result.value,key,value.value))) yield result
 fn doc_project_rows(rows:Arr Json n,plan:Json) -> DocRows
-  = loop(i=0,out=vec_empty::<Json>(),status=0) while status==0 && i<n
-      next(i+1,check i>=0 && i<n in let r=doc_project(rows[i],plan) in if r.status!=0 then out else vec_push(out,r.value),
-        check i>=0 && i<n in doc_project(rows[i],plan).status)
-      yield if status!=0 then doc_rows_error(status) else doc_rows(doc_vec(out))
+  = doc_rows_done(loop(i=0,out=doc_rows_build()) while out.status==0 && i<n
+      next(i+1,check i>=0 && i<n in doc_rows_add(out,doc_project(rows[i],plan))) yield out)
 type DocSortField = {path:Arr u8 _,direction:i64}
 fn doc_sort_compare_prepared(a:Json,b:Json,borrow fields:Arr DocSortField n) -> i64
   = let order=loop(i=0,result=0) while result==0 && i<n
@@ -228,8 +239,7 @@ fn doc_group_generic(borrow rows:Arr Json n,definition:Json) -> DocRows
     let state=if n!=0 || plan.group.kind!=1 then built else
       DocGroupBuild { status=0,ids=vec_push(built.ids,json_value_null()),values=loop(i=0,out=built.values) while i<len(plan.metrics) next(i+1,vec_push(out,doc_metric_empty())) yield out,index=built.index } in
     if state.status!=0 then doc_rows_error(state.status) else
-    loop(i=0,out=doc_rows(arr(j in 0..0) json_value_null())) while out.status==0 && i<vec_len(state.ids)
-      next(i+1,let value=doc_group_emit(state,plan,i) in if value.status!=0 then doc_rows_error(value.status) else doc_rows(doc_append(out.rows,value.value))) yield out
+    doc_rows_done(loop(i=0,out=doc_rows_build()) while out.status==0 && i<vec_len(state.ids) next(i+1,doc_rows_add(out,doc_group_emit(state,plan,i))) yield out)
 
 ; Numeric specialization is selected from the prepared public plan, never from
 ; benchmark field names. Unsupported values restart through the general engine.
@@ -291,8 +301,7 @@ fn doc_group_numeric(borrow rows:Arr Json n,plan:DocGroupPlan) -> DocRows
     let state=if n>0 || plan.group.kind!=1 then built else DocIntGroups { status=0,index=built.index,ids=vec_push(built.ids,0),nulls=vec_push(built.nulls,true),null_index=0,
       values=loop(i=0,out=built.values) while i<len(metrics) next(i+1,vec_push(out,doc_int_empty())) yield out } in
     if state.status!=0 then doc_rows_error(state.status) else
-    loop(i=0,out=doc_rows(arr(j in 0..0) json_value_null())) while out.status==0 && i<vec_len(state.ids) next(i+1,
-      let result=doc_int_emit(state,metrics,i) in if result.status!=0 then doc_rows_error(result.status) else doc_rows(doc_append(out.rows,result.value))) yield out
+    doc_rows_done(loop(i=0,out=doc_rows_build()) while out.status==0 && i<vec_len(state.ids) next(i+1,doc_rows_add(out,doc_int_emit(state,metrics,i))) yield out)
 fn doc_group(borrow rows:Arr Json _,definition:Json) -> DocRows
   = let plan=doc_group_prepare(definition) in if plan.status!=0 then doc_rows_error(plan.status) else
     let numeric=doc_group_numeric(rows,plan) in if numeric.status== -1 then doc_group_generic(rows,definition) else numeric
@@ -328,8 +337,7 @@ fn doc_packed_group_finish(move built:DocIntGroups,borrow plan:DocGroupPlan,borr
   = let state=if count>0 || plan.group.kind!=1 then built else DocIntGroups { status=0,index=built.index,ids=vec_push(built.ids,0),nulls=vec_push(built.nulls,true),null_index=0,
       values=loop(i=0,out=built.values) while i<len(metrics) next(i+1,vec_push(out,doc_int_empty())) yield out } in
     if state.status!=0 then doc_rows_error(state.status) else
-    loop(i=0,out=doc_rows(arr(j in 0..0) json_value_null())) while out.status==0 && i<vec_len(state.ids) next(i+1,
-      let result=doc_int_emit(state,metrics,i) in if result.status!=0 then doc_rows_error(result.status) else doc_rows(doc_append(out.rows,result.value))) yield out
+    doc_rows_done(loop(i=0,out=doc_rows_build()) while out.status==0 && i<vec_len(state.ids) next(i+1,doc_rows_add(out,doc_int_emit(state,metrics,i))) yield out)
 
 fn doc_group_packed(borrow rows:Arr DocValue n,plan:DocGroupPlan) -> DocRows
   = let prepared=doc_packed_group_plan(plan) in if !prepared.allowed then doc_rows_error( -1) else

@@ -32,18 +32,20 @@ fn document_apply(move tx:DocumentTx,command:Json,options:DocumentOptions,depth:
       if depth==0 then document_refresh(staged,options) else staged
     else if str_equal(operation,"update") then document_patch(tx,collection,doc_text(doc_field(command,"key")),document_default(command,"set",doc_object()),document_default(command,"increment",doc_object()),options,depth>0)
     else if depth>0 then document_write_source(tx,collection,doc_text(doc_field(command,"key")),doc_field(command,"document"),operation,options) else document_write(tx,collection,doc_text(doc_field(command,"key")),doc_field(command,"document"),operation,options)
-type DocumentDeleteCommand = {valid:bool,deleted:BitSet}
+; plain: no collection is derived from another, so the rows are all there is to change.
+type DocumentDeleteCommand = {valid:bool,plain:bool,deleted:BitSet}
+private fn document_deletable(borrow schemas:Arr DocumentWriteSchema _,borrow collection:Arr u8 _) -> bool
+  = loop(i=0,found=false) while !found && i<len(schemas) next(i+1,check i>=0 && i<len(schemas) in schemas[i].writable && str_equal(schemas[i].name,collection)) yield found
 fn document_delete_command(borrow state:DocumentState,borrow command:Json,borrow op:Arr u8 _) -> DocumentDeleteCommand
-  = let empty=DocumentDeleteCommand {valid=false,deleted=bitset_empty()} in
-    if len(state.indexes)==0 || (!str_equal(op,"batch") && !str_equal(op,"delete")) then empty else
+  = let empty=DocumentDeleteCommand {valid=false,plain=true,deleted=bitset_empty()} in
+    if !str_equal(op,"batch") && !str_equal(op,"delete") then empty else
     let schemas=document_write_schemas(state.catalog) in
     let plain=loop(i=0,ok=true) while ok && i<len(schemas) next(i+1,check i>=0 && i<len(schemas) in schemas[i].writable) yield ok in
-    if !plain then empty else
     if str_equal(op,"delete") then
       let collection=doc_text(doc_field(command,"collection")) in let key=doc_text(doc_field(command,"key")) in
-      if !json_get_atom(state.catalog,collection).present || len(key)==0 || len(key)>4032 || !utf8_valid(key) then empty else
+      if !document_deletable(schemas,collection) || len(key)==0 || len(key)>4032 || !utf8_valid(key) then empty else
       match document_live_position(state,collection,key) {
-        None=>empty,Some(at)=>DocumentDeleteCommand {valid=true,deleted=bitset_insert(bitset_empty(),at)}}
+        None=>empty,Some(at)=>DocumentDeleteCommand {valid=true,plain=plain,deleted=bitset_insert(bitset_empty(),at)}}
     else
     let operations=json_get_view(command,"operations") in
     if operations.kind!=5 then empty else
@@ -53,8 +55,8 @@ fn document_delete_command(borrow state:DocumentState,borrow command:Json,borrow
         let collection=json_field_text(fields,1).value in let key=json_field_text(fields,2).value in
         match document_live_position(state,collection,key) {None=>deleted,Some(at)=>bitset_insert(deleted,at)},
         let collection=json_field_text(fields,1).value in let key=json_field_text(fields,2).value in
-        str_equal(json_field_text(fields,0).value,"delete") && len(key)>0 && len(key)<=4032 && json_get_atom(state.catalog,collection).present)
-      yield DocumentDeleteCommand {valid=valid && fields.ok && fields.done && bitset_len(deleted)>0,deleted=deleted}
+        str_equal(json_field_text(fields,0).value,"delete") && len(key)>0 && len(key)<=4032 && document_deletable(schemas,collection))
+      yield DocumentDeleteCommand {valid=valid && fields.ok && fields.done && bitset_len(deleted)>0,plain=plain,deleted=deleted}
 
 fn document_indexable(clause:Json) -> bool
   = if clause.kind>1 && clause.kind<5 then true else if clause.kind!=6 then false else

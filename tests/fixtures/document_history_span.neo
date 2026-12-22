@@ -10,11 +10,11 @@ effect(fs,env,process,unsafe) fn main() -> unit
       let sequence=before.revision+1 in let floor=if sequence>db.options.history then sequence-db.options.history else 0 in
       let delta=document_catalog_events(before.catalog,tx.catalog,dense,sequence) in
       let original=document_history(document_history_array(before.events),delta,floor) in
-      let combined=document_commit_history(before,tx,if tx.positions_valid then tx.positions else document_primary_positions(tx.records),sequence,floor) in
-      check str_equal(doc_list(document_events_json(original)).raw,doc_list(document_events_json(document_history_array(document_history_extend(before.events,combined.delta,floor)))).raw) in
-      check document_history_len(document_history_extend(before.events,combined.delta,floor))==len(original) && document_history_bytes(document_history_extend(before.events,combined.delta,floor))==(sum(i in 0..len(original)) document_event_bytes(original[i])) in
+      let combined=document_commit_history(before,tx,if tx.positions_valid then tx.positions else document_primary_positions(tx.records),sequence) in
+      check str_equal(doc_list(document_events_json(original)).raw,doc_list(document_events_json(document_history_array(document_history_extend(before.events,combined,floor)))).raw) in
+      check document_history_len(document_history_extend(before.events,combined,floor))==len(original) && document_history_bytes(document_history_extend(before.events,combined,floor))==(sum(i in 0..len(original)) document_event_bytes(original[i])) in
       let empty=before with {revision=sequence,catalog=tx.catalog,floor=floor} in
-      check str_equal(document_binary_encode(empty,delta,false),document_binary_encode(empty,combined.delta,false)) in
+      check str_equal(document_binary_encode(empty,delta,false),document_binary_encode(empty,combined,false)) in
       let next_db=document_commit(db,tx) in
       check next_db.snapshot.state.record_bytes==document_records_bytes(next_db.snapshot.state.records) in
       let changed=if next_db.status!=0 then doc_array() else document_watch(next_db.snapshot,before.revision,9223372036854775807,"orders",doc_object(),doc_object(),10000).value in

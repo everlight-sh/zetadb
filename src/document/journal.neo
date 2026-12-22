@@ -70,7 +70,7 @@ private effect(fs) fn document_journal_put_event(fd:i64,move buffer:DocumentJour
       buffer with {used=used+size,bytes=document_put_write_event(buffer.bytes,used,name,event)} else
     let buffer=document_journal_span(fd,buffer,document_binary_u64(document_put_event_word(name,event))) in
     let buffer=document_journal_span(fd,buffer,event.key) in
-    document_journal_span(fd,buffer,event.after.raw)
+    if event.operation==3 then buffer else document_journal_span(fd,buffer,event.after.raw)
 effect(fs) fn document_journal_put_body(fd:i64,borrow prefix:Arr u8 _,length:i64,floor:i64,
     borrow names:Arr Arr u8 _ _,borrow events:Arr DocumentEvent n) -> DocumentJournalResult
   = let capacity=document_journal_buffer_size() in check capacity>=0 in

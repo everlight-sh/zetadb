@@ -65,11 +65,11 @@ fn doc_delta_rows_generic(borrow rows:Arr Json _,pending:Vec<DocChange>,source:A
       next(i+1,match vec_get(pending,i) {None=>state,Some(change)=>if !str_equal(change.collection,source) then state else
         doc_delta_contribute(doc_delta_contribute(state,doc_value_json(change.before),plan,true),doc_value_json(change.after),plan,false)}) yield state in
     if changed.status!=0 then doc_rows_error(changed.status) else
-    loop(i=0,out=doc_rows(arr(j in 0..0) json_value_null())) while out.status==0 && i<vec_len(changed.groups)
-      next(i+1,match vec_get(changed.groups,i) {None=>doc_rows_error(84),Some(group)=>
+    doc_rows_done(loop(i=0,out=doc_rows_build()) while out.status==0 && i<vec_len(changed.groups)
+      next(i+1,match vec_get(changed.groups,i) {None=>out with {status=84},Some(group)=>
         let members=doc_wide_result(group.members) in let count=json_int(members.value).value in
-        if members.status!=0 || count<0 then doc_rows_error(84) else if count==0 && plan.group.group.kind!=1 then out else
-        let value=doc_delta_emit(group,plan) in if value.status!=0 then doc_rows_error(value.status) else doc_rows(doc_append(out.rows,value.value))}) yield out
+        if members.status!=0 || count<0 then out with {status=84} else if count==0 && plan.group.group.kind!=1 then out else
+        doc_rows_add(out,doc_delta_emit(group,plan))}) yield out)
 
 ; Flat wide accumulators keep integer delta maintenance in typed storage.
 ; Unsupported group types, expressions or filters retain the generic path.
@@ -125,9 +125,9 @@ fn doc_delta_rows_int(borrow rows:Arr Json _,borrow pending:Vec<DocChange>,sourc
       match vec_get(pending,i) {None=>state,Some(change)=>if !str_equal(change.collection,source) then state else
         doc_delta_int_contribute(doc_delta_int_contribute(state,change.before,plan.group,metrics,true),change.after,plan.group,metrics,false)}) yield state in
     if changed.status!=0 then doc_rows_error(changed.status) else
-    loop(i=0,out=doc_rows(arr(j in 0..0) json_value_null())) while out.status==0 && i<vec_len(changed.ids) next(i+1,
+    doc_rows_done(loop(i=0,out=doc_rows_build()) while out.status==0 && i<vec_len(changed.ids) next(i+1,
       let result=doc_delta_int_emit(changed,metrics,i,plan.count_at,plan.group.group.kind==1) in
-      if result.status!=0 then result else if len(result.rows)==0 then out else check len(result.rows)>0 in doc_rows(doc_append(out.rows,result.rows[0]))) yield out
+      if result.status!=0 then out with {status=result.status} else if len(result.rows)==0 then out else check len(result.rows)>0 in doc_rows_add(out,doc_ok(result.rows[0]))) yield out)
 fn doc_delta_rows(borrow rows:Arr Json _,pending:Vec<DocChange>,source:Arr u8 _,pipeline:Json) -> DocRows
   = let plan=doc_delta_plan(pipeline) in let fast=doc_delta_rows_int(rows,pending,source,plan) in
     if fast.status!= -1 then fast else doc_delta_rows_generic(rows,pending,source,pipeline)

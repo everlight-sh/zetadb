@@ -95,8 +95,11 @@ effect(fs,process,unsafe) fn document_session_command_complete(session:DocumentS
       DocumentStep { session=session,result=document_session_read(session,command,op) }
     else
       let deleted=document_delete_command(session.db.snapshot.state,command,op) in
-      let db=if deleted.valid then document_commit_deletes(session.db,deleted.deleted) else
-        document_commit(session.db,document_apply(document_begin(session.db.snapshot),command,session.db.options,0)) in
+      let db=if deleted.valid && deleted.plain then document_commit_deletes(session.db,deleted.deleted) else
+        let db=document_settled(session.db) in
+        let deleted=if deleted.valid && bitset_len(session.db.snapshot.state.deleted)>0 then document_delete_command(db.snapshot.state,command,op) else deleted in
+        document_commit(db,if deleted.valid then document_begin_without(db.snapshot,deleted.deleted,db.options)
+          else document_apply(document_begin(db.snapshot),command,db.options,0)) in
       DocumentStep { session=session with { db=db },result=DocResult { status=db.status,value=json_value_int(db.snapshot.state.revision) } }
 fn document_response(result:DocResult) -> Json
   = doc_set(doc_set(doc_object(),"status",json_value_int(result.status)),"value",result.value)
