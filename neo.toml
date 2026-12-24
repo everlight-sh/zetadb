@@ -1,7 +1,12 @@
 [package]
-name = "zetadb"
-version = "0.1.0"
-entry = "src/document_main.neo"
+name = "db"
+version = "0.3.0"
+entry = "src/lib.neo"
+
+[command]
+name = "db"
+entry = "src/command.neo"
+files = ["src", "docs", "README.md", "LICENSE"]
 
 [tool.neo]
 integration = "tests/integration.py"

@@ -5,8 +5,9 @@
 ;   let note=db_get(store,"notes","one") in ...
 ;
 ; The first call opens the directory and later calls in the same process reuse
-; it. A write that returns status 0 is on disk. One process owns a directory
-; at a time (see db_shared for a server with several workers).
+; it. A write that returns status 0 is on disk. db_put creates its collection.
+; One process owns a directory at a time: a web server that uses this library
+; runs one worker (http_workers(1)). Status 16 means another process has it.
 import "document/session.neo"
 import "std:process_slot"
 
@@ -49,6 +50,16 @@ effect(fs,process,unsafe) fn db_create(store:Db,collection:Arr u8 _) -> DocResul
 effect(fs,process,unsafe) fn db_get(store:Db,collection:Arr u8 _,key:Arr u8 _) -> DocResult
   = db_command(store,db_operation("get",collection,concat(",\"key\":",json_quote(key))))
 effect(fs,process,unsafe) fn db_put(store:Db,collection:Arr u8 _,key:Arr u8 _,document:Json) -> DocResult
-  = db_command(store,db_operation("upsert",collection,concat(",\"key\":",json_quote(key),",\"document\":",document.raw)))
+  = let command=db_operation("upsert",collection,concat(",\"key\":",json_quote(key),",\"document\":",document.raw)) in
+    let first=db_command(store,command) in if first.status!=404 then first else
+    let created=db_create(store,collection) in if created.status==0 then db_command(store,command) else created
 effect(fs,process,unsafe) fn db_delete(store:Db,collection:Arr u8 _,key:Arr u8 _) -> DocResult
   = db_command(store,db_operation("delete",collection,concat(",\"key\":",json_quote(key))))
+; The records that match filter, {"key":...,"document":{...}} each, in key
+; order: at most limit, 1 to 10000. A collection without documents has none.
+effect(fs,process,unsafe) fn db_find(store:Db,collection:Arr u8 _,filter:Json,limit:i64) -> DocResult
+  = let found=db_command(store,db_operation("find",collection,concat(",\"filter\":",filter.raw,",\"limit\":",int_text(limit)))) in
+    if found.status==404 then doc_ok(doc_array()) else if found.status!=0 then found else doc_ok(doc_field(found.value,"records"))
+effect(fs,process,unsafe) fn db_all(store:Db,collection:Arr u8 _,limit:i64) -> DocResult = db_find(store,collection,doc_object(),limit)
+effect(fs,process,unsafe) fn db_count(store:Db,collection:Arr u8 _) -> i64
+  = let found=db_command(store,db_operation("count",collection,"")) in if found.status==0 then json_int(found.value).value else 0

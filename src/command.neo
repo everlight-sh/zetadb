@@ -1,0 +1,69 @@
+; neo db: look after a database directory from the terminal.
+import "document/server.neo"
+
+private fn dc_usage() -> Arr u8 _
+  = "usage: neo db COMMAND
+
+  show DIR [COLLECTION]     list collections, or a collection's documents
+  verify DIR                check every document, index and checksum
+  backup DIR FILE           write a consistent copy to a new file
+  restore FILE DIR          create a database from a backup
+  compact DIR               rewrite the file with current documents only
+  serve DIR [PORT]          answer HTTP requests (default port 8080); needs
+                            NEO_DB_TOKEN, a password of at least 16 characters
+
+A database that a program has open cannot be opened here; stop it first, or
+use serve and let the program connect.
+"
+private effect(fs,process) fn dc_fail(message:Arr u8 _) -> unit
+  = let shown=print_error(concat("neo db: ",message,"\n")) in process_exit(1)
+private fn dc_reason(status:i64) -> Arr u8 _
+  = if status==16 then "another program has this database open"
+    else if status==2 then "no such file or directory"
+    else if status==17 then "the destination already exists"
+    else if status==404 then "no such collection"
+    else if status==5 then "the file could not be read or is damaged"
+    else concat("status ",int_text(status))
+private effect(fs,process,unsafe) fn dc_finish(status:i64,borrow message:Arr u8 _) -> unit
+  = if status!=0 then dc_fail(dc_reason(status)) else let shown=print_out(concat(message,"\n")) in noop()
+private fn dc_op(op:Arr u8 n,rest:Arr u8 _) -> Json = json_parse(concat("{\"op\":\"",op,"\"",rest,"}")).value
+; Runs one command on the database, which must exist.
+private effect(fs,process,unsafe) fn dc_run(borrow path:Arr u8 _,command:Json) -> DocResult
+  = if !fs_stat(concat(path,"/documents.axdb"),true).ok then doc_error(2) else
+    let opened=document_open(path,document_options()) in
+    if opened.status!=0 then let status=opened.status in let closed=document_close(opened) in doc_error(status) else
+    let step=document_session_command(document_session(opened),command) in let result=step.result in
+    let closed=document_close_handles(step.session.db) in result
+private effect(fs,process,unsafe) fn dc_show(borrow path:Arr u8 _,collection:OptionBytes) -> unit
+  = if collection.present then
+      let found=dc_run(path,dc_op("find",concat(",\"collection\":",json_quote(collection.value),",\"limit\":10000"))) in
+      if found.status!=0 then dc_fail(dc_reason(found.status)) else
+      let records=json_array_values(doc_field(found.value,"records")) in
+      let shown=loop (i=0, ok=true) while ok && i<len(records) next (i+1,print_out(concat(check i>=0 && i<len(records) in records[i].raw,"\n")).ok) yield ok in
+      if document_bool(found.value,"hasMore") then let note=print_error("(the first 10000 documents)\n") in noop() else noop()
+    else
+      let found=dc_run(path,dc_op("collections","")) in if found.status!=0 then dc_fail(dc_reason(found.status)) else
+      let names=json_object_keys(found.value) in
+      let shown=loop (i=0, ok=true) while ok && i<len(names) next (i+1,print_out(concat(check i>=0 && i<len(names) in names[i],"\n")).ok) yield ok in noop()
+private effect(fs,net,time,env,process,unsafe) fn dc_serve(borrow path:Arr u8 _,port:IntResult) -> unit
+  = let named=env_get("NEO_DB_TOKEN") in let token=if named.present then named.value else env_get("ZETADB_TOKEN").value in
+    if len(token)<16 || str_find(token,"\r").present || str_find(token,"\n").present then dc_fail("set NEO_DB_TOKEN to a password of at least 16 characters") else
+    if !port.ok || port.value<1 || port.value>65535 then dc_fail("the port must be 1 to 65535") else
+    let opened=document_open(path,document_options()) in
+    if opened.status!=0 then let status=opened.status in let closed=document_close(opened) in dc_fail(dc_reason(status)) else
+    let named=env_get("NEO_DB_HOST") in let address=if named.present then named.value else "127.0.0.1" in
+    using listener=tcp_listen_ipv4(address,port.value,128) in
+    if !listener_status(listener).ok then let closed=document_close(opened) in dc_fail(concat("cannot listen on ",address,":",int_text(port.value))) else
+      let shown=print_out(concat("Database ",path," on http://",address,":",int_text(port.value),"\n")) in document_serve(opened,listener,token)
+effect(fs,net,time,env,process,unsafe) fn main() -> unit
+  = let command=cli_arg(1).value in let first=cli_arg(2) in let second=cli_arg(3) in
+    if str_equal(command,"--help") || str_equal(command,"help") then let shown=print_out(dc_usage()) in noop() else
+    if !first.present then let shown=print_error(dc_usage()) in process_exit(2) else
+    if str_equal(command,"show") then dc_show(first.value,second) else
+    if str_equal(command,"verify") then dc_finish(dc_run(first.value,dc_op("verify","")).status,"The database is intact.") else
+    if str_equal(command,"compact") then dc_finish(dc_run(first.value,dc_op("compact",",\"reserve\":true")).status,"Compacted.") else
+    if str_equal(command,"serve") then dc_serve(first.value,if second.present then int_parse(second.value) else int_ok(8080)) else
+    if !second.present then let shown=print_error(dc_usage()) in process_exit(2) else
+    if str_equal(command,"backup") then dc_finish(dc_run(first.value,dc_op("backup",concat(",\"path\":",json_quote(second.value)))).status,concat("Saved ",second.value)) else
+    if str_equal(command,"restore") then dc_finish(document_restore(first.value,second.value,document_options()),concat("Restored ",second.value)) else
+      let shown=print_error(dc_usage()) in process_exit(2)
