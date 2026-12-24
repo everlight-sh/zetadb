@@ -47,14 +47,18 @@ private effect(fs,net,unsafe) fn ds_connect_once(borrow path:Arr u8 _) -> i64
   = let fd=rt_socket(1,1,0) in if fd<0 then -1 else
     let p=stack_alloc(128) in let name=ds_name(path) in let size=ds_address(p,name.path) in
     let connected=size>=0 && rt_connect_size(fd,p,size)>=0 in let released=ds_close(name.folder) in
-    if connected && rt_nonblock(fd)>=0 then fd else let closed=ds_close(fd) in -1
+    if connected && ds_limits(fd) then fd else let closed=ds_close(fd) in -1
+; Calls on a connection wait in the read or write itself, for at most a minute:
+; that is one system call where a socket that does not block needs three.
+private effect(net,unsafe) fn ds_limits(fd:i64) -> bool
+  = let time=stack_alloc(16) in let seconds=store_i64(time,0,60) in let rest=store_i64(time,8,0) in let linux=rt_reuseaddr()==2 in
+    rt_setsockopt(fd,rt_socket_level(),if linux then 20 else 4102,time,16)>=0 && rt_setsockopt(fd,rt_socket_level(),if linux then 21 else 4101,time,16)>=0
 ; A connection, or -1. Waits up to ten seconds for an owner that is starting.
 effect(fs,net,unsafe) fn ds_connect(borrow path:Arr u8 _) -> i64
   = loop(fd=ds_connect_once(path),tries=0) while fd<0 && tries<500 && ds_shared(path)
       next(let paused=ds_pause(20) in ds_connect_once(path),tries+1) yield fd
-; Whether the owner closed an idle connection.
-effect(net,unsafe) fn ds_gone(fd:i64) -> bool
-  = let byte=stack_alloc(8) in if rt_read(fd,byte,1)>=0 then true else let code=ds_error() in code!=rt_again() && code!=4
+; Whether the owner closed an idle connection: nothing else makes it readable.
+effect(net,unsafe) fn ds_gone(fd:i64) -> bool = rt_wait_ready(fd,1,0)!=0
 effect(net,unsafe) fn ds_end(fd:i64) -> unit = ds_close(fd)
 
 ; Reads until buffer holds want bytes. False when the connection ended or
@@ -63,18 +67,16 @@ type DsFill = { at:i64,ok:bool }
 private effect(net,unsafe) fn ds_fill(fd:i64,buffer:ptr,fill:DsFill,room:i64) -> DsFill
   = let count=rt_read(fd,ptr_add(buffer,fill.at),room-fill.at) in
     if count>0 then DsFill { at=fill.at+count,ok=true } else if count==0 then DsFill { at=fill.at,ok=false } else
-    let code=ds_error() in if code==4 then fill else if code!=rt_again() then DsFill { at=fill.at,ok=false } else
-    DsFill { at=fill.at,ok=rt_wait_ready(fd,1,60000)!=0 }
+    DsFill { at=fill.at,ok=ds_error()==4 }
 private effect(net,unsafe) fn ds_read_to(fd:i64,buffer:ptr,fill:DsFill,want:i64,room:i64) -> DsFill
   = loop(state=fill) while state.ok && state.at<want next(ds_fill(fd,buffer,state,room)) yield state
 
 ; sent is false when the owner cannot have run the command: it only runs a
 ; request that arrived whole.
-type DsReply = { ok:bool,sent:bool,result:DocResult }
-private fn ds_failed(sent:bool) -> DsReply = DsReply { ok=false,sent=sent,result=doc_error(5) }
+type DsReply = { ok:bool,sent:bool,status:i64,raw:Arr u8 _ }
+private fn ds_failed(sent:bool) -> DsReply = DsReply { ok=false,sent=sent,status=5,raw="null" }
 private effect(net,unsafe) fn ds_result(p:ptr,length:i64) -> DsReply
-  = check length>=0 in let parsed=json_parse(view(ptr_add(p,16),length)) in
-    if parsed.ok then DsReply { ok=true,sent=true,result=DocResult { status=load_i64(p,8),value=parsed.value } } else ds_failed(true)
+  = check length>=0 in DsReply { ok=true,sent=true,status=load_i64(p,8),raw=byte_slice(view(ptr_add(p,16),length),0,length) }
 effect(net,time,unsafe) fn ds_request(fd:i64,borrow command:Arr u8 _) -> DsReply
   = if !net_send(fd,concat(document_le64(len(command)),command),deadline_after(60000).value).ok then ds_failed(false) else
     let buffer=ax_alloc(16384) in let first=ds_read_to(fd,buffer,DsFill { at=0,ok=true },16,16384) in
@@ -104,7 +106,7 @@ private effect(net,unsafe) fn ds_send(client:DsClient) -> DsClient
 private effect(fs,net,process,unsafe) fn ds_run(move held:DbHeld,client:DsClient,p:ptr,length:i64) -> DsClientStep
   = check length>=0 in let parsed=json_parse(view(p,length)) in
     if !parsed.ok || parsed.value.kind!=6 then DsClientStep { held=held,client=ds_drop(client) } else
-    let step=db_step(held,parsed.value) in let raw=step.result.value.raw in
+    let step=db_run(held,parsed.value) in let raw=if len(step.raw)>0 then step.raw else step.result.value.raw in
     let freed=if client.buffer!=null() then ax_release(client.buffer) else noop() in
     DsClientStep { held=step.held,client=ds_send(ds_idle(client.fd) with { pending=concat(document_le64(len(raw)),document_le64(step.result.status),raw) }) }
 ; A piece of a request: count bytes at p, which the client's buffer does not

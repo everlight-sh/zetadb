@@ -1,13 +1,16 @@
 ; An open database that a process keeps between commands.
-import "document/session.neo"
+import "ordered.neo"
 
 ; Every write adds to the journal. Once it passes limit, the write that did so
 ; replaces it with a journal of the current rows (document_recycle), which is
 ; as crash-safe as a write: the old file stands until the new one is on disk.
 ; The limit is at least eight times the live rows, so the work is a small
 ; constant share of the writing that caused it.
-type DbHeld = { path:Arr u8 _,session:DocumentSession,limit:i64 }
-type DbStep = { held:DbHeld,result:DocResult }
+; keys: the ordered keys of collections that have been listed (ordered.neo).
+type DbHeld = { path:Arr u8 _,session:DocumentSession,limit:i64,keys:Arr DbKeys _ }
+; raw holds the JSON of a result that has not been parsed; then result has only
+; the status.
+type DbStep = { held:DbHeld,result:DocResult,raw:Arr u8 _ }
 private fn db_limit(end:i64) -> i64 = if end<2097152 then 16777216 else if end>1152921504606846975 then end else 8*end
 private effect(fs,process,unsafe) fn db_recycled(move held:DbHeld) -> DbHeld
   = if held.session.db.end<=held.limit then held else
@@ -17,8 +20,18 @@ private fn db_relimited(move held:DbHeld) -> DbHeld = held with {limit=db_limit(
 effect(fs,process,unsafe) fn db_fresh(path:Arr u8 _) -> DbHeld
   = db_opened(path,document_session(document_open(path,document_options())))
 private fn db_opened(path:Arr u8 _,move session:DocumentSession) -> DbHeld
-  = let live=document_state_size(session.db.snapshot.state) in DbHeld { path=path,limit=db_limit(live),session=session }
-effect(fs,process,unsafe) fn db_step(move held:DbHeld,command:Json) -> DbStep
-  = let step=document_session_command(held.session,command) in
-    let result=step.result in let path=held.path in let limit=held.limit in
-    DbStep { held=db_recycled(DbHeld { path=path,limit=limit,session=step.session }),result=result }
+  = let live=document_state_size(session.db.snapshot.state) in DbHeld { path=path,limit=db_limit(live),session=session,keys=arr(i in 0..0) db_keys_none() }
+private effect(fs,process,unsafe) fn db_step(move held:DbHeld,command:Json) -> DbStep
+  = let path=held.path in let limit=held.limit in let keys=held.keys in let before=held.session.db.snapshot.state.revision in
+    if str_equal(json_view_text(json_get_view(command,"op")).value,"list") && document_state_complete(held.session.db.snapshot.state) then
+      let session=held.session in let listed=db_keys_list(keys,session.db.snapshot,command,session.db.options.max_memory) in let page=listed.page in
+      DbStep { held=DbHeld { path=path,limit=limit,session=session,keys=listed.keys },result=doc_error(page.status),raw=page.raw } else
+    let step=document_session_command(held.session,command) in let result=step.result in
+    let after=step.session.db.snapshot.state.revision in
+    let current=if after==before || len(keys)==0 then keys else arr(i in 0..len(keys)) db_keys_after(keys[i],command,before,after) in
+    DbStep { held=db_recycled(DbHeld { path=path,limit=limit,session=step.session,keys=current }),result=result,raw="" }
+; The first command on a database that was opened in part reads the rest of it;
+; list needs that.
+effect(fs,process,unsafe) fn db_run(move held:DbHeld,command:Json) -> DbStep
+  = let first=db_step(held,command) in
+    if first.result.status!=22 || !str_equal(json_view_text(json_get_view(command,"op")).value,"list") || len(first.raw)>0 then first else db_step(first.held,command)

@@ -19,8 +19,11 @@ fn document_session_read_at(borrow session:DocumentSession,borrow command:Json,b
     else if str_equal(op,"find") || str_equal(op,"explain") then document_find(snapshot,collection,command,session.db.options)
     else if str_equal(op,"aggregate") then document_aggregate(snapshot,collection,doc_field(command,"pipeline"),session.db.options)
     else if str_equal(op,"count") then
-      let filtered=doc_filter(document_snapshot_rows(snapshot,collection),document_default(command,"filter",doc_object())) in
-      if !json_get_atom(snapshot.state.catalog,collection).present then doc_error(404) else if filtered.status!=0 then doc_error(filtered.status) else doc_ok(json_value_int(len(filtered.rows)))
+      let filter=document_default(command,"filter",doc_object()) in let valid=doc_validate_filter(filter,0) in
+      if !json_get_atom(snapshot.state.catalog,collection).present then doc_error(404) else if valid!=0 then doc_error(valid) else
+      let live=document_live_range(snapshot.state,collection) in let count=live.range.count in
+      if filter.count==0 then doc_ok(json_value_int(count)) else
+      doc_ok(json_value_int(len(document_find_positions(snapshot.state.records,live.slots,live.range.start,count,false,filter))))
     else if str_equal(op,"collections") then doc_ok(snapshot.state.catalog)
     else if str_equal(op,"watch") then document_watch(snapshot,document_integer(command,"after",0),document_integer(command,"ordinal",9223372036854775807),collection,document_default(command,"filter",doc_object()),document_default(command,"project",doc_object()),document_integer(command,"limit",1000))
     else if str_equal(op,"export") then doc_ok(document_dump(snapshot))

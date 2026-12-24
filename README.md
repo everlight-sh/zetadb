@@ -72,9 +72,23 @@ effect fn main() -> unit
     let shown=print_out(concat(note.value.raw,"\n")) in noop()
 ```
 
-`db_put`, `db_get`, `db_delete`, `db_find`, `db_all` and `db_count` cover the
-common operations; `db_command` runs any command of this document. A write that
-returns status 0 is on disk. The first write creates its collection.
+| Call | What it does |
+|---|---|
+| `db_put(store,collection,key,document)` | saves a document; the first one creates its collection |
+| `db_get(store,collection,key)` | one document, or status 404 |
+| `db_delete(store,collection,key)` | removes one |
+| `db_list(store,collection,after,limit)` | a page of records in key order, after the key `after` |
+| `db_list_back(store,collection,before,limit)` | the same from the end, last first |
+| `db_find(store,collection,filter,limit)` | the records that match a filter |
+| `db_count(store,collection)` | how many documents there are |
+| `db_command(store,command)` | any command of this document |
+
+A write that returns status 0 is on disk. `db_get`, `db_list`, `db_count` and
+writes take the same time in a large collection as in a small one, so choose
+keys in the order you show records: a time that counts down puts new ones
+first. `db_find` looks at every document unless the filter's field has an index
+(`create_index`). An index makes each write slower as the collection grows,
+because a commit copies its table of rows.
 
 One process has the files open. A server with several workers calls
 `db_share(store)` once before it starts them, in its startup hook for example.

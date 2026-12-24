@@ -33,43 +33,51 @@ effect(fs,net,process,unsafe) fn db_share(store:Db) -> IntResult
 ; Slot 0 holds the open database, slot 1 the connection to its owner.
 private type DbLink = { path:Arr u8 _,fd:i64 }
 effect(fs,net,time,process,unsafe) fn db_command(store:Db,command:Json) -> DocResult
+  = let answer=db_answer(store,command) in if len(answer.raw)==0 then answer.result else
+    let parsed=json_parse(answer.raw) in if parsed.ok then answer.result with { value=parsed.value } else doc_error(5)
+; raw is the result's JSON when it has not been parsed, else empty.
+private type DbAnswer = { result:DocResult,raw:Arr u8 _ }
+private effect(fs,net,time,process,unsafe) fn db_answer(store:Db,command:Json) -> DbAnswer
   = if process_slot_filled(0) then db_own(store,command)
     else if !process_slot_filled(1) && !ds_shared(store.path) then db_own(store,command)
     else let asked=db_ask(store,command) in
       ; The program that shared the database ended meanwhile.
-      if asked.status==16 && !ds_shared(store.path) then db_own(store,command) else asked
+      if asked.result.status==16 && !ds_shared(store.path) then db_own(store,command) else asked
 ; A program that has just been stopped may take a moment to let go of its files.
 private effect(fs,net,process,unsafe) fn db_waited(path:Arr u8 _) -> DbHeld
   = loop(held=db_fresh(path),tries=0) while held.session.db.status==16 && tries<25
       next(let closed=document_close(held.session.db) in let paused=ds_pause(20) in db_fresh(path),tries+1) yield held
 ; The failed handle is not kept, so the next call tries again.
-private effect(fs,net,process,unsafe) fn db_own(store:Db,command:Json) -> DocResult
+private effect(fs,net,process,unsafe) fn db_own(store:Db,command:Json) -> DbAnswer
   = let held=if process_slot_filled(0) then process_slot_take::<DbHeld>(0) else db_waited(store.path) in
     let held=if str_equal(held.path,store.path) then held else let closed=document_close(held.session.db) in db_waited(store.path) in
     if held.session.db.poison!=0 then
-      let status=held.session.db.poison in let closed=document_close(held.session.db) in doc_error(status) else
-    let step=db_step(held,command) in let result=step.result in
-    let kept=process_slot_put(0,step.held) in result
-private effect(fs,net,process,unsafe) fn db_link(borrow path:Arr u8 _) -> i64
+      let status=held.session.db.poison in let closed=document_close(held.session.db) in DbAnswer { result=doc_error(status),raw="" } else
+    let step=db_run(held,command) in let answer=DbAnswer { result=step.result,raw=step.raw } in
+    let kept=process_slot_put(0,step.held) in answer
+; A write first checks that the owner still has the kept connection open: a
+; write that fails after it was sent may have been saved.
+private effect(fs,net,process,unsafe) fn db_link(borrow path:Arr u8 _,reads:bool) -> i64
   = if !process_slot_filled(1) then ds_connect(path) else
     let link=process_slot_take::<DbLink>(1) in
-    if str_equal(link.path,path) && !ds_gone(link.fd) then link.fd else let ended=ds_end(link.fd) in ds_connect(path)
+    if str_equal(link.path,path) && (reads || !ds_gone(link.fd)) then link.fd else let ended=ds_end(link.fd) in ds_connect(path)
 ; Requests that wait at the same time in one process (async pages) each have
 ; a connection; one is kept.
 private effect(net,process,unsafe) fn db_keep(path:Arr u8 _,fd:i64) -> unit
   = if process_slot_filled(1) then ds_end(fd) else process_slot_put(1,DbLink { path=path,fd=fd })
 private fn db_reads(borrow command:Json) -> bool
   = let op=json_text(json_get(command,"op").value).value in
-    str_equal(op,"get") || str_equal(op,"find") || str_equal(op,"count") || str_equal(op,"aggregate") || str_equal(op,"collections") ||
+    str_equal(op,"get") || str_equal(op,"list") || str_equal(op,"find") || str_equal(op,"count") || str_equal(op,"aggregate") || str_equal(op,"collections") ||
     str_equal(op,"watch") || str_equal(op,"stats") || str_equal(op,"export") || str_equal(op,"explain") || str_equal(op,"verify")
-private effect(fs,net,time,process,unsafe) fn db_ask(store:Db,command:Json) -> DocResult
-  = let first=db_ask_once(store,command) in
-    if first.ok || first.sent && !db_reads(command) then first.result else db_ask_once(store,command).result
-private effect(fs,net,time,process,unsafe) fn db_ask_once(store:Db,command:Json) -> DsReply
-  = let fd=db_link(store.path) in if fd<0 then DsReply { ok=false,sent=false,result=doc_error(16) } else
+private effect(fs,net,time,process,unsafe) fn db_ask(store:Db,command:Json) -> DbAnswer
+  = let reads=db_reads(command) in let first=db_ask_once(store,command,reads) in
+    let reply=if first.ok || first.sent && !reads then first else db_ask_once(store,command,reads) in
+    DbAnswer { result=doc_error(reply.status),raw=reply.raw }
+private effect(fs,net,time,process,unsafe) fn db_ask_once(store:Db,command:Json,reads:bool) -> DsReply
+  = let fd=db_link(store.path,reads) in if fd<0 then DsReply { ok=false,sent=false,status=16,raw="null" } else
     let reply=ds_request(fd,command.raw) in
     if reply.ok then let kept=db_keep(store.path,fd) in reply else
-    let ended=ds_end(fd) in if reply.sent then reply with { result=doc_error(111) } else reply
+    let ended=ds_end(fd) in if reply.sent then reply with { status=111 } else reply
 ; Closes this process's database or connection.
 effect(fs,net,process,unsafe) fn db_close(store:Db) -> i64
   = let ended=if process_slot_filled(1) then let link=process_slot_take::<DbLink>(1) in ds_end(link.fd) else noop() in
@@ -88,11 +96,36 @@ effect(fs,net,time,process,unsafe) fn db_put(store:Db,collection:Arr u8 _,key:Ar
     let created=db_create(store,collection) in if created.status==0 || created.status==17 then db_command(store,command) else created
 effect(fs,net,time,process,unsafe) fn db_delete(store:Db,collection:Arr u8 _,key:Arr u8 _) -> DocResult
   = db_command(store,db_operation("delete",collection,concat(",\"key\":",json_quote(key))))
+; Up to limit records, 1 to 10000, in key order: the first ones, or those after
+; the key after. The time this takes depends on limit, not on the collection's
+; size, once it has been listed. To have new records first, use keys that count
+; down, or db_list_back. A collection without documents has none.
+type DbRecord = { key:Arr u8 _,document:Json }
+type DbList = { status:i64,records:Arr DbRecord _ }
+effect(fs,net,time,process,unsafe) fn db_list(store:Db,collection:Arr u8 _,after:Arr u8 _,limit:i64) -> DbList
+  = db_listed(store,collection,after,limit,"")
+; The last records first, or those before the key before.
+effect(fs,net,time,process,unsafe) fn db_list_back(store:Db,collection:Arr u8 _,before:Arr u8 _,limit:i64) -> DbList
+  = db_listed(store,collection,before,limit,",\"back\":true")
+private effect(fs,net,time,process,unsafe) fn db_listed(store:Db,collection:Arr u8 _,after:Arr u8 _,limit:i64,back:Arr u8 _) -> DbList
+  = let answer=db_answer(store,db_operation("list",collection,concat(",\"after\":",json_quote(after),",\"limit\":",int_text(limit),back))) in
+    let status=answer.result.status in
+    if status!=0 then DbList { status=if status==404 then 0 else status,records=arr(i in 0..0) db_no_record() } else
+    let decoder=json_field_decoder(arr(i in 0..2) if i==0 then "key" else "document") in
+    let read=loop(fields=json_decode_next(json_decode_array(answer.raw,decoder),decoder),records=vec_empty::<DbRecord>()) while fields.present
+      next(json_decode_next(fields,decoder),vec_push(records,DbRecord { key=json_field_text(fields,0).value,document=json_field_json(fields,1) })) yield records in
+    let count=vec_len(read) in check count>=0 in
+    DbList { status=0,records=arr(i in 0..count) match vec_get(read,i) { None=>db_no_record(),Some(record)=>record } }
+private fn db_no_record() -> DbRecord = DbRecord { key="",document=json_value_null() }
 ; The records that match filter, {"key":...,"document":{...}} each, in key
-; order: at most limit, 1 to 10000. A collection without documents has none.
+; order: at most limit, 1 to 10000. Without an index for the filter's fields
+; this looks at every document of the collection.
 effect(fs,net,time,process,unsafe) fn db_find(store:Db,collection:Arr u8 _,filter:Json,limit:i64) -> DocResult
-  = let found=db_command(store,db_operation("find",collection,concat(",\"filter\":",filter.raw,",\"limit\":",int_text(limit)))) in
+  = if filter.kind==6 && filter.count==0 then db_all(store,collection,limit) else
+    let found=db_command(store,db_operation("find",collection,concat(",\"filter\":",filter.raw,",\"limit\":",int_text(limit)))) in
     if found.status==404 then doc_ok(doc_array()) else if found.status!=0 then found else doc_ok(doc_field(found.value,"records"))
-effect(fs,net,time,process,unsafe) fn db_all(store:Db,collection:Arr u8 _,limit:i64) -> DocResult = db_find(store,collection,doc_object(),limit)
+; The first records as one JSON array of the same form.
+effect(fs,net,time,process,unsafe) fn db_all(store:Db,collection:Arr u8 _,limit:i64) -> DocResult
+  = let found=db_command(store,db_operation("list",collection,concat(",\"limit\":",int_text(limit)))) in if found.status==404 then doc_ok(doc_array()) else found
 effect(fs,net,time,process,unsafe) fn db_count(store:Db,collection:Arr u8 _) -> i64
   = let found=db_command(store,db_operation("count",collection,"")) in if found.status==0 then json_int(found.value).value else 0

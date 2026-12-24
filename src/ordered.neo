@@ -1,0 +1,123 @@
+; The keys of a collection in order, so that a page of a large collection is
+; read without looking at the rest of it.
+;
+; A process that has the database open keeps one DbKeys for each collection
+; that is listed. The first list reads and sorts all keys; every later write
+; of a single document, alone or in a batch, updates them. Anything else that
+; changes the database leaves the keys behind its revision, and the next list
+; makes them anew. Collections that are never listed cost nothing.
+import "document/session.neo"
+
+; Keys are in chunks of at most 512, in order; no chunk is empty. derived: a
+; maintained collection, whose keys follow from writes to another one.
+type DbKeys = { collection:Arr u8 _,derived:bool,revision:i64,chunks:Arr Arr Arr u8 _ _ _ }
+fn db_keys_none() -> DbKeys = DbKeys { collection="",derived=false,revision= -1,chunks=arr(i in 0..0) arr(j in 0..0) "" }
+private type DbPlace = { chunk:i64,at:i64,present:bool }
+
+private fn dk_chunk(borrow chunks:Arr Arr Arr u8 _ _ _,index:i64) -> Arr Arr u8 _ _
+  = if index>=0 && index<len(chunks) then chunks[index] else arr(i in 0..0) ""
+; The first position in keys that is not below key.
+private fn dk_search(borrow keys:Arr Arr u8 _ n,borrow key:Arr u8 _) -> i64
+  = loop(low=0,high=n) while low<high
+      next(let middle=(low+high)/2 in check middle>=0 && middle<n in if doc_compare_bytes(keys[middle],key)<0 then middle+1 else low,
+        let middle=(low+high)/2 in check middle>=0 && middle<n in if doc_compare_bytes(keys[middle],key)<0 then high else middle) yield low
+; The place of key, or the one it would have.
+private fn dk_place(borrow chunks:Arr Arr Arr u8 _ _ _,borrow key:Arr u8 _) -> DbPlace
+  = let chunk=loop(low=0,high=len(chunks)-1) while low<high
+      next(let middle=(low+high+1)/2 in if dk_first_above(chunks,middle,key) then low else middle,
+        let middle=(low+high+1)/2 in if dk_first_above(chunks,middle,key) then middle-1 else high) yield low in
+    let keys=dk_chunk(chunks,chunk) in let at=dk_search(keys,key) in
+    DbPlace { chunk=chunk,at=at,present=at>=0 && at<len(keys) && str_equal(keys[at],key) }
+private fn dk_first_above(borrow chunks:Arr Arr Arr u8 _ _ _,index:i64,borrow key:Arr u8 _) -> bool
+  = let keys=dk_chunk(chunks,index) in len(keys)>0 && doc_compare_bytes(keys[0],key)>0
+private fn dk_slice(borrow keys:Arr Arr u8 _ n,from:i64,to:i64) -> Arr Arr u8 _ _
+  = if from<0 || to>n || to<from then arr(i in 0..0) "" else arr(i in 0..to-from) keys[from+i]
+private fn dk_add(move chunks:Arr Arr Arr u8 _ _ _,borrow key:Arr u8 _) -> Arr Arr Arr u8 _ _ _
+  = if len(chunks)==0 then arr(i in 0..1) arr(j in 0..1) key else
+    let place=dk_place(chunks,key) in if place.present then chunks else
+    let at=place.at in let index=place.chunk in let keys=dk_chunk(chunks,index) in let size=len(keys) in
+    check at>=0 && at<=size && index>=0 && index<len(chunks) in
+    let grown=arr(i in 0..size+1) if i<at then (check i<size in keys[i]) else if i==at then key else (check i>=1 && i-1<size in keys[i-1]) in
+    if size<512 then set(chunks,index,grown) else
+    let half=(size+1)/2 in
+    arr(i in 0..len(chunks)+1) if i==index then dk_slice(grown,0,half) else if i==index+1 then dk_slice(grown,half,size+1)
+      else let from=if i<index then i else i-1 in check from>=0 && from<len(chunks) in chunks[from]
+private fn dk_remove(move chunks:Arr Arr Arr u8 _ _ _,borrow key:Arr u8 _) -> Arr Arr Arr u8 _ _ _
+  = if len(chunks)==0 then chunks else let place=dk_place(chunks,key) in if !place.present then chunks else
+    let at=place.at in let index=place.chunk in let keys=dk_chunk(chunks,index) in let size=len(keys) in
+    check at>=0 && at<size && index>=0 && index<len(chunks) in
+    if size>1 then set(chunks,index,arr(i in 0..size-1) if i<at then keys[i] else (check i+1<size in keys[i+1])) else
+    arr(i in 0..len(chunks)-1) let from=if i<index then i else i+1 in check from>=0 && from<len(chunks) in chunks[from]
+
+private fn dk_new(borrow snapshot:DocumentSnapshot,borrow collection:Arr u8 _) -> DbKeys
+  = let records=snapshot.state.records in let live=document_live_range(snapshot.state,collection) in
+    let count=live.range.count in check count>=0 in
+    let rows=document_find_key_order(arr(i in 0..count) document_find_slot(live.slots,live.range.start,false,i),records) in
+    let size=len(rows) in let chunks=(size+255)/256 in check chunks>=0 in
+    DbKeys { collection=collection,revision=snapshot.state.revision,
+      derived=doc_field(doc_field(snapshot.state.catalog,collection),"source").kind!=1,
+      chunks=arr(c in 0..chunks) let from=c*256 in let last=if from+256<size then 256 else size-from in check last>=0 in
+        arr(i in 0..last) check from+i>=0 && from+i<size in let at=rows[from+i] in check at>=0 && at<len(records) in records[at].key }
+
+; What one successful command does to the keys; without collection and key, or
+; for another operation, valid is false.
+private type DbEdit = { chunks:Arr Arr Arr u8 _ _ _,valid:bool }
+private fn dk_edit(move edit:DbEdit,borrow collection:Arr u8 _,borrow command:Json) -> DbEdit
+  = let op=json_view_text(json_get_view(command,"op")).value in
+    let adds=str_equal(op,"upsert") || str_equal(op,"insert") in let removes=str_equal(op,"delete") in
+    if !adds && !removes && !str_equal(op,"replace") && !str_equal(op,"update") then edit with { valid=false } else
+    let key=json_view_text(json_get_view(command,"key")).value in
+    if len(key)==0 then edit with { valid=false } else
+    if !(adds || removes) || !str_equal(json_view_text(json_get_view(command,"collection")).value,collection) then edit else
+    let chunks=edit.chunks in let valid=edit.valid in
+    DbEdit { chunks=if adds then dk_add(chunks,key) else dk_remove(chunks,key),valid=valid }
+; The keys after a command that took the database from revision before to after.
+fn db_keys_after(keys:DbKeys,borrow command:Json,before:i64,after:i64) -> DbKeys
+  = if keys.derived || keys.revision!=before then keys else
+    let start=DbEdit { chunks=keys.chunks,valid=true } in
+    let edit=if !str_equal(json_view_text(json_get_view(command,"op")).value,"batch") then dk_edit(start,keys.collection,command) else
+      let operations=json_array_values(json_get(command,"operations").value) in
+      loop(i=0,edit=start) while edit.valid && i<len(operations) next(i+1,check i>=0 && i<len(operations) in dk_edit(edit,keys.collection,operations[i])) yield edit in
+    if edit.valid then keys with { chunks=edit.chunks,revision=after } else keys
+
+; ---- lists
+
+; raw is [{"key":...,"document":...},...].
+type DbPage = { status:i64,raw:Arr u8 _ }
+type DbListed = { keys:Arr DbKeys _,page:DbPage }
+private fn dk_page_error(status:i64) -> DbPage = DbPage { status=status,raw="null" }
+private fn dk_next(borrow chunks:Arr Arr Arr u8 _ _ _,place:DbPlace,back:bool) -> DbPlace
+  = if back then (if place.at>0 then place with { at=place.at-1 } else let chunk=place.chunk-1 in DbPlace { chunk=chunk,at=len(dk_chunk(chunks,chunk))-1,present=false })
+    else if place.at+1<len(dk_chunk(chunks,place.chunk)) then place with { at=place.at+1 } else DbPlace { chunk=place.chunk+1,at=0,present=false }
+; Up to limit records after the key after, or from the start when it is empty.
+; With back they are the ones before it, or from the end, last first.
+private fn dk_page(borrow snapshot:DocumentSnapshot,borrow keys:DbKeys,borrow after:Arr u8 _,limit:i64,back:bool,memory:i64) -> DbPage
+  = let chunks=keys.chunks in let records=snapshot.state.records in
+    let last=len(chunks)-1 in
+    let first=if len(after)==0 then (if back then DbPlace { chunk=last,at=len(dk_chunk(chunks,last))-1,present=false } else DbPlace { chunk=0,at=0,present=false }) else
+      let place=dk_place(chunks,after) in if back || place.present then dk_next(chunks,place,back)
+        else if place.at<len(dk_chunk(chunks,place.chunk)) then place else dk_next(chunks,place,false) in
+    let rows=loop(place=first,rows=vec_empty::<i64>()) while vec_len(rows)<limit && place.chunk>=0 && place.chunk<=last && place.at>=0 && place.at<len(dk_chunk(chunks,place.chunk))
+      next(dk_next(chunks,place,back),let held=dk_chunk(chunks,place.chunk) in let at=place.at in check at>=0 && at<len(held) in
+        match document_live_position(snapshot.state,keys.collection,held[at]) { None=>rows,Some(row)=>vec_push(rows,row) }) yield rows in
+    let count=vec_len(rows) in check count>=0 in
+    let slots=arr(i in 0..count) match vec_get(rows,i) { None=> -1,Some(row)=>row } in
+    let size=2+sum(i in 0..count) let row=slots[i] in check row>=0 && row<len(records) in
+      20+(if i==0 then 0 else 1)+doc_value_quoted_size(records[row].key,0,len(records[row].key))+doc_value_text_size(records[row].document) in
+    if size<2 || size>memory then dk_page_error(27) else
+    let written=loop(i=0,state=DocValueWrite { bytes=byte_copy(arr(j in 0..size) u8(0),0,"["),end=1 }) while i<count
+      next(i+1,check i>=0 && i<count in let row=slots[i] in check row>=0 && row<len(records) in
+        let at=state.end in document_find_write_record(state.bytes,at,records[row],i!=0)) yield state in
+    let end=written.end in if end+1!=size then dk_page_error(22) else DbPage { status=0,raw=byte_copy(written.bytes,end,"]") }
+
+fn db_keys_list(move held:Arr DbKeys _,borrow snapshot:DocumentSnapshot,borrow command:Json,memory:i64) -> DbListed
+  = let collection=json_view_text(json_get_view(command,"collection")).value in
+    let after=json_view_text(json_get_view(command,"after")).value in let back=json_get_view(command,"back").kind==2 && str_equal(json_get_view(command,"back").raw,"true") in
+    let size=json_get_atom(command,"limit") in let limit=if size.present && size.integer then size.value else 100 in
+    if limit<1 || limit>10000 then DbListed { keys=held,page=dk_page_error(22) } else
+    if !json_get_atom(snapshot.state.catalog,collection).present then DbListed { keys=held,page=dk_page_error(404) } else
+    let found=loop(i=0,at= -1) while at<0 && i<len(held) next(i+1,check i>=0 && i<len(held) in if str_equal(held[i].collection,collection) then i else -1) yield at in
+    let keys=if found>=0 && (check found<len(held) in held[found].revision==snapshot.state.revision) then held
+      else let made=dk_new(snapshot,collection) in if found>=0 then (check found<len(held) in set(held,found,made)) else push(held,made) in
+    let at=if found>=0 then found else len(keys)-1 in check at>=0 && at<len(keys) in
+    let page=dk_page(snapshot,keys[at],after,limit,back,memory) in DbListed { keys=keys,page=page }
