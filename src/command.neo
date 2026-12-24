@@ -1,5 +1,6 @@
 ; neo db: look after a database directory from the terminal.
 import "document/server.neo"
+import "lib.neo"
 
 private fn dc_usage() -> Arr u8 _
   = "usage: neo db COMMAND
@@ -12,8 +13,8 @@ private fn dc_usage() -> Arr u8 _
   serve DIR [PORT]          answer HTTP requests (default port 8080); needs
                             NEO_DB_TOKEN, a password of at least 16 characters
 
-A database that a program has open cannot be opened here; stop it first, or
-use serve and let the program connect.
+While a program runs, this works on its database if the program shares it
+(db_share). Otherwise stop the program first.
 "
 private effect(fs,process) fn dc_fail(message:Arr u8 _) -> unit
   = let shown=print_error(concat("neo db: ",message,"\n")) in process_exit(1)
@@ -28,13 +29,14 @@ private effect(fs,process,unsafe) fn dc_finish(status:i64,borrow message:Arr u8 
   = if status!=0 then dc_fail(dc_reason(status)) else let shown=print_out(concat(message,"\n")) in noop()
 private fn dc_op(op:Arr u8 n,rest:Arr u8 _) -> Json = json_parse(concat("{\"op\":\"",op,"\"",rest,"}")).value
 ; Runs one command on the database, which must exist.
-private effect(fs,process,unsafe) fn dc_run(borrow path:Arr u8 _,command:Json) -> DocResult
+private effect(fs,net,time,process,unsafe) fn dc_run(borrow path:Arr u8 _,command:Json) -> DocResult
   = if !fs_stat(concat(path,"/documents.axdb"),true).ok then doc_error(2) else
+    if ds_shared(path) then let result=db_command(db(path),command) in let closed=db_close(db(path)) in result else
     let opened=document_open(path,document_options()) in
     if opened.status!=0 then let status=opened.status in let closed=document_close(opened) in doc_error(status) else
     let step=document_session_command(document_session(opened),command) in let result=step.result in
     let closed=document_close_handles(step.session.db) in result
-private effect(fs,process,unsafe) fn dc_show(borrow path:Arr u8 _,collection:OptionBytes) -> unit
+private effect(fs,net,time,process,unsafe) fn dc_show(borrow path:Arr u8 _,collection:OptionBytes) -> unit
   = if collection.present then
       let found=dc_run(path,dc_op("find",concat(",\"collection\":",json_quote(collection.value),",\"limit\":10000"))) in
       if found.status!=0 then dc_fail(dc_reason(found.status)) else

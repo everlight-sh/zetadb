@@ -1,0 +1,28 @@
+; A web server whose workers share one database: tests/shared.py drives it.
+;   shared_server PORT WORKERS   (0 workers: one that owns the database)
+import "../../src/lib.neo"
+import "std:http_server"
+import "std:http_workers"
+import "std:time"
+
+fn field(request:WebRequest,name:Arr u8 n) -> Arr u8 _ = web_query_get(request.query,name).value
+fn reply(result:DocResult) -> WebResponse
+  = web_json(concat("{\"status\":",int_text(result.status),",\"value\":",if len(result.value.raw)>0 then result.value.raw else "null","}"))
+effect fn handle(raw:Arr u8 n) -> Arr u8 _
+  = let request=web_request(raw,0) in let store=db(env_get("DB_DIR").value) in let id=field(request,"id") in
+    let response=
+      if str_equal(request.path,"/get") then reply(db_get(store,"notes",id))
+      else if str_equal(request.path,"/set") then reply(db_put(store,"notes",id,json_parse(concat("{\"v\":",field(request,"v"),"}")).value))
+      else if str_equal(request.path,"/run") && len(request.query)>0 then
+        let body=json_parse(request.body).value in
+        reply(db_put(store,json_text(json_get(body,"collection").value).value,json_text(json_get(body,"key").value).value,json_get(body,"document").value))
+      else if str_equal(request.path,"/run") then reply(db_command(store,json_parse(request.body).value))
+      else if str_equal(request.path,"/slow") then let waited=sleep_ms(300) in web_json("{}")
+      else web_json(concat("{\"worker\":",int_text(process_id()),"}")) in
+    web_encode(response,false)
+effect fn main() -> unit
+  = let port=int_parse(cli_arg(1).value).value in let workers=int_parse(cli_arg(2).value).value in
+    let shared=if workers>0 then db_share(db(env_get("DB_DIR").value)) else int_ok(0) in
+    if !shared.ok then (let shown=print_error(concat("cannot share: ",int_text(shared.error.code),"\n")) in process_exit(5)) else
+    let set=http_workers(if workers>0 then workers else 1) in
+    check port>0 && port<65536 in let served=serve_effect(port,handle) in noop()

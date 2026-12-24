@@ -56,6 +56,50 @@ success; a failed command does not publish a partial transaction. A batch uses
 `{"op":"batch","operations":[...]}`. The parent directory must exist; the DB
 creates its own directory and uses a lock to enforce one owning process.
 
+## Inside an application
+
+As Neo's `db` extension the database is a library and a command.
+`neo add db` adds it to a project:
+
+```neo
+import "pkg:db"
+import "std:json"
+
+effect fn main() -> unit
+  = let store=db("data") in
+    let saved=db_put(store,"notes","one",json_parse("{\"title\":\"Hello\"}").value) in
+    let note=db_get(store,"notes","one") in
+    let shown=print_out(concat(note.value.raw,"\n")) in noop()
+```
+
+`db_put`, `db_get`, `db_delete`, `db_find`, `db_all` and `db_count` cover the
+common operations; `db_command` runs any command of this document. A write that
+returns status 0 is on disk. The first write creates its collection.
+
+One process has the files open. A server with several workers calls
+`db_share(store)` once before it starts them, in its startup hook for example.
+That starts an owner process, and every worker sends it its commands over a
+private socket in the database directory. Without `db_share`, start one worker
+with `http_workers(1)`: a call is then a function call, which is faster, but a
+request that computes for long, such as a password check, holds up all others.
+
+- If the owner crashes, another one starts and recovers the database. Reads are
+  repeated; a write that was cut off returns status 111, because it may or may
+  not be saved.
+- The owner ends when the last process of the program has ended. A new version
+  of a server can start while the old one finishes: it waits up to ten seconds.
+- `neo db` works beside a program that shares its database. Without sharing it
+  says that another program has the database open.
+
+| Command | What it does |
+|---|---|
+| `neo db show DIR [COLLECTION]` | lists collections, or the documents of one |
+| `neo db verify DIR` | checks the whole database |
+| `neo db backup DIR FILE` | saves a copy while programs keep working |
+| `neo db restore FILE DIR` | makes a new database from a backup |
+| `neo db compact DIR` | rewrites the file without old history |
+| `neo db serve DIR [PORT]` | answers HTTP requests; needs `NEO_DB_TOKEN`, a password of at least 16 characters |
+
 ## HTTP and realtime watches
 
 ```sh

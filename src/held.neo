@@ -1,0 +1,24 @@
+; An open database that a process keeps between commands.
+import "document/session.neo"
+
+; Every write adds to the journal. Once it passes limit, the write that did so
+; replaces it with a journal of the current rows (document_recycle), which is
+; as crash-safe as a write: the old file stands until the new one is on disk.
+; The limit is at least eight times the live rows, so the work is a small
+; constant share of the writing that caused it.
+type DbHeld = { path:Arr u8 _,session:DocumentSession,limit:i64 }
+type DbStep = { held:DbHeld,result:DocResult }
+private fn db_limit(end:i64) -> i64 = if end<2097152 then 16777216 else if end>1152921504606846975 then end else 8*end
+private effect(fs,process,unsafe) fn db_recycled(move held:DbHeld) -> DbHeld
+  = if held.session.db.end<=held.limit then held else
+    db_relimited(held with {session=document_session_recycle(held.session)})
+; After a failed attempt (a full disk) the next waits for much more journal.
+private fn db_relimited(move held:DbHeld) -> DbHeld = held with {limit=db_limit(held.session.db.end)}
+effect(fs,process,unsafe) fn db_fresh(path:Arr u8 _) -> DbHeld
+  = db_opened(path,document_session(document_open(path,document_options())))
+private fn db_opened(path:Arr u8 _,move session:DocumentSession) -> DbHeld
+  = let live=document_state_size(session.db.snapshot.state) in DbHeld { path=path,limit=db_limit(live),session=session }
+effect(fs,process,unsafe) fn db_step(move held:DbHeld,command:Json) -> DbStep
+  = let step=document_session_command(held.session,command) in
+    let result=step.result in let path=held.path in let limit=held.limit in
+    DbStep { held=db_recycled(DbHeld { path=path,limit=limit,session=step.session }),result=result }
