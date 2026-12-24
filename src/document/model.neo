@@ -1470,3 +1470,38 @@ fn document_rows_set(move rows:DocumentRows,index:i64,value:DocumentRecord) -> D
   = check index>=0 && index<rows.count && index<len(rows.slots) in DocumentRows {slots=set(rows.slots,index,value),count=rows.count}
 fn document_rows_records(borrow rows:DocumentRows) -> Arr DocumentRecord _
   = let count=rows.count in check count>=0 in if count==len(rows.slots) then rows.slots else arr(i in 0..count) check i>=0 && i<len(rows.slots) in rows.slots[i]
+
+; The rows, their places and the row slots each own one array here, so every
+; change below is made in place unless a snapshot still holds that array.
+private fn document_put_one_rows(move records:Arr DocumentRecord _,at:i64,record:DocumentRecord) -> Arr DocumentRecord _
+  = if at<0 || at>=len(records) then push(records,record) else check at>=0 && at<len(records) in set(records,at,record)
+; Slots are grouped by collection: a new row goes after the rows its
+; collection has, and those behind it move by one.
+private fn document_put_one_slots(move slots:Arr i64 _,place:i64,row:i64) -> Arr i64 _
+  = let grown=push(slots,row) in
+    loop(i=len(grown)-1,out=grown) while i>place && i>0 next(i-1,
+      check i>0 && i<len(out) && i-1>=0 && i-1<len(out) in let moved=out[i-1] in let held=out[i] in
+      let first=set(out,i,moved) in check i-1>=0 && i-1<len(first) in set(first,i-1,held)) yield out
+private fn document_put_one_ranges(move ranges:HashMap<Arr u8 _,DocumentCollectionRange>,borrow names:Arr Arr u8 _ k,borrow collection:Arr u8 _,place:i64) -> HashMap<Arr u8 _,DocumentCollectionRange>
+  = loop(i=0,out=ranges) while i<k next(i+1,check i>=0 && i<k in match hashmap_get(out,names[i]) {None=>out,Some(range)=>
+      if str_equal(names[i],collection) then hashmap_put(out,names[i],range with {count=range.count+1}) else
+      if range.start>=place then hashmap_put(out,names[i],range with {start=range.start+1}) else out}) yield out
+; These pass each field on directly. Naming one first (let slots=read.slots in
+; ...) would count as a second owner, and the change would copy the array.
+private fn document_put_one_cache(move read:DocumentReadCache,borrow records:Arr DocumentRecord _,borrow collection:Arr u8 _,borrow key:Arr u8 _) -> DocumentReadCache
+  = let row=len(records)-1 in let names=read.names in
+    let place=match hashmap_get(read.collections,collection) {None=>row,Some(range)=>range.start+range.count} in
+    DocumentReadCache {names=names,positions=document_positions_put(read.positions,records,collection,key,row),
+      primary_filter=document_primary_filter_append(read.primary_filter,records,row),
+      collections=document_put_one_ranges(read.collections,names,collection,place),slots=document_put_one_slots(read.slots,place,row)}
+private fn document_put_one_history(borrow events:DocumentHistory,floor:i64,borrow added:Arr DocumentEvent n,bytes:i64) -> DocumentHistory
+  = document_history_append_sized(document_history_trim(events,floor),added,bytes)
+private fn document_put_one_state(move state:DocumentState,at:i64,record:DocumentRecord,sequence:i64,floor:i64,borrow events:Arr DocumentEvent n,added:i64,record_bytes:i64) -> DocumentState
+  = if at>=0 then state with {revision=sequence,floor=floor,record_bytes=record_bytes,
+      events=document_put_one_history(state.events,floor,events,added),records=document_put_one_rows(state.records,at,record)} else
+    document_put_one_cached(state with {revision=sequence,floor=floor,record_bytes=record_bytes,
+      events=document_put_one_history(state.events,floor,events,added),records=document_put_one_rows(state.records,at,record)},record)
+private fn document_put_one_cached(move state:DocumentState,record:DocumentRecord) -> DocumentState
+  = state with {read=document_put_one_cache(state.read,state.records,record.collection,record.key)}
+fn document_put_one_snapshot(move snapshot:DocumentSnapshot,at:i64,record:DocumentRecord,sequence:i64,floor:i64,borrow events:Arr DocumentEvent n,added:i64,record_bytes:i64) -> DocumentSnapshot
+  = snapshot with {state=document_put_one_state(snapshot.state,at,record,sequence,floor,events,added,record_bytes)}

@@ -1,0 +1,54 @@
+; The database inside an application: import "pkg:db".
+;
+;   let store=db("data") in
+;   let saved=db_put(store,"notes","one",json_parse("{\"title\":\"Hello\"}").value) in
+;   let note=db_get(store,"notes","one") in ...
+;
+; The first call opens the directory and later calls in the same process reuse
+; it. A write that returns status 0 is on disk. One process owns a directory
+; at a time (see db_shared for a server with several workers).
+import "document/session.neo"
+import "std:process_slot"
+
+sealed type Db = { path:Arr u8 _ }
+fn db(path:Arr u8 n) -> Db = Db { path=path }
+
+; Every write adds to the journal. Once it passes limit, the write that did so
+; replaces it with a journal of the current rows (document_recycle), which is
+; as crash-safe as a write: the old file stands until the new one is on disk.
+; The limit is at least eight times the live rows, so the work is a small
+; constant share of the writing that caused it.
+private type DbHeld = { path:Arr u8 _,session:DocumentSession,limit:i64 }
+private fn db_limit(end:i64) -> i64 = if end<2097152 then 16777216 else if end>1152921504606846975 then end else 8*end
+private effect(fs,process,unsafe) fn db_recycled(move held:DbHeld) -> DbHeld
+  = if held.session.db.end<=held.limit then held else
+    db_relimited(held with {session=document_session_recycle(held.session)})
+; After a failed attempt (a full disk) the next waits for much more journal.
+private fn db_relimited(move held:DbHeld) -> DbHeld = held with {limit=db_limit(held.session.db.end)}
+private effect(fs,process,unsafe) fn db_fresh(path:Arr u8 _) -> DbHeld
+  = db_opened(path,document_session(document_open(path,document_options())))
+private fn db_opened(path:Arr u8 _,move session:DocumentSession) -> DbHeld
+  = let live=document_state_size(session.db.snapshot.state) in DbHeld { path=path,limit=db_limit(live),session=session }
+; Status 16: another process owns the directory. The failed handle is not kept,
+; so the next call tries again.
+effect(fs,process,unsafe) fn db_command(store:Db,command:Json) -> DocResult
+  = let held=if process_slot_filled(0) then process_slot_take::<DbHeld>(0) else db_fresh(store.path) in
+    let held=if str_equal(held.path,store.path) then held else let closed=document_close(held.session.db) in db_fresh(store.path) in
+    if held.session.db.poison!=0 then
+      let status=held.session.db.poison in let closed=document_close(held.session.db) in doc_error(status) else
+    let step=document_session_command(held.session,command) in
+    let result=step.result in let path=held.path in let limit=held.limit in
+    let kept=process_slot_put(0,db_recycled(DbHeld { path=path,limit=limit,session=step.session })) in result
+effect(fs,process,unsafe) fn db_close(store:Db) -> i64
+  = if !process_slot_filled(0) then 0 else let held=process_slot_take::<DbHeld>(0) in document_close(held.session.db)
+
+private fn db_operation(op:Arr u8 n,collection:Arr u8 _,rest:Arr u8 _) -> Json
+  = json_parse(concat("{\"op\":\"",op,"\",\"collection\":",json_quote(collection),rest,"}")).value
+effect(fs,process,unsafe) fn db_create(store:Db,collection:Arr u8 _) -> DocResult
+  = db_command(store,db_operation("create_collection",collection,""))
+effect(fs,process,unsafe) fn db_get(store:Db,collection:Arr u8 _,key:Arr u8 _) -> DocResult
+  = db_command(store,db_operation("get",collection,concat(",\"key\":",json_quote(key))))
+effect(fs,process,unsafe) fn db_put(store:Db,collection:Arr u8 _,key:Arr u8 _,document:Json) -> DocResult
+  = db_command(store,db_operation("upsert",collection,concat(",\"key\":",json_quote(key),",\"document\":",document.raw)))
+effect(fs,process,unsafe) fn db_delete(store:Db,collection:Arr u8 _,key:Arr u8 _) -> DocResult
+  = db_command(store,db_operation("delete",collection,concat(",\"key\":",json_quote(key))))

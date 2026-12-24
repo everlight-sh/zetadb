@@ -1,5 +1,6 @@
 import "maintenance.neo"
 import "point.neo"
+import "put_one.neo"
 
 type DocumentSession = { db:DocumentDB,snapshots:Vec<DocumentSnapshot>,transactions:Vec<DocumentTx>,point_file:Arr u8 _,point_reads:i64 }
 type DocumentStep = { result:DocResult,session:DocumentSession }
@@ -61,7 +62,7 @@ effect(fs,process,unsafe) fn document_session_command(move session:DocumentSessi
     let loaded=document_materialize(session.db) in
     if loaded.poison!=0 then DocumentStep {session=session with {db=loaded},result=doc_error(loaded.poison)} else
     document_session_command_complete(session with {db=loaded},command)
-effect(fs,process,unsafe) fn document_session_command_complete(session:DocumentSession,command:Json) -> DocumentStep
+effect(fs,process,unsafe) fn document_session_command_complete(move session:DocumentSession,command:Json) -> DocumentStep
   = let op=json_view_text(json_get_view(command,"op")).value in
     if str_equal(op,"get") || str_equal(op,"find") then
       DocumentStep { session=session,result=document_session_read(session,command,op) }
@@ -87,14 +88,28 @@ effect(fs,process,unsafe) fn document_session_command_complete(session:DocumentS
       DocumentStep { session=session,result=DocResult { status=status,value=json_value_null() } }
     else if str_equal(op,"verify") then DocumentStep { session=session,result=DocResult { status=document_verify(document_session_view(session,command)),value=json_value_null() } }
     else if str_equal(op,"compact") || str_equal(op,"checkpoint") then
-      let db=if str_equal(op,"compact") then document_compact(session.db) else document_checkpoint(session.db) in DocumentStep { session=session with { db=db },result=DocResult { status=db.status,value=json_value_int(db.snapshot.state.revision) } }
+      let db=if str_equal(op,"compact") then (if json_get_atom(command,"reserve").present then document_recycle(session.db) else document_compact(session.db)) else document_checkpoint(session.db) in DocumentStep { session=session with { db=db },result=DocResult { status=db.status,value=json_value_int(db.snapshot.state.revision) } }
     else if str_equal(op,"import") then
       let tx=document_import_transaction(document_view(session.db),doc_field(command,"data"),session.db.options) in let db=document_commit(session.db,tx) in
       DocumentStep { session=session with { db=db },result=DocResult { status=db.status,value=json_value_int(db.snapshot.state.revision) } }
     else if str_equal(op,"count") || str_equal(op,"aggregate") || str_equal(op,"watch") || str_equal(op,"collections") || str_equal(op,"explain") || str_equal(op,"export") || str_equal(op,"stats") then
       DocumentStep { session=session,result=document_session_read(session,command,op) }
-    else
-      let deleted=document_delete_command(session.db.snapshot.state,command,op) in
+    else document_session_write(session,command,op)
+effect(fs,unsafe) fn document_session_recycle(move session:DocumentSession) -> DocumentSession
+  = session with {db=document_recycle(session.db),point_file="",point_reads=0}
+; A command that changes documents or the catalog.
+private effect(fs,process,unsafe) fn document_session_put(move session:DocumentSession,command:Json,plan:DocumentPutOne) -> DocumentStep
+  = let snapshots=session.snapshots in let transactions=session.transactions in let point_file=session.point_file in let point_reads=session.point_reads in
+    let written=document_put_one(session.db,command,plan) in
+    let session=DocumentSession {db=written.db,snapshots=snapshots,transactions=transactions,point_file=point_file,point_reads=point_reads} in
+    if !written.done then document_session_general(session,command,doc_text(doc_field(command,"op"))) else
+    let status=session.db.status in let revision=session.db.snapshot.state.revision in
+    DocumentStep {session=session,result=DocResult {status=status,value=json_value_int(revision)}}
+private effect(fs,process,unsafe) fn document_session_write(move session:DocumentSession,command:Json,op:Arr u8 _) -> DocumentStep
+  = let plan=document_put_one_plan(session.db,command,op) in
+    if plan.ready then document_session_put(session,command,plan) else document_session_general(session,command,op)
+private effect(fs,process,unsafe) fn document_session_general(session:DocumentSession,command:Json,op:Arr u8 _) -> DocumentStep
+  = let deleted=document_delete_command(session.db.snapshot.state,command,op) in
       let db=if deleted.valid && deleted.plain then document_commit_deletes(session.db,deleted.deleted) else
         let db=document_settled(session.db) in
         let deleted=if deleted.valid && bitset_len(session.db.snapshot.state.deleted)>0 then document_delete_command(db.snapshot.state,command,op) else deleted in

@@ -880,23 +880,42 @@ effect(fs,unsafe) fn document_compact(move db:DocumentDB) -> DocumentDB
   = if document_fd(db)<0 then db with { status=9 } else if db.poison!=0 then db with { status=db.poison } else
     if !document_storage_current(db) then db with { status=409 } else
     document_checkpoint_rewrite(db with {snapshot=document_snapshot(db.origin,document_state_dense(db.snapshot.state))})
-effect(fs,unsafe) fn document_checkpoint_rewrite(move db:DocumentDB) -> DocumentDB
+effect(fs,unsafe) fn document_checkpoint_rewrite(move db:DocumentDB) -> DocumentDB = document_rewrite(db,false)
+; Replace the journal with one that holds the current state and its reserve, so
+; the commits that follow are as fast as in a new file. It is the version 2
+; envelope with a compact snapshot as its first frame, which every reader of
+; version 2 accepts.
+effect(fs,unsafe) fn document_recycle(move db:DocumentDB) -> DocumentDB
+  = if document_fd(db)<0 then db with {status=9} else if db.poison!=0 then db with {status=db.poison} else
+    if !document_storage_current(db) then db with {status=409} else
+    document_rewrite(db with {snapshot=document_snapshot(db.origin,document_state_dense(db.snapshot.state))},true)
+private effect(fs,unsafe) fn document_rewrite(move db:DocumentDB,reserve:bool) -> DocumentDB
   =
     let body=document_compact_encode(db.snapshot.state) in
     if len(body)>db.options.max_transaction then db with { status=27 } else
     let temporary=concat(db.path,"/documents.tmp\0") in let target=concat(db.path,"/documents.axdb\0") in
     let fd=rt_open(data(temporary),rt_open_write()) in if fd<0 then db with { status=5 } else
     let seek=rt_seek(document_fd(db),0) in let header=document_read_bytes(document_fd(db),40) in
-    let prefix=concat("AXDSB004",document_le64(len(body)),document_le64(db.snapshot.state.revision)) in
-    let legacy_prefix=concat(byte_slice(header.value,0,8),document_le64(1),byte_slice(header.value,16,32)) in let legacy_header=concat(legacy_prefix,document_le64(document_checksum(legacy_prefix))) in
-    let start=concat(legacy_header,prefix,document_le64(document_frame_hash(prefix,body))) in let footer=concat(document_le64(len(body)+48),"AXDONE01") in
-    let written=file_write_parts(fd,arr(i in 0..3) if i==0 then start else if i==1 then body else footer) in let synced=written.ok && rt_sync_data(fd)>=0 in let closed=rt_close(fd) in
+    let start=if reserve then 128 else 40 in let end=start+len(body)+48 in
+    let capacity=if reserve then document_reserved_capacity(128,end+32) else end in
+    let revision=db.snapshot.state.revision in let generation=if reserve then revision else 0 in
+    let prefix=concat("AXDSB004",document_le64(len(body)),document_le64(revision)) in
+    let version_prefix=concat(byte_slice(header.value,0,8),document_le64(if reserve then 2 else 1),byte_slice(header.value,16,32)) in
+    let root=if reserve then document_root_encode(end,revision,generation) else "" in
+    let envelope=concat(version_prefix,document_le64(document_checksum(version_prefix)),root,root,if reserve then document_le64(0) else "") in
+    let opening=concat(envelope,prefix,document_le64(document_frame_hash(prefix,body))) in let footer=concat(document_le64(len(body)+48),"AXDONE01") in
+    let written=header.ok && len(header.value)==40 && len(envelope)==start && file_write_parts(fd,arr(i in 0..3) if i==0 then opening else if i==1 then body else footer).ok in
+    let filled=written && (!reserve || document_capacity_fill(fd,end,capacity)>=0) in
+    let synced=filled && rt_sync_data(fd)>=0 in let closed=rt_close(fd) in
     if !synced || closed<0 then db with { status=5 } else
     let renamed=rt_rename(data(temporary),data(target)) in
     if renamed<0 then db with { status=5 } else
     let directory=rt_handle_fd(db.directory,1) in let durable=rt_fsync(directory) in
     let opened=rt_open(data(target),rt_open_update()) in
     if durable<0 || opened<0 then let cleaned=if opened>=0 then rt_close(opened) else 0 in db with { status=5,poison=5 } else
-      let retired=rt_handle_drop(db.fd,1) in let placed=document_compact_placed(body,db.snapshot.state,72) in
+      let retired=rt_handle_drop(db.fd,1) in let placed=document_compact_placed(body,db.snapshot.state,start+32) in
       let state=db.snapshot.state with {records=placed.records,events=document_history_from(placed.events)} in
-      db with { status=0,fd=rt_handle_new(opened,1),end=len(body)+88,reserved=false,capacity=len(body)+88,generation=0,snapshot=document_snapshot(db.origin,state) }
+      db with { status=0,fd=rt_handle_new(opened,1),end=end,reserved=reserve,capacity=capacity,generation=generation,snapshot=document_snapshot(db.origin,state) }
+; Publish one document written in place. See put_one.neo.
+fn document_put_one_publish(move db:DocumentDB,at:i64,record:DocumentRecord,sequence:i64,floor:i64,borrow events:Arr DocumentEvent n,added:i64,record_bytes:i64) -> DocumentDB
+  = db with {snapshot=document_put_one_snapshot(db.snapshot,at,record,sequence,floor,events,added,record_bytes)}

@@ -109,8 +109,12 @@ newer commit merely because both commits fit the same physical file length.
 A `checkpoint` on a reserved (version 2) file whose bytes are mostly live
 writes a reference checkpoint (below). Otherwise, and always for an explicit
 `compact`, the full rewrite emits version 1 compact storage for old-reader
-interoperability. Later appends to that file use the legacy byte stream;
-retaining reserved-space benefits across a full rewrite is future work. Backups
+interoperability. Later appends to that file use the legacy byte stream.
+`{"op":"compact","reserve":true}` rewrites into a reserved file instead: the
+version 2 envelope, a compact snapshot at byte 128 and a fresh reserve. Every
+reader of version 2 accepts it, and the commits that follow stay fast. The
+embedded library (`src/lib.neo`) does this by itself once the journal is eight
+times the size it had after the last rewrite, and at least 16 MiB. Backups
 also retain their existing version 1 representation.
 
 ## Reference checkpoints (`AXDSH005` + `AXDSR005`, version 2 only)
@@ -322,3 +326,13 @@ current typed bytes. Detached validation copies avoid keeping replaced value
 buffers alive. Memory estimates include names, validation bytes and fragments;
 commit/recovery drops optional fragments before rejecting a tight logical budget.
 Immutable snapshots retain their own values and cache state.
+
+## One document written in place
+
+A command that inserts, replaces or upserts one document in a collection of
+more than 64, in a database without indexes and with nothing derived from that
+collection, does not go through the general commit. Its frame is built from the
+current state, written and synced, and then the state is changed in place, so
+the time does not grow with the number of documents. The frame is the one the
+general commit writes; `tests/documents_put_one.py` compares both, byte for
+byte.
