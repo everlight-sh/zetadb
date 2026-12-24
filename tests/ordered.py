@@ -25,7 +25,7 @@ def run(server, model, rng, steps):
     def write(name):
         key = str(rng.randrange(3000)) if rng.random() < .9 else rng.choice(['é', 'a"b', '日本', 'A', 'a', ' '])
         if key in model[name] and rng.random() < .4: model[name].pop(key); return {'op': 'delete', 'collection': name, 'key': key}
-        d = {'n': rng.randrange(1000), 't': 'x"é'}; model[name][key] = d; return {'op': 'upsert', 'collection': name, 'key': key, 'document': d}
+        d = {'n': rng.randrange(1000), 't': ''.join(rng.choices('abcdefgh"\\\n\x01\x1f \x7fé日', [9]*8+[1]*9, k=rng.randrange(40)))}; model[name][key] = d; return {'op': 'upsert', 'collection': name, 'key': key, 'document': d}
     for step in range(steps):
         what = rng.random(); name = rng.choice(['one', 'two'])
         if name not in model: do({'op': 'create_collection', 'collection': name}); model[name] = {}
