@@ -8,10 +8,19 @@ import "std:time"
 fn field(request:WebRequest,name:Arr u8 n) -> Arr u8 _ = web_query_get(request.query,name).value
 fn reply(result:DocResult) -> WebResponse
   = web_json(concat("{\"status\":",int_text(result.status),",\"value\":",if len(result.value.raw)>0 then result.value.raw else "null","}"))
+effect fn rows(list:DbList) -> WebResponse
+  = web_json(concat("{\"status\":",int_text(list.status),",\"worker\":",int_text(process_id()),",\"value\":[",
+      loop(i=0,out="") while i<len(list.records) next(i+1,check i>=0 && i<len(list.records) in
+        concat(out,if i==0 then "" else ",","{\"key\":",json_quote(list.records[i].key),",\"document\":",db_json_text(list.records[i].document),"}")) yield out,"]}"))
 effect fn handle(raw:Arr u8 n) -> Arr u8 _
   = let request=web_request(raw,0) in let store=db(env_get("DB_DIR").value) in let id=field(request,"id") in
     let response=
-      if str_equal(request.path,"/get") then reply(db_get(store,"notes",id))
+      if str_equal(request.path,"/get") then
+        let got=db_get(store,if len(field(request,"in"))==0 then "notes" else field(request,"in"),id) in
+        web_json(concat("{\"status\":",int_text(got.status),",\"v\":",int_text(db_int(got.document,"v")),",\"t\":",json_quote(db_text(got.document,"t")),",\"value\":",db_json_text(got.document),"}"))
+      else if str_equal(request.path,"/list") then rows(db_list(store,field(request,"in"),field(request,"at"),int_parse(field(request,"n")).value))
+      else if str_equal(request.path,"/back") then rows(db_list_back(store,field(request,"in"),field(request,"at"),int_parse(field(request,"n")).value))
+      else if str_equal(request.path,"/find") then rows(db_find(store,field(request,"in"),json_parse(request.body).value,int_parse(field(request,"n")).value))
       else if str_equal(request.path,"/set") then reply(db_put(store,"notes",id,json_parse(concat("{\"v\":",field(request,"v"),"}")).value))
       else if str_equal(request.path,"/run") && len(request.query)>0 then
         let body=json_parse(request.body).value in

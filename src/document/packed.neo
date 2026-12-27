@@ -95,6 +95,14 @@ fn doc_value_get_atom(value:DocValue,borrow key:Arr u8 _) -> JsonAtom
 fn doc_value_json(value:DocValue) -> Json
   = if value.kind==0 then json_none().value else json_parse(doc_value_text(value)).value
 
+; The text of a field that is a string, else "".
+fn doc_value_get_text(borrow value:DocValue,borrow key:Arr u8 _) -> Arr u8 _
+  = let offset=doc_value_field_offset(value,key) in if offset<0 then "" else
+    let at=bytes_le32(value.raw,offset) in if str_byte(value.raw,at)!=4 then "" else
+    byte_slice(value.raw,at+5,at+5+bytes_le32(value.raw,at+1))
+fn doc_value_get_bool(borrow value:DocValue,borrow key:Arr u8 _) -> bool
+  = let offset=doc_value_field_offset(value,key) in offset>=0 && str_byte(value.raw,bytes_le32(value.raw,offset))==8
+
 ; Render into one pre-sized buffer: no per-field Json, integer string or quoted
 ; key allocation. This path is used by RPC/watch serialization and fallbacks.
 fn doc_value_integer_size(value:i64) -> i64

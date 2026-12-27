@@ -10,9 +10,11 @@
 ; program; the owner ignores them, as requests that are still being answered
 ; need it.
 ;
-; A request is its length and a JSON command. A reply is its length, a status
-; and a JSON value. Lengths and statuses are 8 bytes, little endian.
+; A request is its length and a JSON command, or an ask (cache.neo). A reply is
+; its length, a status and a JSON value, or records after an ask. Lengths and
+; statuses are 8 bytes, little endian.
 import "held.neo"
+import "std:process_slot"
 import "std:net"
 import "std:time"
 import "std:io"
@@ -36,6 +38,42 @@ private effect(net,unsafe) fn ds_address(p:ptr,borrow path:Arr u8 n) -> i64
     ; macOS keeps the size in the first byte and the family in the second.
     let named=if load_u8(p,1)==u8(0) then store_u8(p,0,u8(1)) else let size=store_u8(p,0,u8(n+3)) in store_u8(p,1,u8(1)) in
     let copied=memcpy(ptr_add(p,2),data(path),n) in n+3
+
+; ---- the counters
+
+; A page of memory that the program, the keeper and the owner share, so that a
+; worker can tell without a system call whether an answer it kept is still
+; right. The owner adds to a counter after each write and before its reply. A
+; worker reads the counters before it asks, and keeps the answer with their sum:
+; as long as the sum is the same nothing has been written since.
+;   0 whether an owner keeps the counters   8 the counter of all collections
+;   16 the path's length, 24 the path       4096 512 counters of collections
+private fn ds_page_path() -> i64 = 4000
+private effect(process,unsafe) fn ds_page(borrow path:Arr u8 n) -> ptr
+  = let page=process_shared() in if page==null() then page else if load_i64(page,16)!=n || n>ds_page_path() then null() else
+    if str_equal(view(ptr_add(page,24),n),path) then page else null()
+private effect(process,unsafe) fn ds_page_make(borrow path:Arr u8 n) -> unit
+  = if n<1 || n>ds_page_path() then noop() else let page=process_shared_make(8192) in
+    if page==null() || load_i64(page,16)!=0 then noop() else
+    let copied=memcpy(ptr_add(page,24),data(path),n) in store_i64(page,16,n)
+private fn ds_page_slot(borrow collection:Arr u8 _) -> i64 = 4096+8*bit_and(hash_bytes(collection,81985529,2309737967),511)
+; -1 when there are no counters to rely on.
+effect(process,unsafe) fn ds_version(borrow path:Arr u8 _,borrow collection:Arr u8 _) -> i64
+  = let page=ds_page(path) in if page==null() then -1 else if atomic_load_i64(page,0)!=1 then -1 else
+    let all=atomic_load_i64(page,8) in all+atomic_load_i64(page,ds_page_slot(collection))
+effect(process,unsafe) fn ds_page_valid(borrow path:Arr u8 _,valid:bool) -> unit
+  = let page=ds_page(path) in if page==null() then noop() else atomic_store_i64(page,0,if valid then 1 else 0)
+; Only the owner calls this, and there is one.
+private effect(process,unsafe) fn ds_page_add(borrow path:Arr u8 _,at:i64) -> unit
+  = let page=ds_page(path) in if page==null() then noop() else atomic_store_i64(page,at,atomic_load_i64(page,at)+1)
+; A command on one document changes only its collection, unless the database has
+; collections that are computed from others.
+private fn ds_changed(borrow command:Json,borrow catalog:Json) -> i64
+  = let op=json_view_text(json_get_view(command,"op")).value in
+    if !(str_equal(op,"upsert") || str_equal(op,"insert") || str_equal(op,"replace") || str_equal(op,"update") || str_equal(op,"delete")) then 8 else
+    let computed=loop(i=0,found=false) while !found && i<catalog.count
+      next(i+1,doc_field(json_object_value_at(catalog,i).value,"source").kind!=1) yield found in
+    if computed then 8 else ds_page_slot(json_view_text(json_get_view(command,"collection")).value)
 
 ; ---- the other processes
 
@@ -104,11 +142,18 @@ private effect(net,unsafe) fn ds_send(client:DsClient) -> DsClient
     if count<0 then (let code=ds_error() in if code==rt_again() || code==4 then client else ds_drop(client))
     else if client.offset+count==len(pending) then ds_idle(client.fd) else client with { offset=client.offset+count }
 private effect(fs,net,process,unsafe) fn ds_run(move held:DbHeld,client:DsClient,p:ptr,length:i64) -> DsClientStep
-  = check length>=0 in let parsed=json_parse(view(p,length)) in
+  = check length>=0 in if load_u8(p,0)==u8(1) then
+      let read=db_read(held,db_ask_read(view(p,length))) in ds_answer(read.held,client,read.list.status,db_list_bytes(read.list))
+    else let parsed=json_parse(view(p,length)) in
     if !parsed.ok || parsed.value.kind!=6 then DsClientStep { held=held,client=ds_drop(client) } else
+    let before=held.session.db.snapshot.state.revision in
     let step=db_run(held,parsed.value) in let raw=if len(step.raw)>0 then step.raw else step.result.value.raw in
-    let freed=if client.buffer!=null() then ax_release(client.buffer) else noop() in
-    DsClientStep { held=step.held,client=ds_send(ds_idle(client.fd) with { pending=concat(document_le64(len(raw)),document_le64(step.result.status),raw) }) }
+    let counted=if step.held.session.db.snapshot.state.revision==before then noop() else
+      ds_page_add(step.held.path,ds_changed(parsed.value,step.held.session.db.snapshot.state.catalog)) in
+    ds_answer(step.held,client,step.result.status,raw)
+private effect(net,unsafe) fn ds_answer(move held:DbHeld,client:DsClient,status:i64,raw:Arr u8 _) -> DsClientStep
+  = let freed=if client.buffer!=null() then ax_release(client.buffer) else noop() in
+    DsClientStep { held=held,client=ds_send(ds_idle(client.fd) with { pending=concat(document_le64(len(raw)),document_le64(status),raw) }) }
 ; A piece of a request: count bytes at p, which the client's buffer does not
 ; hold yet.
 private effect(net,unsafe) fn ds_keep(client:DsClient,p:ptr,count:i64,want:i64) -> DsClient
@@ -176,6 +221,8 @@ private effect(fs,net,process,unsafe) fn ds_own(borrow path:Arr u8 _,life:i64,re
     if held.session.db.status!=0 then let told=ds_tell(ready,held.session.db.status) in let closed=document_close(held.session.db) in 3 else
     let listener=ds_listen(path) in
     if listener<0 then let told=ds_tell(ready,36) in let closed=document_close(held.session.db) in 3 else
+    ; An owner that crashed may have written without counting it.
+    let counted=ds_page_add(path,8) in let valid=ds_page_valid(path,true) in
     let told=ds_tell(ready,0) in let closed=ds_close(ready) in
     let table=ax_alloc(8192) in let scratch=ax_alloc(65536) in
     let last=loop(round=DsRound { held=held,clients=vec_empty::<DsClient>(),ended=false }) while !round.ended && round.held.session.db.poison==0
@@ -203,12 +250,13 @@ private effect(fs,net,process,unsafe) fn ds_keeper(borrow path:Arr u8 _,life:i64
       let result=i64(load_i32(status,0)) in
       if result==0 || result==768 || ds_ended(life) then false else
       let told=print_error("neo: the database process stopped; starting another\n") in let paused=ds_pause(100) in true) yield running in
-    ax_exit(0)
+    ; Before the lock is free for a program that does not count.
+    let invalid=ds_page_valid(path,false) in ax_exit(0)
 
 ; Starts the owner and returns once it answers: 0, or the reason it does not.
 ; The processes that this one forks afterwards share the database with it.
 effect(fs,net,process,unsafe) fn ds_share(borrow path:Arr u8 _) -> i64
-  = let pair=stack_alloc(16) in if rt_socketpair(pair)<0 then 24 else if rt_socketpair(ptr_add(pair,8))<0 then 24 else
+  = let page=ds_page_make(path) in let pair=stack_alloc(16) in if rt_socketpair(pair)<0 then 24 else if rt_socketpair(ptr_add(pair,8))<0 then 24 else
     let life=i64(load_i32(pair,0)) in let alive=i64(load_i32(pair,4)) in
     let ready=i64(load_i32(pair,8)) in let tell=i64(load_i32(pair,12)) in
     let keeper=rt_fork() in

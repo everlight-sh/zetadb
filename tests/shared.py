@@ -46,6 +46,77 @@ class Server:
             assert time.time() < deadline, 'a process outlived the program'
             time.sleep(.005)
 
+def fresh(s):
+    """Workers keep what they read. After any write has returned, every worker
+    must give the new data, whatever kind of write it was and whoever made it."""
+    run = lambda **c: s.call('/run', c)
+    # Connections stay with the worker that accepted them; enough of them reach all.
+    links = [http.client.HTTPConnection('127.0.0.1', s.port, timeout=30) for _ in range(16)]
+    assert len({s.call('/', connection=c)['worker'] for c in links}) > 1
+    everywhere = lambda path, body=None: [s.call(path, body, c) for c in links]
+    def rows(path, body=None):
+        got = everywhere(path, body); values = [(g['status'], g['value']) for g in got]
+        assert all(v == values[0] for v in values), (path, values)
+        assert values[0][0] == 0, values[0]
+        return {r['key']: r['document'] for r in values[0][1]}
+    paths = lambda name: [(f'/list?in={name}&at=&n=100', None), (f'/back?in={name}&at=&n=100', None), (f'/find?in={name}&n=100', {'on': True}), (f'/find?in={name}&n=100', {})]
+    def agree(name, model):
+        for (path, body) in paths(name)+paths(name)[:1]:
+            want = {k: d for k, d in model.items() if not body or d.get('on') is True}
+            got = rows(path, body); assert got == want, (path, body, got, want)
+            order = sorted(want, reverse=path.startswith('/back')); assert list(got) == order, (path, list(got))
+        for key in ['a', 'b', 'c', 'none']:
+            got = everywhere(f'/get?in={name}&id={key}')
+            assert all((g['status'], g['value']) == ((0, model[key]) if key in model else (404, None)) for g in got), (name, key, got)
+            if key in model: assert got[0]['v'] == model[key].get('v', 0) and got[0]['t'] == model[key].get('t', ''), got[0]
+    agree('kept', {})
+    model = {}; rng = random.Random(5)
+    for step in range(60):
+        key = rng.choice('abcdef'); kind = rng.choice(['put', 'put', 'delete', 'batch', 'update'])
+        document = {'v': step, 't': rng.choice(['', 'é"\\\n', 'x'*300]), 'on': rng.random() < .5, 'in': [1, {'z': None}], 'f': 1.5}
+        if kind == 'put':
+            assert s.call('/run?new=1', {'collection': 'kept', 'key': key, 'document': document})['status'] == 0; model[key] = document
+        elif kind == 'delete':
+            got = run(op='delete', collection='kept', key=key); assert got['status'] in ((0,) if key in model else (0, 404)), (got, key in model); model.pop(key, None)
+        elif kind == 'batch' and 'kept' in run(op='collections')['value']:
+            assert run(op='batch', operations=[{'op': 'upsert', 'collection': 'kept', 'key': k, 'document': document} for k in 'ab'])['status'] == 0
+            model['a'] = model['b'] = document
+        elif kind == 'update' and key in model:
+            got = run(op='replace', collection='kept', key=key, document=document); assert got['status'] == 0, got; model[key] = document
+        agree('kept', model)
+    # A computed collection changes when its source does.
+    got = run(op='create_computed', collection='only', source='kept', pipeline=[{'$match': {'on': True}}]); assert got['status'] == 0, got
+    for step in range(12):
+        model['a'] = {'v': step, 'on': step % 2 == 0}
+        assert s.call('/run?new=1', {'collection': 'kept', 'key': 'a', 'document': model['a']})['status'] == 0
+        assert rows('/list?in=only&at=&n=100') == {k: d for k, d in model.items() if d.get('on')}, step
+    # Dropped, and made again.
+    assert run(op='drop_collection', collection='only')['status'] == 0; assert rows('/list?in=only&at=&n=100') == {}
+    assert run(op='drop_collection', collection='kept')['status'] == 0; agree('kept', {})
+    # Bad limits and filters are refused, and not remembered.
+    for path, body in (('/list?in=notes&at=&n=0', None), ('/list?in=notes&at=&n=10001', None), ('/find?in=notes&n=5', {'v': {'$no': 1}})):
+        assert {g['status'] for g in everywhere(path, body)} == {22}, path
+    # Readers never see less than what was confirmed before they asked, while
+    # owners are killed.
+    confirmed, reads, done = [0], [0], threading.Event()
+    assert s.call('/set?id=clock&v=0')['status'] == 0
+    def reader(link):
+        while not done.is_set():
+            before = confirmed[0]; got = s.call('/get?id=clock', connection=link)
+            assert got['status'] == 0 and got['v'] >= before, (got, before); reads[0] += 1
+    with cf.ThreadPoolExecutor(9) as pool:
+        jobs = [pool.submit(reader, link) for link in links[:8]]
+        begun = time.time(); i = 0; kills = 0
+        while time.time()-begun < 4:
+            i += 1; status = s.call(f'/set?id=clock&v={i}')['status']; assert status in (0, 111), status
+            if status == 0: confirmed[0] = i
+            if time.time()-begun > kills+1: kills += 1; os.kill(s.owner(), signal.SIGKILL)
+            time.sleep(.002)
+        done.set(); [j.result() for j in jobs]
+    assert reads[0] > 500 and confirmed[0] > 100, (reads, confirmed)
+    s.tree = [p for p in s.tree if Path(f'/proc/{p}').exists()]+[s.owner()]
+    return reads[0]
+
 def main():
     binary = build('tests/programs/shared_server.neo', 'zetadb-shared-server')
     command = build('src/command.neo', 'zetadb-command')
@@ -75,10 +146,11 @@ def main():
             text = ''.join(random.choice('abcdefgh') for _ in range(1000))*(size//1000)+'x'*(size%1000)
             assert s.call('/run', {'op': 'upsert', 'collection': 'big', 'key': 'k', 'document': {'t': text}})['status'] == 0
             assert s.call('/run', {'op': 'get', 'collection': 'big', 'key': 'k'})['value'] == {'t': text}
+        fresh(s)
         got = s.call('/run', {'op': 'nonsense'}); assert got['status'] not in (0, 5, 111), got
         # neo db works beside the program; a second program waits, then says so.
         shown = subprocess.run([command, 'show', data, 'notes'], capture_output=True, text=True)
-        assert shown.returncode == 0 and shown.stdout.count('\n') == 12*20+30, shown
+        assert shown.returncode == 0 and shown.stdout.count('\n') == 12*20+30+1, shown
         assert subprocess.run([command, 'verify', data], capture_output=True).returncode == 0
         # The owner is killed while clients write: another starts, confirmed
         # writes stay, and a write that was cut off says that it may not.
@@ -107,7 +179,7 @@ def main():
         # Everything is killed at once, then one worker opens the database itself.
         s2.call('/set?id=last&v=7'); os.killpg(s2.process.pid, signal.SIGKILL); s2.process.wait()
         s3 = Server(binary, data, 0)
-        got = s3.call('/get?id=last'); assert got == {'status': 0, 'value': {'v': 7}}, got
+        got = s3.call('/get?id=last'); assert got['status'] == 0 and got['value'] == {'v': 7}, got
         busy = subprocess.run([command, 'verify', data], capture_output=True, text=True)
         assert busy.returncode == 1 and 'another program' in busy.stderr, busy
         s3.stop()

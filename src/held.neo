@@ -1,5 +1,6 @@
 ; An open database that a process keeps between commands.
 import "ordered.neo"
+import "cache.neo"
 
 ; Every write adds to the journal. Once it passes limit, the write that did so
 ; replaces it with a journal of the current rows (document_recycle), which is
@@ -7,7 +8,8 @@ import "ordered.neo"
 ; The limit is at least eight times the live rows, so the work is a small
 ; constant share of the writing that caused it.
 ; keys: the ordered keys of collections that have been listed (ordered.neo).
-type DbHeld = { path:Arr u8 _,session:DocumentSession,limit:i64,keys:Arr DbKeys _ }
+; cache: answers to reads, by revision (cache.neo).
+type DbHeld = { path:Arr u8 _,session:DocumentSession,limit:i64,keys:Arr DbKeys _,cache:DbCache }
 ; raw holds the JSON of a result that has not been parsed; then result has only
 ; the status.
 type DbStep = { held:DbHeld,result:DocResult,raw:Arr u8 _ }
@@ -20,18 +22,54 @@ private fn db_relimited(move held:DbHeld) -> DbHeld = held with {limit=db_limit(
 effect(fs,process,unsafe) fn db_fresh(path:Arr u8 _) -> DbHeld
   = db_opened(path,document_session(document_open(path,document_options())))
 private fn db_opened(path:Arr u8 _,move session:DocumentSession) -> DbHeld
-  = let live=document_state_size(session.db.snapshot.state) in DbHeld { path=path,limit=db_limit(live),session=session,keys=arr(i in 0..0) db_keys_none() }
+  = let live=document_state_size(session.db.snapshot.state) in DbHeld { path=path,limit=db_limit(live),session=session,keys=arr(i in 0..0) db_keys_none(),cache=db_cache_empty() }
 private effect(fs,process,unsafe) fn db_step(move held:DbHeld,command:Json) -> DbStep
-  = let path=held.path in let limit=held.limit in let keys=held.keys in let before=held.session.db.snapshot.state.revision in
+  = let path=held.path in let limit=held.limit in let keys=held.keys in let cache=held.cache in let before=held.session.db.snapshot.state.revision in
     if str_equal(json_view_text(json_get_view(command,"op")).value,"list") && document_state_complete(held.session.db.snapshot.state) then
       let session=held.session in let listed=db_keys_list(keys,session.db.snapshot,command,session.db.options.max_memory) in let page=listed.page in
-      DbStep { held=DbHeld { path=path,limit=limit,session=session,keys=listed.keys },result=doc_error(page.status),raw=page.raw } else
+      DbStep { held=DbHeld { path=path,limit=limit,session=session,keys=listed.keys,cache=cache },result=doc_error(page.status),raw=page.raw } else
     let step=document_session_command(held.session,command) in let result=step.result in
     let after=step.session.db.snapshot.state.revision in
     let current=if after==before || len(keys)==0 then keys else arr(i in 0..len(keys)) db_keys_after(keys[i],command,before,after) in
-    DbStep { held=db_recycled(DbHeld { path=path,limit=limit,session=step.session,keys=current }),result=result,raw="" }
+    DbStep { held=db_recycled(DbHeld { path=path,limit=limit,session=step.session,keys=current,cache=cache }),result=result,raw="" }
 ; The first command on a database that was opened in part reads the rest of it;
 ; list needs that.
 effect(fs,process,unsafe) fn db_run(move held:DbHeld,command:Json) -> DbStep
   = let first=db_step(held,command) in
     if first.result.status!=22 || !str_equal(json_view_text(json_get_view(command,"op")).value,"list") || len(first.raw)>0 then first else db_step(first.held,command)
+
+type DbReadStep = { held:DbHeld,list:DbList }
+private fn db_rows(borrow records:Arr DocumentRecord _,borrow rows:Arr i64 count,memory:i64) -> DbList
+  = let size=sum(i in 0..count) let row=rows[i] in check row>=0 && row<len(records) in len(records[row].key)+len(records[row].document.raw)+16 in
+    if size>memory then db_no_records(27) else
+    DbList { status=0,records=arr(i in 0..count) let row=rows[i] in check row>=0 && row<len(records) in DbRecord { key=records[row].key,document=records[row].document } }
+; Answers an ask from the open database, or from the cache when it was asked
+; before at this revision.
+effect(fs,process,unsafe) fn db_read(move held:DbHeld,borrow ask:DbAsk) -> DbReadStep
+  = let name=db_ask_name(ask) in let known=db_cache_get(held.cache,name,held.session.db.snapshot.state.revision) in
+    if known.status>=0 then DbReadStep { held=held,list=known } else
+    if !document_state_complete(held.session.db.snapshot.state) then
+      ; stats reads the rest of a database that was opened in part.
+      let step=db_step(held,json_parse("{\"op\":\"stats\"}").value) in let status=step.result.status in
+      if status!=0 then DbReadStep { held=step.held,list=db_no_records(status) } else db_read_now(step.held,ask,name)
+    else db_read_now(held,ask,name)
+private fn db_read_now(move held:DbHeld,borrow ask:DbAsk,name:Arr u8 _) -> DbReadStep
+  = let path=held.path in let limit=held.limit in let session=held.session in let keys=held.keys in let cache=held.cache in
+    let memory=session.db.options.max_memory in
+    if ask.op==2 then
+      let found=db_keys_rows(keys,session.db.snapshot,ask.collection,ask.key,ask.limit,ask.back) in
+      let list=if found.status!=0 then db_no_records(found.status) else db_rows(session.db.snapshot.state.records,found.rows,memory) in
+      db_read_kept(DbHeld { path=path,limit=limit,session=session,keys=found.keys,cache=cache },name,list)
+    else
+      let list=if ask.op==1 then
+          match document_get_value(session.db.snapshot,ask.collection,ask.key) { None=>db_no_records(404),Some(value)=>DbList { status=0,records=arr(i in 0..1) DbRecord { key=ask.key,document=value } } }
+        else if ask.op==3 then
+          let filter=json_parse(ask.filter) in if !filter.ok then db_no_records(22) else
+          let found=document_find_rows(session.db.snapshot,ask.collection,filter.value,ask.limit,session.db.options) in
+          if found.status!=0 then db_no_records(found.status) else db_rows(found.records,found.rows,memory)
+        else db_no_records(22) in
+      db_read_kept(DbHeld { path=path,limit=limit,session=session,keys=keys,cache=cache },name,list)
+private fn db_read_kept(move held:DbHeld,name:Arr u8 _,list:DbList) -> DbReadStep
+  = let path=held.path in let limit=held.limit in let session=held.session in let keys=held.keys in let revision=session.db.snapshot.state.revision in
+    let cache=db_cache_put(held.cache,name,revision,list) in
+    DbReadStep { held=DbHeld { path=path,limit=limit,session=session,keys=keys,cache=cache },list=list }

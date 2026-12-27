@@ -89,9 +89,9 @@ private fn dk_page_error(status:i64) -> DbPage = DbPage { status=status,raw="nul
 private fn dk_next(borrow chunks:Arr Arr Arr u8 _ _ _,place:DbPlace,back:bool) -> DbPlace
   = if back then (if place.at>0 then place with { at=place.at-1 } else let chunk=place.chunk-1 in DbPlace { chunk=chunk,at=len(dk_chunk(chunks,chunk))-1,present=false })
     else if place.at+1<len(dk_chunk(chunks,place.chunk)) then place with { at=place.at+1 } else DbPlace { chunk=place.chunk+1,at=0,present=false }
-; Up to limit records after the key after, or from the start when it is empty.
-; With back they are the ones before it, or from the end, last first.
-private fn dk_page(borrow snapshot:DocumentSnapshot,borrow keys:DbKeys,borrow after:Arr u8 _,limit:i64,back:bool,memory:i64) -> DbPage
+; Where up to limit records after the key after are, or from the start when it
+; is empty. With back they are the ones before it, or from the end, last first.
+private fn dk_rows(borrow snapshot:DocumentSnapshot,borrow keys:DbKeys,borrow after:Arr u8 _,limit:i64,back:bool) -> Arr i64 _
   = let chunks=keys.chunks in let records=snapshot.state.records in
     let last=len(chunks)-1 in
     let first=if len(after)==0 then (if back then DbPlace { chunk=last,at=len(dk_chunk(chunks,last))-1,present=false } else DbPlace { chunk=0,at=0,present=false }) else
@@ -101,7 +101,9 @@ private fn dk_page(borrow snapshot:DocumentSnapshot,borrow keys:DbKeys,borrow af
       next(dk_next(chunks,place,back),let held=dk_chunk(chunks,place.chunk) in let at=place.at in check at>=0 && at<len(held) in
         match document_live_position(snapshot.state,keys.collection,held[at]) { None=>rows,Some(row)=>vec_push(rows,row) }) yield rows in
     let count=vec_len(rows) in check count>=0 in
-    let slots=arr(i in 0..count) match vec_get(rows,i) { None=> -1,Some(row)=>row } in
+    arr(i in 0..count) match vec_get(rows,i) { None=> -1,Some(row)=>(check row>=0 && row<len(records) in row) }
+private fn dk_page(borrow snapshot:DocumentSnapshot,borrow slots:Arr i64 count,memory:i64) -> DbPage
+  = let records=snapshot.state.records in
     let size=2+sum(i in 0..count) let row=slots[i] in check row>=0 && row<len(records) in
       20+(if i==0 then 0 else 1)+doc_value_quoted_size(records[row].key,0,len(records[row].key))+doc_value_text_size(records[row].document) in
     if size<2 || size>memory then dk_page_error(27) else
@@ -110,14 +112,18 @@ private fn dk_page(borrow snapshot:DocumentSnapshot,borrow keys:DbKeys,borrow af
         let at=state.end in document_find_write_record(state.bytes,at,records[row],i!=0)) yield state in
     let end=written.end in if end+1!=size then dk_page_error(22) else DbPage { status=0,raw=byte_copy(written.bytes,end,"]") }
 
-fn db_keys_list(move held:Arr DbKeys _,borrow snapshot:DocumentSnapshot,borrow command:Json,memory:i64) -> DbListed
-  = let collection=json_view_text(json_get_view(command,"collection")).value in
-    let after=json_view_text(json_get_view(command,"after")).value in let back=json_get_view(command,"back").kind==2 && str_equal(json_get_view(command,"back").raw,"true") in
-    let size=json_get_atom(command,"limit") in let limit=if size.present && size.integer then size.value else 100 in
-    if limit<1 || limit>10000 then DbListed { keys=held,page=dk_page_error(22) } else
-    if !json_get_atom(snapshot.state.catalog,collection).present then DbListed { keys=held,page=dk_page_error(404) } else
+type DbRows = { keys:Arr DbKeys _,status:i64,rows:Arr i64 _ }
+fn db_keys_rows(move held:Arr DbKeys _,borrow snapshot:DocumentSnapshot,borrow collection:Arr u8 _,borrow after:Arr u8 _,limit:i64,back:bool) -> DbRows
+  = if limit<1 || limit>10000 then DbRows { keys=held,status=22,rows=arr(i in 0..0) 0 } else
+    if !json_get_atom(snapshot.state.catalog,collection).present then DbRows { keys=held,status=404,rows=arr(i in 0..0) 0 } else
     let found=loop(i=0,at= -1) while at<0 && i<len(held) next(i+1,check i>=0 && i<len(held) in if str_equal(held[i].collection,collection) then i else -1) yield at in
     let keys=if found>=0 && (check found<len(held) in held[found].revision==snapshot.state.revision) then held
       else let made=dk_new(snapshot,collection) in if found>=0 then (check found<len(held) in set(held,found,made)) else push(held,made) in
     let at=if found>=0 then found else len(keys)-1 in check at>=0 && at<len(keys) in
-    let page=dk_page(snapshot,keys[at],after,limit,back,memory) in DbListed { keys=keys,page=page }
+    let rows=dk_rows(snapshot,keys[at],after,limit,back) in DbRows { keys=keys,status=0,rows=rows }
+fn db_keys_list(move held:Arr DbKeys _,borrow snapshot:DocumentSnapshot,borrow command:Json,memory:i64) -> DbListed
+  = let collection=json_view_text(json_get_view(command,"collection")).value in
+    let after=json_view_text(json_get_view(command,"after")).value in let back=json_get_view(command,"back").kind==2 && str_equal(json_get_view(command,"back").raw,"true") in
+    let size=json_get_atom(command,"limit") in let limit=if size.present && size.integer then size.value else 100 in
+    let found=db_keys_rows(held,snapshot,collection,after,limit,back) in
+    let page=if found.status!=0 then dk_page_error(found.status) else dk_page(snapshot,found.rows,memory) in DbListed { keys=found.keys,page=page }
