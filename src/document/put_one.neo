@@ -46,7 +46,9 @@ effect(fs,unsafe) fn document_put_one(move db:DocumentDB,borrow command:Json,bor
     let added=document_event_bytes(event) in
     let resident=document_state_size(db.snapshot.state)+added+record_bytes-db.snapshot.state.record_bytes+64 in
     if len(names)!=1 || !document_put_events_fit(events) || length>document_journal_chunk_size() || length>db.options.max_transaction ||
-       db.end>9223372036854775807-length-48 || n>=db.options.max_records || resident>db.options.max_memory/2 then DocumentPutOneResult {done=false,db=db} else
+       db.end>9223372036854775807-length-48 || n>=db.options.max_records ||
+       ; The tables for reading may double as they grow.
+       resident+document_state_optional_bytes(db.snapshot.state)>db.options.max_memory then DocumentPutOneResult {done=false,db=db} else
     let placed=document_event_offsets_at(events,first,db.end+32,true) in
     let bytes=document_binary_put_encode(floor,names,placed) in
     let written=document_write_commit_frame(db,bytes,"AXDTB005",sequence) in

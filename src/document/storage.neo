@@ -5,47 +5,70 @@ import "compact.neo"
 import "checksum.neo"
 import "reference.neo"
 import "std:fs"
+import "std:process_slot"
 
 ; AXDOC001 is an independent collection/document storage format. No KvDB,
 ; kv_put, legacy store.axkv, or opaque user-value interface is used here.
-sealed type DocumentDB = { status:i64,poison:i64,fd:i64,lock:i64,directory:i64,path:Arr u8 _,origin:Arr u8 _,end:i64,reserved:bool,capacity:i64,generation:i64,snapshot:DocumentSnapshot,options:DocumentOptions }
+; slot: which of the two roots (at 40 and 80) is the newest; the next one goes
+; over the other.
+; A commit writes its frame, then the root that names the new end, and syncs.
+; Commits whose acknowledgements can wait together need one root and one sync for
+; all: behind counts the bytes of frames written since the newest root. They are
+; not saved until document_settle has written the root and synced, and nobody may
+; be told that they are. waits says who sees to that: 0 nobody, so every commit
+; syncs; -1 the caller, always; else the caller, while the replies of an HTTP
+; server's requests wait for the work at that address (std:process_slot).
+sealed type DocumentDB = { status:i64,poison:i64,fd:i64,lock:i64,directory:i64,path:Arr u8 _,origin:Arr u8 _,end:i64,reserved:bool,capacity:i64,generation:i64,slot:i64,behind:i64,waits:i64,snapshot:DocumentSnapshot,options:DocumentOptions }
 fn document_le64(value:i64) -> Arr u8 _
   = arr(i in 0..8) u8(bit_and(shift_right(value,i*8),255))
 effect(fs,unsafe) fn document_fd(borrow db:DocumentDB) -> i64 = rt_handle_fd(db.fd,1)
 effect(fs,unsafe) fn document_close_handles(borrow db:DocumentDB) -> i64
-  = let fd=document_fd(db) in let status=if fd<0 then 9 else if db.poison!=0 then db.poison else if rt_sync_data(fd)<0 then 5 else 0 in
+  = let fd=document_fd(db) in let status=if fd<0 then 9 else if db.poison!=0 then db.poison else
+      if db.behind>0 && !document_root_write(db,fd,db.end,db.snapshot.state.revision,db.generation) || rt_sync_data(fd)<0 then 5 else 0 in
     let data=rt_handle_drop(db.fd,1) in let directory=rt_handle_drop(db.directory,1) in let lock=rt_handle_drop(db.lock,1) in status
+effect(fs,unsafe) fn document_root_write(borrow db:DocumentDB,fd:i64,end:i64,revision:i64,generation:i64) -> bool
+  = let positioned=rt_seek(fd,40+40*(1-db.slot)) in positioned>=0 && file_write(fd,document_root_encode(end,revision,generation)).ok
+fn document_behind_limit() -> i64 = 1048576
+effect(unsafe) fn document_may_wait(borrow db:DocumentDB,length:i64) -> bool
+  = db.waits!=0 && db.reserved && db.options.durable && db.behind+length+48<=document_behind_limit() &&
+    (db.waits== -1 || process_reply_waits_for(db.waits))
+fn document_waiting(move db:DocumentDB,waits:i64) -> DocumentDB = db with {waits=waits}
+; Saves every commit that waits. After a failure the database is poisoned.
+effect(fs,unsafe) fn document_settle(move db:DocumentDB) -> DocumentDB
+  = if db.behind==0 || db.poison!=0 then db else let fd=document_fd(db) in
+    if document_root_write(db,fd,db.end,db.snapshot.state.revision,db.generation) && rt_sync_data(fd)>=0 then db with {status=0,slot=1-db.slot,behind=0}
+    else db with {status=5,poison=5}
 effect(fs,unsafe) fn document_close(move db:DocumentDB) -> i64
   = document_close_handles(db)
 ; unwritten: the newer root names an end past the end of the file, and the file
 ; still has a size it grew to earlier, so the growth of that commit never reached
 ; the disk. Any other size means the file was cut, which is refused.
-type DocumentRoot = {status:i64,end:i64,revision:i64,generation:i64,degraded:bool,unwritten:bool}
+type DocumentRoot = {status:i64,end:i64,revision:i64,generation:i64,degraded:bool,unwritten:bool,slot:i64}
 fn document_root_encode(end:i64,revision:i64,generation:i64) -> Arr u8 _
   = let prefix=concat("AXDRT001",document_le64(end),document_le64(revision),document_le64(generation)) in concat(prefix,document_le64(document_checksum(prefix)))
 fn document_root_decode(borrow bytes:Arr u8 n,capacity:i64) -> DocumentRoot
-  = if n!=40 then DocumentRoot {status=84,end=0,revision=0,generation=0,degraded=true,unwritten=false} else
+  = if n!=40 then DocumentRoot {status=84,end=0,revision=0,generation=0,degraded=true,unwritten=false,slot=0} else
     let end=bytes_le64(bytes,8) in let revision=bytes_le64(bytes,16) in let generation=bytes_le64(bytes,24) in
     let intact=str_equal(byte_slice(bytes,0,8),"AXDRT001") && end>=128 && revision>=0 && generation>=0 && generation==revision && document_checksum(byte_slice(bytes,0,32))==bytes_le64(bytes,32) in
-    DocumentRoot {status=if intact && end<=capacity then 0 else 84,end=end,revision=revision,generation=generation,degraded=false,unwritten=intact && end>capacity}
+    DocumentRoot {status=if intact && end<=capacity then 0 else 84,end=end,revision=revision,generation=generation,degraded=false,unwritten=intact && end>capacity,slot=0}
 effect(fs,unsafe) fn document_root_read(fd:i64,capacity:i64) -> DocumentRoot
   = let positioned=rt_seek(fd,40) in let bytes=document_read_bytes(fd,80) in
-    if positioned<0 || !bytes.ok || len(bytes.value)!=80 then DocumentRoot {status=84,end=0,revision=0,generation=0,degraded=true,unwritten=false} else
-    let first=document_root_decode(byte_slice(bytes.value,0,40),capacity) in let second=document_root_decode(byte_slice(bytes.value,40,80),capacity) in
+    if positioned<0 || !bytes.ok || len(bytes.value)!=80 then DocumentRoot {status=84,end=0,revision=0,generation=0,degraded=true,unwritten=false,slot=0} else
+    let first=document_root_decode(byte_slice(bytes.value,0,40),capacity) in let second=document_root_decode(byte_slice(bytes.value,40,80),capacity) with {slot=1} in
     ; A reference checkpoint republishes the same generation with a longer end.
     let chosen=if first.status==0 && (second.status!=0 || first.generation>second.generation || first.generation==second.generation && first.end>=second.end) then first else second in
     let ahead=if first.unwritten then first else second in
-    let grown=ahead.unwritten && capacity%4096==0 && chosen.status==0 && (ahead.generation==chosen.generation || ahead.generation==chosen.generation+1) in
+    let grown=ahead.unwritten && capacity%4096==0 && chosen.status==0 && ahead.generation>=chosen.generation in
     chosen with {degraded=(first.status!=0 || second.status!=0) && !grown,unwritten=grown}
-; The root the newer one replaced: one commit back, or the same revision before
-; a checkpoint.
+; The root the newer one replaced: as of the sync before the last, or the same
+; revision before a checkpoint.
 effect(fs,unsafe) fn document_root_previous(fd:i64,capacity:i64,borrow newest:DocumentRoot) -> DocumentRoot
-  = let none=DocumentRoot {status=84,end=0,revision=0,generation=0,degraded=false,unwritten=false} in
+  = let none=DocumentRoot {status=84,end=0,revision=0,generation=0,degraded=false,unwritten=false,slot=0} in
     let positioned=rt_seek(fd,40) in let bytes=document_read_bytes(fd,80) in
     if positioned<0 || !bytes.ok || len(bytes.value)!=80 then none else
-    let first=document_root_decode(byte_slice(bytes.value,0,40),capacity) in let second=document_root_decode(byte_slice(bytes.value,40,80),capacity) in
+    let first=document_root_decode(byte_slice(bytes.value,0,40),capacity) in let second=document_root_decode(byte_slice(bytes.value,40,80),capacity) with {slot=1} in
     let older=if first.end==newest.end && first.generation==newest.generation then second else first in
-    if older.status==0 && older.end<newest.end && (older.generation==newest.generation || older.generation+1==newest.generation) then older else none
+    if older.status==0 && older.end<newest.end && older.generation<=newest.generation then older else none
 ; A commit writes its frame and its root with one sync, and a power loss can keep
 ; the root without all of the frame. The file was zeros there, so a sector that
 ; is still all zeros shows a frame that was never written; a frame starts and
@@ -55,16 +78,41 @@ fn document_sector_missing(borrow bytes:Arr u8 n,start:i64) -> bool
       at+512-(start+at)%512,
       let stop=at+512-(start+at)%512 in let end=if stop<n then stop else n in
       loop(i=at,zero=true) while zero && i<end next(i+1,check i>=0 && i<n in bytes[i]==u8(0)) yield zero) yield missing
+; One sync can cover the frames of several commits, and each may have reached
+; the disk or not: look at them one by one. What no length can be read from is
+; looked at as a whole.
+type DocumentFrameWalk = {at:i64,missing:bool}
+private fn document_frames_step(borrow bytes:Arr u8 n,start:i64,at:i64) -> DocumentFrameWalk
+  = let length=if n-at<48 then -1 else bytes_le64(bytes,at+8) in
+    let end=if length<0 || length>n-at-48 then n else at+length+48 in
+    DocumentFrameWalk {at=end,missing=document_sector_missing(byte_slice(bytes,at,end),start+at)}
 effect(fs,unsafe) fn document_frame_missing(fd:i64,start:i64,end:i64) -> bool
   = let positioned=rt_seek(fd,start) in let bytes=document_read_bytes(fd,end-start) in
-    positioned>=0 && bytes.ok && len(bytes.value)==end-start && document_sector_missing(bytes.value,start)
+    positioned>=0 && bytes.ok && len(bytes.value)==end-start &&
+    (loop(walk=DocumentFrameWalk {at=0,missing=false}) while !walk.missing && walk.at<end-start next(document_frames_step(bytes.value,start,walk.at)) yield walk.missing)
+; Frames that were written but never saved, after the end that the root names.
+; They are taken out when the database is opened: a later commit relies on zeros
+; to tell its own missing sectors.
+type DocumentTailClear = {at:i64,ok:bool,written:bool}
+private effect(fs,unsafe) fn document_tail_step(fd:i64,capacity:i64,step:DocumentTailClear) -> DocumentTailClear
+  = let at=step.at in let room=capacity-at in let size=if room<1048576 then room else 1048576 in
+    if size<=0 then step with {ok=false} else
+    let positioned=rt_seek(fd,at) in let bytes=document_read_bytes(fd,size) in
+    if positioned<0 || !bytes.ok || len(bytes.value)!=size then step with {ok=false} else let tail=bytes.value in
+    let zero=loop(i=0,zero=true) while zero && i<len(tail) next(i+8,bytes_le64_or_less(tail,i)==0) yield zero in
+    if zero then step with {at=at+size} else DocumentTailClear {at=at+size,ok=document_unwritten_clear(fd,at,at+size),written=true}
+effect(fs,unsafe) fn document_tail_clear(fd:i64,end:i64,capacity:i64) -> bool
+  = let done=loop(step=DocumentTailClear {at=end,ok=true,written=false}) while step.ok && step.at<capacity next(document_tail_step(fd,capacity,step)) yield step in
+    done.ok && (!done.written || rt_sync_data(fd)>=0)
+private fn bytes_le64_or_less(borrow bytes:Arr u8 n,at:i64) -> i64
+  = if at>=0 && at<=n-8 then bytes_le64(bytes,at) else loop(i=at,total=0) while i<n next(i+1,check i>=0 && i<n in total+i64(bytes[i])) yield total
 ; Takes back a commit that never finished: zeros after the last whole frame, and
 ; both roots naming it.
 effect(fs,unsafe) fn document_unwritten_clear(fd:i64,from:i64,to:i64) -> bool
   = let size=if to-from<268435456 then to-from else 268435456 in
     size<=0 || (check size>=0 in rt_seek(fd,from)>=0 && file_write(fd,arr(i in 0..size) u8(0)).ok)
 effect(fs,unsafe) fn document_storage_current(borrow db:DocumentDB) -> bool
-  = let size=rt_file_size(document_fd(db)) in
+  = if db.behind>0 then true else let size=rt_file_size(document_fd(db)) in
     if !db.reserved then size==db.end else if size!=db.capacity then false else
     let root=document_root_read(document_fd(db),size) in
     root.status==0 && !root.degraded && !root.unwritten && root.end==db.end && root.revision==db.snapshot.state.revision && root.generation==db.generation
@@ -554,10 +602,10 @@ effect(fs,process,unsafe) fn document_open_lazy(path:Arr u8 _,options:DocumentOp
 effect(fs,process,unsafe) fn document_open_mode(path:Arr u8 _,options:DocumentOptions,lazy:bool) -> DocumentDB
   = let empty=document_empty() in
     if !io_path_valid(path) || options.max_memory<1024 || options.max_records<1 || options.max_transaction<1024 || options.max_transaction>268435456 || options.history<1 then
-      DocumentDB { status=22,poison=22,fd= -1,lock= -1,directory= -1,path=path,origin="",end=0,reserved=false,capacity=0,generation=0,snapshot=document_snapshot("",empty),options=options } else
+      DocumentDB { status=22,poison=22,fd= -1,lock= -1,directory= -1,path=path,origin="",end=0,reserved=false,capacity=0,generation=0,slot=0,behind=0,waits=0,snapshot=document_snapshot("",empty),options=options } else
     let terminated=concat(path,"\0") in let made=rt_mkdir(data(terminated)) in
     let marker=concat(path,"/.restore-incomplete\0") in let incomplete=rt_open(data(marker),0) in
-    if incomplete>=0 then let closed=rt_close(incomplete) in DocumentDB { status=84,poison=84,fd= -1,lock= -1,directory= -1,path=path,origin="",end=0,reserved=false,capacity=0,generation=0,snapshot=document_snapshot("",empty),options=options } else
+    if incomplete>=0 then let closed=rt_close(incomplete) in DocumentDB { status=84,poison=84,fd= -1,lock= -1,directory= -1,path=path,origin="",end=0,reserved=false,capacity=0,generation=0,slot=0,behind=0,waits=0,snapshot=document_snapshot("",empty),options=options } else
     let directory=rt_open(data(terminated),0) in let lockpath=concat(path,"/LOCK\0") in let lock=rt_open(data(lockpath),rt_open_update()) in
     let locked=if lock<0 then -1 else rt_flock(lock,6) in
     let filename=concat(path,"/documents.axdb\0") in let fd=if locked<0 then -1 else rt_open(data(filename),rt_open_update()) in
@@ -570,7 +618,7 @@ effect(fs,process,unsafe) fn document_open_mode(path:Arr u8 _,options:DocumentOp
     let version=if header.ok && len(header.value)==40 then bytes_le64(header.value,8) else 0 in
     let valid=header.ok && len(header.value)==40 && str_equal(str_slice(header.value,0,8),"AXDOC001") && (version==1 || version==2) && document_checksum(str_slice(header.value,0,32))==bytes_le64(header.value,32) in
     let capacity=if length==0 then document_initial_capacity() else length in
-    let roots=if valid && version==2 then document_root_read(fd,capacity) else DocumentRoot {status=0,end=capacity,revision= -1,generation=0,degraded=false,unwritten=false} in
+    let roots=if valid && version==2 then document_root_read(fd,capacity) else DocumentRoot {status=0,end=capacity,revision= -1,generation=0,degraded=false,unwritten=false,slot=0} in
     let prefix=if fd<0 || directory<0 || !entropy.ok || !initialized || !valid || roots.status!=0 then DocumentRecovery { status=if locked<0 then 16 else 84,state=empty,end=0 }
       else if version==2 then (if lazy then document_recover_reserved_lazy(fd,roots,options) else document_recover_reserved(fd,roots,options)) else document_recover_range(fd,roots.end,40,options,true) in
     let previous=if version==2 && roots.status==0 && prefix.status==84 && !roots.unwritten then document_root_previous(fd,capacity,roots) else roots with {status=84} in
@@ -580,13 +628,14 @@ effect(fs,process,unsafe) fn document_open_mode(path:Arr u8 _,options:DocumentOp
     let prefix=if missing then document_recover_reserved(fd,roots,options) else prefix in
     let trusted=if prefix.status==0 && version==2 && (prefix.end!=roots.end || prefix.state.revision!=roots.revision) then prefix with {status=84} else prefix in
     let recovered=if trusted.status==0 && version==2 && roots.degraded then document_reserved_salvage(fd,capacity,options,trusted) else trusted in
-    let repaired=if recovered.status!=0 || version!=2 || !roots.degraded && !roots.unwritten then true else
+    let repaired=if recovered.status!=0 || version!=2 then true else
+      if !roots.degraded && !roots.unwritten then document_tail_clear(fd,recovered.end,capacity) else
       if roots.unwritten && !document_unwritten_clear(fd,recovered.end,cleared) then false else
       let root=document_root_encode(recovered.end,recovered.state.revision,recovered.state.revision) in let positioned=rt_seek(fd,40) in
       let written=file_write(fd,concat(root,root)) in positioned>=0 && written.ok && rt_sync_data(fd)>=0 in
     let status=if recovered.status!=0 then recovered.status else if !repaired then 5 else 0 in
     let actual=if status==0 then rt_file_size(fd) else 0 in let positioned=if status==0 then rt_seek(fd,if version==2 then recovered.end else actual) else -1 in
-    DocumentDB { status=status,poison=status,fd=if fd<0 then -1 else rt_handle_new(fd,1),lock=if lock<0 then -1 else rt_handle_new(lock,1),directory=if directory<0 then -1 else rt_handle_new(directory,1),path=path,origin=entropy.value,end=if version==2 then recovered.end else actual,reserved=version==2,capacity=actual,generation=if version==2 then recovered.state.revision else 0,snapshot=document_snapshot(entropy.value,recovered.state),options=options }
+    DocumentDB { status=status,poison=status,fd=if fd<0 then -1 else rt_handle_new(fd,1),lock=if lock<0 then -1 else rt_handle_new(lock,1),directory=if directory<0 then -1 else rt_handle_new(directory,1),path=path,origin=entropy.value,end=if version==2 then recovered.end else actual,reserved=version==2,capacity=actual,generation=if version==2 then recovered.state.revision else 0,slot=roots.slot,behind=0,waits=0,snapshot=document_snapshot(entropy.value,recovered.state),options=options }
 fn document_view(db:DocumentDB) -> DocumentSnapshot = db.snapshot
 
 ; Visit deleted positions in the original physical order, the same order
@@ -765,20 +814,19 @@ effect(fs,unsafe) fn document_commit_seek(borrow db:DocumentDB,fd:i64,capacity:i
 effect(fs,unsafe) fn document_commit_finish(move db:DocumentDB,fd:i64,length:i64,capacity:i64,sequence:i64,status:i64) -> DocumentDB
   = if status!=0 then db with {status=status,poison=status} else
     let next_end=db.end+length+48 in let generation=db.generation+1 in
-    let rooted=!db.reserved || (let positioned=rt_seek(fd,40+40*(generation%2)) in
-      positioned>=0 && file_write(fd,document_root_encode(next_end,sequence,generation)).ok) in
+    if document_may_wait(db,length) then db with {status=0,end=next_end,capacity=capacity,generation=generation,behind=db.behind+length+48} else
+    let rooted=!db.reserved || document_root_write(db,fd,next_end,sequence,generation) in
     let synced=rooted && (!db.options.durable || rt_sync_data(fd)>=0) in
     if !synced then db with {status=5,poison=5} else
-      db with { status=0,end=next_end,capacity=if db.reserved then capacity else next_end,generation=generation }
+      db with { status=0,end=next_end,capacity=if db.reserved then capacity else next_end,generation=generation,slot=1-db.slot,behind=0 }
 effect(fs,unsafe) fn document_write_commit_frame(move db:DocumentDB,move serialized:Arr u8 _,borrow magic:Arr u8 _,sequence:i64) -> DocumentDB
   = let length=len(serialized) in
     let prefix=concat(magic,document_le64(length),document_le64(sequence)) in
     let header=concat(prefix,document_le64(document_frame_hash(prefix,serialized))) in let footer=concat(document_le64(length+48),"AXDONE01") in
     let fd=document_fd(db) in let capacity=document_commit_capacity(db,length) in
     let seek=document_commit_seek(db,fd,capacity,length) in let written=if seek<0 then int_error(5,"seek failed",0)
-      else file_write_parts(fd,arr(i in 0..3) if i==0 then header else if i==1 then serialized else footer) in
-    let status=if !written.ok then written.error.code else
-      if db.reserved && !file_write(fd,arr(i in 0..32) u8(0)).ok then 5 else 0 in
+      else file_write_parts(fd,arr(i in 0..3) if i==0 then header else if i==1 then serialized else if db.reserved then concat(footer,arr(j in 0..32) u8(0)) else footer) in
+    let status=if !written.ok then written.error.code else 0 in
     document_commit_finish(db,fd,length,capacity,sequence,status)
 
 effect(fs,unsafe) fn document_write_commit_stream(move db:DocumentDB,borrow state:DocumentState,
@@ -839,8 +887,7 @@ effect(fs,unsafe) fn document_checkpoint_publish(move db:DocumentDB,borrow parts
     let filled=if expanded<0 || capacity==db.capacity then expanded else document_capacity_fill(document_fd(db),next_end+32,capacity) in
     let seek=if filled<0 then -1 else rt_seek(document_fd(db),db.end) in
     let written=if seek<0 then int_error(5,"seek failed",0) else file_write_parts(document_fd(db),parts) in
-    let rooted=written.ok && (let positioned=rt_seek(document_fd(db),40+40*((db.generation+1)%2)) in
-      positioned>=0 && file_write(document_fd(db),document_root_encode(next_end,state.revision,db.generation)).ok) in
+    let rooted=written.ok && document_root_write(db,document_fd(db),next_end,state.revision,db.generation) in
     let hinted=rooted && (let positioned=rt_seek(document_fd(db),120) in
       positioned>=0 && file_write(document_fd(db),document_le64(hint)).ok) in
     let synced=hinted && (!db.options.durable || rt_sync_data(document_fd(db))>=0) in
@@ -850,7 +897,7 @@ effect(fs,unsafe) fn document_checkpoint_publish(move db:DocumentDB,borrow parts
     ; the shorter length is durable leaves the longer file, which is as valid.
     let kept=if next_end<0 || next_end>4611686018427387903 then capacity else (next_end+32+4095)/4096*4096 in
     let trimmed=if kept<capacity && rt_truncate(document_fd(db),kept)>=0 then kept else capacity in
-    db with {status=0,end=next_end,capacity=trimmed}
+    db with {status=0,end=next_end,capacity=trimmed,slot=1-db.slot,behind=0}
 effect(fs,unsafe) fn document_checkpoint_reference(move db:DocumentDB) -> DocumentDB
   = let state=db.snapshot.state in let bodies=document_reference_encode(state,db.end) in
     let history=bodies.history in let body=bodies.records in let length=len(body) in let history_length=len(history) in
@@ -915,7 +962,7 @@ private effect(fs,unsafe) fn document_rewrite(move db:DocumentDB,reserve:bool) -
     if durable<0 || opened<0 then let cleaned=if opened>=0 then rt_close(opened) else 0 in db with { status=5,poison=5 } else
       let retired=rt_handle_drop(db.fd,1) in let placed=document_compact_placed(body,db.snapshot.state,start+32) in
       let state=db.snapshot.state with {records=placed.records,events=document_history_from(placed.events)} in
-      db with { status=0,fd=rt_handle_new(opened,1),end=end,reserved=reserve,capacity=capacity,generation=generation,snapshot=document_snapshot(db.origin,state) }
+      db with { status=0,fd=rt_handle_new(opened,1),end=end,reserved=reserve,capacity=capacity,generation=generation,slot=0,behind=0,snapshot=document_snapshot(db.origin,state) }
 ; Publish one document written in place. See put_one.neo.
 fn document_put_one_publish(move db:DocumentDB,at:i64,record:DocumentRecord,sequence:i64,floor:i64,borrow events:Arr DocumentEvent n,added:i64,record_bytes:i64) -> DocumentDB
   = db with {snapshot=document_put_one_snapshot(db.snapshot,at,record,sequence,floor,events,added,record_bytes)}

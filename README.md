@@ -181,6 +181,25 @@ frames fail open. Write/sync failures poison the handle. A failed sync has an
 uncertain outcome: inspect the reopened database before retrying. Checkpoints
 sync a temporary file, rename it, then sync the directory. Restore verification
 uses an incomplete marker so an interrupted restore cannot be opened as valid.
+
+In the handlers of an HTTP server on Linux (epoll or io_uring), the saves of
+requests that the server handles together share one sync. Each
+writes its frame; then one root names the last of them, one sync covers them
+all, and only then do the replies go out. So the rule for a client is the same
+as before: a reply means that what the handler saved is on disk. Whatever else a
+handler sends elsewhere waits for the same sync. If the sync fails, every client
+of the group gets a plain 500 and the database is poisoned. A handler itself
+sees status 0 before the sync. With several worker processes the owner of the
+database does the same for all of them, one sync for each settle request.
+Everywhere else (a program without a server, macOS, the poll loop, io_uring
+before Linux 6.0, async pages and streams) each save syncs before it returns.
+
+After a power loss a database shows either all commits of the last group or none
+of them. A sector that is still zeros in one of the group's frames shows that
+the sync never finished; the database then goes back to the root before it, and
+remains of frames after the last root are cleared when the file is opened.
+`tests/documents_group_commits.py` checks this with random mixes of written and
+lost sectors.
 New writes use typed binary journal (`AXDTB003`) and compact checkpoint
 (`AXDSB004`) frames. A commit that only inserts and replaces documents in
 collections without index entries writes a smaller put frame (`AXDTB005`),

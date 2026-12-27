@@ -1,0 +1,24 @@
+; Commits that wait for one save (tests/documents_group_commits.py).
+; DIRECTORY COMMANDS.json: runs the commands on a database whose caller sees to
+; the saving; {"op":"settle"} saves. Ends without saving what still waits, as a
+; crash would.
+import "../../src/document/session.neo"
+import "std:io"
+
+type GroupRun = {session:DocumentSession,cursor:JsonTokens}
+effect(fs,time,process,unsafe) fn group_step(move session:DocumentSession,borrow command:Json) -> DocumentSession
+  = if str_equal(json_view_text(json_get_view(command,"op")).value,"settle") then
+      let settled=document_session_settle(session) in
+      let shown=print_out(concat("{\"status\":",int_text(settled.db.poison),",\"value\":null}\n")) in settled
+    else
+      let step=document_session_command(session,command) in
+      let raw=if step.result.value.kind==0 then "null" else step.result.value.raw in
+      let shown=print_out(concat("{\"status\":",int_text(step.result.status),",\"value\":",raw,"}\n")) in step.session
+effect(fs,time,env,process,unsafe) fn main() -> unit
+  = let commands=json_parse(fs_read(cli_arg(2).value).value).value in
+    let session=document_session(document_waiting(document_open(cli_arg(1).value,document_options()), -1)) in
+    if session.db.status!=0 then process_exit(2) else
+    let run=loop(run=GroupRun {session=session,cursor=json_tokens_next(json_tokens(commands))}) while run.cursor.present && run.cursor.kind!= -5 next(
+      let taken=json_tokens_take_json(run.cursor) in GroupRun {session=group_step(run.session,taken.value),cursor=taken.cursor}) yield run in
+    let ended=run.session in
+    process_exit(if ended.db.poison!=0 then 5 else 0)

@@ -38,7 +38,9 @@ effect(fs,net,process,unsafe) fn db_share(store:Db) -> IntResult
 ; Slot 0 holds the open database, slot 1 the connection to its owner.
 ; and what this process has read through it; fd is -1 while a request uses the
 ; connection. served counts the reads that needed no request.
-private type DbLink = { path:Arr u8 _,fd:i64,cache:DbCache,served:i64 }
+; unsaved: 1 when the owner has answered from commits that it has not saved yet,
+; 2 when the connection was lost then, so that nobody knows whether they are.
+private type DbLink = { path:Arr u8 _,fd:i64,cache:DbCache,served:i64,unsaved:i64 }
 effect(fs,net,time,process,unsafe) fn db_command(store:Db,command:Json) -> DocResult
   = let answer=db_answer(store,command) in if len(answer.raw)==0 then answer.result else
     let parsed=json_parse(answer.raw) in if parsed.ok then answer.result with { value=parsed.value } else doc_error(5)
@@ -52,12 +54,33 @@ private effect(fs,net,time,process,unsafe) fn db_answer(store:Db,command:Json) -
       if asked.result.status==16 && !ds_shared(store.path) then db_own(store,command) else asked
 ; A program that has just been stopped may take a moment to let go of its files.
 private effect(fs,net,process,unsafe) fn db_waited(path:Arr u8 _) -> DbHeld
-  = loop(held=db_fresh(path),tries=0) while held.session.db.status==16 && tries<25
-      next(let closed=document_close(held.session.db) in let paused=ds_pause(20) in db_fresh(path),tries+1) yield held
+  = loop(held=db_fresh(path,db_waits()),tries=0) while held.session.db.status==16 && tries<25
+      next(let closed=document_close(held.session.db) in let paused=ds_pause(20) in db_fresh(path,db_waits()),tries+1) yield held
+; In a handler of an HTTP server a save does not sync the disk itself. The reply
+; waits, with those of the other requests that the server handles together, for
+; db_saved, which syncs once for all of them. A reply that was sent means that
+; what the handler saved is on disk, as before; so does anything that the
+; handler sends elsewhere, which also waits for db_saved. Anywhere else a save
+; syncs before it returns.
+private effect(fs,net,time,process,unsafe) fn db_saved(input:Arr u8 _) -> Arr u8 _
+  = let own=if !process_slot_filled(0) then true else
+      let held=db_settle(process_slot_take::<DbHeld>(0)) in let saved=held.session.db.poison==0 in let kept=process_slot_put(0,held) in saved in
+    if !process_slot_filled(1) then (if own then "1" else "") else
+    let link=process_slot_take::<DbLink>(1) in
+    if link.unsaved==0 then let kept=process_slot_put(1,link) in if own then "1" else "" else
+    let reply=if link.unsaved!=1 || link.fd<0 then DsReply { ok=false,sent=false,status=5,raw="",unsaved=false } else ds_request(link.fd,ds_settle_request(),true) in
+    if reply.ok && reply.status==0 then let kept=process_slot_put(1,link with { unsaved=0 }) in if own then "1" else "" else
+    let ended=ds_end(link.fd) in let kept=process_slot_put(1,db_link_new(link.path, -1)) in ""
+private effect(process,unsafe) fn db_waits() -> i64 = ptr_to_i64(callback_address(function(db_saved)))
+; Closes a database after what waits for it.
+private effect(fs,net,process,unsafe) fn db_shut(move held:DbHeld) -> i64
+  = if held.session.db.behind==0 then document_close(held.session.db) else
+    let kept=process_slot_put(0,held) in let settled=rt_hold_settle() in
+    let held=process_slot_take::<DbHeld>(0) in document_close(held.session.db)
 ; The failed handle is not kept, so the next call tries again.
 private effect(fs,net,process,unsafe) fn db_open(store:Db) -> DbHeld
   = if process_slot_filled(0) then
-      let held=process_slot_take::<DbHeld>(0) in if str_equal(held.path,store.path) then held else let closed=document_close(held.session.db) in db_opening(store)
+      let held=process_slot_take::<DbHeld>(0) in if str_equal(held.path,store.path) then held else let closed=db_shut(held) in db_opening(store)
     else db_opening(store)
 ; Nobody counts the writes of a process that has the database for itself.
 private effect(fs,net,process,unsafe) fn db_opening(store:Db) -> DbHeld
@@ -65,20 +88,21 @@ private effect(fs,net,process,unsafe) fn db_opening(store:Db) -> DbHeld
 private effect(fs,net,process,unsafe) fn db_own(store:Db,command:Json) -> DbAnswer
   = let held=db_open(store) in
     if held.session.db.poison!=0 then
-      let status=held.session.db.poison in let closed=document_close(held.session.db) in DbAnswer { result=doc_error(status),raw="" } else
+      let status=held.session.db.poison in let closed=db_shut(held) in DbAnswer { result=doc_error(status),raw="" } else
+    let waits=!db_reads(command) && process_reply_after(function(db_saved)) in
     let step=db_run(held,command) in let answer=DbAnswer { result=step.result,raw=step.raw } in
     let kept=process_slot_put(0,step.held) in answer
 private effect(fs,net,process,unsafe) fn db_own_read(store:Db,borrow ask:DbAsk) -> DbList
   = let held=db_open(store) in
     if held.session.db.poison!=0 then
-      let status=held.session.db.poison in let closed=document_close(held.session.db) in db_no_records(status) else
+      let status=held.session.db.poison in let closed=db_shut(held) in db_no_records(status) else
     let step=db_read(held,ask) in let list=step.list in let kept=process_slot_put(0,step.held) in list
 private effect(fs,net,time,process,unsafe) fn db_typed(store:Db,borrow ask:DbAsk) -> DbList
   = if process_slot_filled(0) then db_own_read(store,ask)
     else if !process_slot_filled(1) && !ds_shared(store.path) then db_own_read(store,ask)
     else let list=db_link_read(store.path,ask) in
       if list.status==16 && !ds_shared(store.path) then db_own_read(store,ask) else list
-private fn db_link_new(path:Arr u8 _,fd:i64) -> DbLink = DbLink { path=path,fd=fd,cache=db_cache_empty(),served=0 }
+private fn db_link_new(path:Arr u8 _,fd:i64) -> DbLink = DbLink { path=path,fd=fd,cache=db_cache_empty(),served=0,unsaved=0 }
 private effect(net,process,unsafe) fn db_link_take(path:Arr u8 _) -> DbLink
   = if !process_slot_filled(1) then db_link_new(path, -1) else
     let link=process_slot_take::<DbLink>(1) in
@@ -93,17 +117,22 @@ private effect(fs,net,time,process,unsafe) fn db_link_read(path:Arr u8 _,borrow 
     let kept=process_slot_put(1,link with { served=served }) in
     let first=db_exchange(path,name,true) in let reply=if first.ok then first else db_exchange(path,name,true) in
     let list=if reply.status!=0 then db_no_records(reply.status) else db_list_read(reply.raw) in
-    let link=db_link_take(path) in let fd=link.fd in let served=link.served in
-    let kept=process_slot_put(1,DbLink { path=path,fd=fd,cache=db_cache_put(link.cache,name,version,list),served=served }) in list
+    let link=db_link_take(path) in let fd=link.fd in let served=link.served in let unsaved=link.unsaved in
+    let kept=process_slot_put(1,DbLink { path=path,fd=fd,cache=db_cache_put(link.cache,name,version,list),served=served,unsaved=unsaved }) in list
 ; A write first checks that the owner still has the kept connection open: a
 ; write that fails after it was sent may have been saved.
 private effect(fs,net,process,unsafe) fn db_link(path:Arr u8 _,reads:bool) -> i64
   = let link=db_link_take(path) in let fd=link.fd in let kept=process_slot_put(1,link with { fd= -1 }) in
-    if fd<0 then ds_connect(path) else if reads || !ds_gone(fd) then fd else let ended=ds_end(fd) in ds_connect(path)
+    if fd<0 then ds_connect(path) else if reads || !ds_gone(fd) then fd else let ended=db_lost(path,fd) in ds_connect(path)
+private effect(fs,net,process,unsafe) fn db_lost(path:Arr u8 _,fd:i64) -> unit
+  = let ended=ds_end(fd) in let link=db_link_take(path) in process_slot_put(1,if link.unsaved==1 then link with { unsaved=2 } else link)
 ; Requests that wait at the same time in one process (async pages) each have
 ; a connection; one is kept.
 private effect(net,process,unsafe) fn db_keep(path:Arr u8 _,fd:i64) -> unit
   = let link=db_link_take(path) in if link.fd>=0 then let kept=process_slot_put(1,link) in ds_end(fd) else process_slot_put(1,link with { fd=fd })
+private effect(net,process,unsafe) fn db_unsaved(path:Arr u8 _) -> unit
+  = let link=db_link_take(path) in let marked=process_slot_put(1,if link.unsaved==0 then link with { unsaved=1 } else link) in
+    let waits=process_reply_after(function(db_saved)) in check waits in noop()
 private fn db_reads(borrow command:Json) -> bool
   = let op=json_text(json_get(command,"op").value).value in
     str_equal(op,"get") || str_equal(op,"list") || str_equal(op,"find") || str_equal(op,"count") || str_equal(op,"aggregate") || str_equal(op,"collections") ||
@@ -113,14 +142,15 @@ private effect(fs,net,time,process,unsafe) fn db_ask(store:Db,command:Json) -> D
     let reply=if first.ok || first.sent && !reads then first else db_exchange(store.path,command.raw,reads) in
     DbAnswer { result=doc_error(reply.status),raw=reply.raw }
 private effect(fs,net,time,process,unsafe) fn db_exchange(path:Arr u8 _,borrow request:Arr u8 _,reads:bool) -> DsReply
-  = let fd=db_link(path,reads) in if fd<0 then DsReply { ok=false,sent=false,status=16,raw="null" } else
-    let reply=ds_request(fd,request) in
-    if reply.ok then let kept=db_keep(path,fd) in reply else
-    let ended=ds_end(fd) in if reply.sent then reply with { status=111 } else reply
+  = let fd=db_link(path,reads) in if fd<0 then DsReply { ok=false,sent=false,status=16,raw="null",unsaved=false } else
+    let reply=ds_request(fd,request,process_reply_can()) in
+    if reply.ok then let kept=db_keep(path,fd) in let waits=if reply.unsaved then db_unsaved(path) else noop() in reply else
+    let ended=db_lost(path,fd) in if reply.sent then reply with { status=111 } else reply
 ; Closes this process's database or connection.
 effect(fs,net,process,unsafe) fn db_close(store:Db) -> i64
-  = let ended=if process_slot_filled(1) then let link=process_slot_take::<DbLink>(1) in ds_end(link.fd) else noop() in
-    if !process_slot_filled(0) then 0 else let held=process_slot_take::<DbHeld>(0) in document_close(held.session.db)
+  = let settled=rt_hold_settle() in
+    let ended=if process_slot_filled(1) then let link=process_slot_take::<DbLink>(1) in ds_end(link.fd) else noop() in
+    if !process_slot_filled(0) then 0 else let held=process_slot_take::<DbHeld>(0) in let status=document_close(held.session.db) in if status==0 && !settled then 5 else status
 
 private fn db_operation(op:Arr u8 n,collection:Arr u8 _,rest:Arr u8 _) -> Json
   = json_parse(concat("{\"op\":\"",op,"\",\"collection\":",json_quote(collection),rest,"}")).value

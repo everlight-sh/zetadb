@@ -19,8 +19,13 @@ private effect(fs,process,unsafe) fn db_recycled(move held:DbHeld) -> DbHeld
     db_relimited(held with {session=document_session_recycle(held.session)})
 ; After a failed attempt (a full disk) the next waits for much more journal.
 private fn db_relimited(move held:DbHeld) -> DbHeld = held with {limit=db_limit(held.session.db.end)}
-effect(fs,process,unsafe) fn db_fresh(path:Arr u8 _) -> DbHeld
-  = db_opened(path,document_session(document_open(path,document_options())))
+; waits: who saves the commits that wait (DocumentDB).
+effect(fs,process,unsafe) fn db_fresh(path:Arr u8 _,waits:i64) -> DbHeld
+  = db_opened(path,document_session(document_waiting(document_open(path,document_options()),waits)))
+; Saves the commits that wait; a poisoned database could not.
+effect(fs,process,unsafe) fn db_settle(move held:DbHeld) -> DbHeld
+  = let path=held.path in let limit=held.limit in let session=held.session in let keys=held.keys in let cache=held.cache in
+    DbHeld { path=path,limit=limit,session=document_session_settle(session),keys=keys,cache=cache }
 private fn db_opened(path:Arr u8 _,move session:DocumentSession) -> DbHeld
   = let live=document_state_size(session.db.snapshot.state) in DbHeld { path=path,limit=db_limit(live),session=session,keys=arr(i in 0..0) db_keys_none(),cache=db_cache_empty() }
 private effect(fs,process,unsafe) fn db_step(move held:DbHeld,command:Json) -> DbStep

@@ -13,6 +13,12 @@
 ; A request is its length and a JSON command, or an ask (cache.neo). A reply is
 ; its length, a status and a JSON value, or records after an ask. Lengths and
 ; statuses are 8 bytes, little endian.
+;
+; Bit 40 of a request's length says that the asker can wait: the owner then
+; answers before what it wrote is on disk, and says so in bit 40 of the status.
+; The asker sends a settle request before it lets anyone know, one for all it has
+; asked since the last (db_saved). Every other answer waits in the owner until
+; all the writes it can show are on disk.
 import "held.neo"
 import "std:process_slot"
 import "std:net"
@@ -109,14 +115,24 @@ private effect(net,unsafe) fn ds_fill(fd:i64,buffer:ptr,fill:DsFill,room:i64) ->
 private effect(net,unsafe) fn ds_read_to(fd:i64,buffer:ptr,fill:DsFill,want:i64,room:i64) -> DsFill
   = loop(state=fill) while state.ok && state.at<want next(ds_fill(fd,buffer,state,room)) yield state
 
+fn ds_settle_request() -> Arr u8 _ = "\x02\x02"
+private fn ds_wait_bit() -> i64 = 1099511627776
 ; sent is false when the owner cannot have run the command: it only runs a
-; request that arrived whole.
-type DsReply = { ok:bool,sent:bool,status:i64,raw:Arr u8 _ }
-private fn ds_failed(sent:bool) -> DsReply = DsReply { ok=false,sent=sent,status=5,raw="null" }
+; request that arrived whole. unsaved: the answer shows writes that are not yet
+; on disk.
+type DsReply = { ok:bool,sent:bool,status:i64,raw:Arr u8 _,unsaved:bool }
+private fn ds_failed(sent:bool) -> DsReply = DsReply { ok=false,sent=sent,status=5,raw="null",unsaved=false }
 private effect(net,unsafe) fn ds_result(p:ptr,length:i64) -> DsReply
-  = check length>=0 in DsReply { ok=true,sent=true,status=load_i64(p,8),raw=byte_slice(view(ptr_add(p,16),length),0,length) }
-effect(net,time,unsafe) fn ds_request(fd:i64,borrow command:Arr u8 _) -> DsReply
-  = if !net_send(fd,concat(document_le64(len(command)),command),deadline_after(60000).value).ok then ds_failed(false) else
+  = check length>=0 in let word=load_i64(p,8) in let unsaved=word>=ds_wait_bit() in
+    DsReply { ok=true,sent=true,status=if unsaved then word-ds_wait_bit() else word,raw=byte_slice(view(ptr_add(p,16),length),0,length),unsaved=unsaved }
+private effect(net,unsafe) fn ds_send_step(fd:i64,p:ptr,size:i64,fill:DsFill) -> DsFill
+  = let count=rt_send(fd,ptr_add(p,fill.at),size-fill.at) in
+    if count>0 then DsFill { at=fill.at+count,ok=true } else DsFill { at=fill.at,ok=count<0 && ds_error()==4 }
+effect(net,time,unsafe) fn ds_request(fd:i64,borrow command:Arr u8 _,waits:bool) -> DsReply
+  = let request=concat(document_le64(len(command)+(if waits then ds_wait_bit() else 0)),command) in
+    ; Not net_send, which first saves what waits.
+    let sent=loop(state=DsFill { at=0,ok=true }) while state.ok && state.at<len(request) next(ds_send_step(fd,data(request),len(request),state)) yield state.ok in
+    if !sent then ds_failed(false) else
     let buffer=ax_alloc(16384) in let first=ds_read_to(fd,buffer,DsFill { at=0,ok=true },16,16384) in
     let length=if first.ok then load_i64(buffer,0) else -1 in
     let reply=if length<0 || length>ds_limit() then ds_failed(true)
@@ -131,10 +147,11 @@ effect(net,time,unsafe) fn ds_request(fd:i64,borrow command:Arr u8 _) -> DsReply
 ; ---- the owner
 
 ; buffer holds a request that did not come in one piece: have of want bytes.
-type DsClient = { fd:i64,buffer:ptr,have:i64,want:i64,pending:Arr u8 _,offset:i64 }
+; held: the pending answer has to wait until all writes are on disk.
+type DsClient = { fd:i64,buffer:ptr,have:i64,want:i64,pending:Arr u8 _,offset:i64,held:bool }
 type DsClientStep = { held:DbHeld,client:DsClient }
 type DsRound = { held:DbHeld,clients:Vec<DsClient>,ended:bool }
-private fn ds_idle(fd:i64) -> DsClient = DsClient { fd=fd,buffer=null(),have=0,want=0,pending="",offset=0 }
+private fn ds_idle(fd:i64) -> DsClient = DsClient { fd=fd,buffer=null(),have=0,want=0,pending="",offset=0,held=false }
 private effect(net,unsafe) fn ds_drop(client:DsClient) -> DsClient
   = let freed=if client.buffer!=null() then ax_release(client.buffer) else noop() in let closed=ds_close(client.fd) in ds_idle(-1)
 private effect(net,unsafe) fn ds_send(client:DsClient) -> DsClient
@@ -142,18 +159,22 @@ private effect(net,unsafe) fn ds_send(client:DsClient) -> DsClient
     if count<0 then (let code=ds_error() in if code==rt_again() || code==4 then client else ds_drop(client))
     else if client.offset+count==len(pending) then ds_idle(client.fd) else client with { offset=client.offset+count }
 private effect(fs,net,process,unsafe) fn ds_run(move held:DbHeld,client:DsClient,p:ptr,length:i64) -> DsClientStep
-  = check length>=0 in if load_u8(p,0)==u8(1) then
-      let read=db_read(held,db_ask_read(view(p,length))) in ds_answer(read.held,client,read.list.status,db_list_bytes(read.list))
+  = check length>=0 in let waits=bit_and(load_i64(ptr_add(p,-8),0),ds_wait_bit())!=0 in
+    if load_u8(p,0)==u8(2) then let held=db_settle(held) in let poison=held.session.db.poison in ds_answer(held,client,poison,"",true)
+    else if load_u8(p,0)==u8(1) then
+      let read=db_read(held,db_ask_read(view(p,length))) in ds_answer(read.held,client,read.list.status,db_list_bytes(read.list),waits)
     else let parsed=json_parse(view(p,length)) in
     if !parsed.ok || parsed.value.kind!=6 then DsClientStep { held=held,client=ds_drop(client) } else
     let before=held.session.db.snapshot.state.revision in
     let step=db_run(held,parsed.value) in let raw=if len(step.raw)>0 then step.raw else step.result.value.raw in
     let counted=if step.held.session.db.snapshot.state.revision==before then noop() else
       ds_page_add(step.held.path,ds_changed(parsed.value,step.held.session.db.snapshot.state.catalog)) in
-    ds_answer(step.held,client,step.result.status,raw)
-private effect(net,unsafe) fn ds_answer(move held:DbHeld,client:DsClient,status:i64,raw:Arr u8 _) -> DsClientStep
+    ds_answer(step.held,client,step.result.status,raw,waits)
+private effect(net,unsafe) fn ds_answer(move held:DbHeld,client:DsClient,status:i64,raw:Arr u8 _,waits:bool) -> DsClientStep
   = let freed=if client.buffer!=null() then ax_release(client.buffer) else noop() in
-    DsClientStep { held=held,client=ds_send(ds_idle(client.fd) with { pending=concat(document_le64(len(raw)),document_le64(status),raw) }) }
+    let unsaved=held.session.db.behind>0 in
+    let answered=ds_idle(client.fd) with { pending=concat(document_le64(len(raw)),document_le64(if unsaved && waits then status+ds_wait_bit() else status),raw),held=unsaved && !waits } in
+    DsClientStep { held=held,client=if answered.held then answered else ds_send(answered) }
 ; A piece of a request: count bytes at p, which the client's buffer does not
 ; hold yet.
 private effect(net,unsafe) fn ds_keep(client:DsClient,p:ptr,count:i64,want:i64) -> DsClient
@@ -173,8 +194,8 @@ private effect(fs,net,process,unsafe) fn ds_tick(move held:DbHeld,client:DsClien
       let have=client.have+count in
       ; The length itself may come in pieces.
       if have<8 then DsClientStep { held=held,client=ds_keep(client,scratch,count,0) } else
-      let length=if client.have==0 then load_i64(scratch,0) else
-        let head=stack_alloc(8) in let a=memcpy(head,client.buffer,client.have) in let b=memcpy(ptr_add(head,client.have),scratch,8-client.have) in load_i64(head,0) in
+      let length=bit_and(if client.have==0 then load_i64(scratch,0) else
+        let head=stack_alloc(8) in let a=memcpy(head,client.buffer,client.have) in let b=memcpy(ptr_add(head,client.have),scratch,8-client.have) in load_i64(head,0),-1-ds_wait_bit()) in
       if length<2 || length>ds_limit() || have>8+length then DsClientStep { held=held,client=ds_drop(client) } else
       if client.have==0 && have==8+length then ds_run(held,client,ptr_add(scratch,8),length) else
       let whole=ax_alloc(8+length) in let kept=if client.have>0 then let old=memcpy(whole,client.buffer,client.have) in ax_release(client.buffer) else noop() in
@@ -187,18 +208,27 @@ private effect(net,unsafe) fn ds_interrupted(client:DsClient,count:i64) -> DsCli
 private effect(net,unsafe) fn ds_slot(table:ptr,index:i64,fd:i64,events:i64) -> unit
   = let stored=store_i32(table,8*index,i32(fd)) in store_i32(table,8*index+4,i32(events))
 private effect(net,unsafe) fn ds_ready(table:ptr,index:i64) -> bool = load_u8(table,8*index+6)!=u8(0)
+; Saves what has been written, then sends the answers that waited for it. If it
+; fails they are never sent, and the owner ends.
+private effect(fs,net,process,unsafe) fn ds_saved(move round:DsRound) -> DsRound
+  = let clients=round.clients in let ended=round.ended in let held=db_settle(round.held) in
+    if held.session.db.poison!=0 then DsRound { held=held,clients=clients,ended=ended } else
+    DsRound { held=held,ended=ended,clients=loop(i=0,out=vec_empty::<DsClient>()) while i<vec_len(clients) next(i+1,match vec_get(clients,i) { None=>out,Some(client)=>
+      if !client.held then vec_push(out,client) else let sent=ds_send(client with { held=false }) in if sent.fd<0 then out else vec_push(out,sent) }) yield out }
 private effect(fs,net,process,unsafe) fn ds_round(previous:DsRound,listener:i64,life:i64,table:ptr,scratch:ptr) -> DsRound
   = let count=vec_len(previous.clients) in
     let a=ds_slot(table,0,if count<1000 then listener else -1,1) in let b=ds_slot(table,1,life,1) in
     let filled=loop(i=0) while i<count next(let set=match vec_get(previous.clients,i) { None=>noop(),Some(client)=>
       ds_slot(table,i+2,client.fd,if len(client.pending)>0 then 4 else 1) } in i+1) yield i in
     let ready=rt_poll_timeout(table,count+2,10000) in
-    if ready<=0 then previous else
+    if ready<=0 then (if previous.held.session.db.behind==0 then previous else ds_saved(previous)) else
     let stepped=loop(i=0,round=DsRound { held=previous.held,clients=vec_empty::<DsClient>(),ended=ds_ready(table,1) }) while i<count
       next(i+1,match vec_get(previous.clients,i) { None=>round,Some(client)=>
         if !ds_ready(table,i+2) then round with { clients=vec_push(round.clients,client) } else
         let step=ds_tick(round.held,client,scratch) in
         DsRound { held=step.held,clients=if step.client.fd<0 then round.clients else vec_push(round.clients,step.client),ended=round.ended } }) yield round in
+    let waiting=loop(i=0,some=false) while !some && i<vec_len(stepped.clients) next(i+1,match vec_get(stepped.clients,i) { None=>false,Some(client)=>client.held }) yield some in
+    let stepped=if waiting then ds_saved(stepped) else stepped in
     if !ds_ready(table,0) then stepped else
     loop(round=stepped,open=true) while open && vec_len(round.clients)<1000
       next(let fd=rt_accept_fd(listener) in if fd<0 || rt_nonblock(fd)<0 then round else round with { clients=vec_push(round.clients,ds_idle(fd)) },
@@ -216,8 +246,8 @@ private effect(net,unsafe) fn ds_tell(fd:i64,status:i64) -> unit
 ; The exit status is 0 when the program ended, 3 when the database cannot be
 ; opened and 4 when it can no longer be written, which opening it again repairs.
 private effect(fs,net,process,unsafe) fn ds_own(borrow path:Arr u8 _,life:i64,ready:i64) -> i64
-  = let held=loop(held=db_fresh(path),tries=0) while held.session.db.status==16 && tries<500 && !ds_ended(life)
-      next(let closed=document_close(held.session.db) in let paused=ds_pause(20) in db_fresh(path),tries+1) yield held in
+  = let held=loop(held=db_fresh(path,-1),tries=0) while held.session.db.status==16 && tries<500 && !ds_ended(life)
+      next(let closed=document_close(held.session.db) in let paused=ds_pause(20) in db_fresh(path,-1),tries+1) yield held in
     if held.session.db.status!=0 then let told=ds_tell(ready,held.session.db.status) in let closed=document_close(held.session.db) in 3 else
     let listener=ds_listen(path) in
     if listener<0 then let told=ds_tell(ready,36) in let closed=document_close(held.session.db) in 3 else

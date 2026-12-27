@@ -1,9 +1,10 @@
 """One database shared by the worker processes of a server (src/shared.neo):
 concurrent writes, large documents, a crash of the owner, a kill of the whole
 program, a restart while the old program is still ending, and neo db beside it."""
-import concurrent.futures as cf, http.client, json, os, random, signal, subprocess, sys, tempfile, threading, time
+import concurrent.futures as cf, http.client, json, os, platform, random, signal, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 from documents_smoke import build
+from kvdb_smoke import fail_syscall
 
 def port_free():
     import socket
@@ -18,9 +19,9 @@ def children(pid):
     return found
 class Server:
     started = []
-    def __init__(self, binary, folder, workers, port=None):
+    def __init__(self, binary, folder, workers, port=None, preexec=None):
         self.port = port or port_free()
-        self.process = subprocess.Popen([binary, str(self.port), str(workers)], env={**os.environ, 'DB_DIR': str(folder)}, stderr=subprocess.PIPE, start_new_session=True)
+        self.process = subprocess.Popen([binary, str(self.port), str(workers)], env={**os.environ, 'DB_DIR': str(folder)}, stderr=subprocess.PIPE, start_new_session=True, preexec_fn=preexec)
         Server.started.append(self.process.pid)
         for _ in range(500):
             try: self.call('/'); break
@@ -32,7 +33,9 @@ class Server:
     def call(self, path, body=None, connection=None):
         c = connection or http.client.HTTPConnection('127.0.0.1', self.port, timeout=20)
         c.request('POST' if body is not None else 'GET', path, json.dumps(body) if body is not None else None)
-        value = json.loads(c.getresponse().read())
+        answer = c.getresponse(); body = answer.read()
+        # The server could not save what the handler wrote, or cannot tell.
+        value = {'status': 111} if answer.status == 500 else json.loads(body)
         if not connection: c.close()
         return value
     def owner(self):
@@ -117,6 +120,21 @@ def fresh(s):
     s.tree = [p for p in s.tree if Path(f'/proc/{p}').exists()]+[s.owner()]
     return reads[0]
 
+def unsaved(binary, folder):
+    """When the disk cannot save, no client is told that it did."""
+    if platform.system() != 'Linux': return
+    for workers in (0, 3):
+        data = Path(folder)/f'unsaved{workers}'
+        s = Server(binary, data, workers); assert s.call('/set?id=a&v=1')['status'] == 0; s.stop()
+        s = Server(binary, data, workers, preexec=fail_syscall(83 if platform.machine() in ('arm64', 'aarch64') else 75, 5))
+        def write(n):
+            try: return s.call(f'/set?id=a&v={n}')['status']
+            except (OSError, http.client.HTTPException): return 'no reply'
+        with cf.ThreadPoolExecutor(12) as pool: told = list(pool.map(write, range(2, 40)))
+        assert not {0, 'no reply'} & set(told), (workers, told)
+        assert s.call('/get?id=none')['status'] in (0, 5, 16, 404, 111)
+        s.stop(signal.SIGKILL)
+
 def main():
     binary = build('tests/programs/shared_server.neo', 'zetadb-shared-server')
     command = build('src/command.neo', 'zetadb-command')
@@ -184,6 +202,7 @@ def main():
         assert busy.returncode == 1 and 'another program' in busy.stderr, busy
         s3.stop()
         # The program alone is killed: its workers and the owner end too.
+        unsaved(binary, folder)
         s4 = Server(binary, data, 3); s4.stop(signal.SIGKILL)
         assert subprocess.run([command, 'verify', data], capture_output=True).returncode == 0
         print(json.dumps({'ok': True, 'owner_crashes': 8, 'writes_cut_off': len(unsure), 'takeover_s': round(taken, 2)}))

@@ -98,6 +98,9 @@ effect(fs,process,unsafe) fn document_session_command_complete(move session:Docu
     else if str_equal(op,"count") || str_equal(op,"aggregate") || str_equal(op,"watch") || str_equal(op,"collections") || str_equal(op,"explain") || str_equal(op,"export") || str_equal(op,"stats") then
       DocumentStep { session=session,result=document_session_read(session,command,op) }
     else document_session_write(session,command,op)
+effect(fs,unsafe) fn document_session_settle(move session:DocumentSession) -> DocumentSession
+  = let snapshots=session.snapshots in let transactions=session.transactions in let point_file=session.point_file in let point_reads=session.point_reads in
+    DocumentSession {db=document_settle(session.db),snapshots=snapshots,transactions=transactions,point_file=point_file,point_reads=point_reads}
 effect(fs,unsafe) fn document_session_recycle(move session:DocumentSession) -> DocumentSession
   = session with {db=document_recycle(session.db),point_file="",point_reads=0}
 ; A command that changes documents or the catalog.
