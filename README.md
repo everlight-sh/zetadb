@@ -69,7 +69,7 @@ effect fn main() -> unit
   = let store=db("data") in
     let saved=db_put(store,"notes","one",json_parse("{\"title\":\"Hello\"}").value) in
     let note=db_get(store,"notes","one") in
-    let shown=print_out(concat(note.value.raw,"\n")) in noop()
+    let shown=print_out(concat(db_text(note.document,"title"),"\n")) in noop()
 ```
 
 | Call | What it does |
@@ -82,6 +82,13 @@ effect fn main() -> unit
 | `db_find(store,collection,filter,limit)` | the records that match a filter |
 | `db_count(store,collection)` | how many documents there are |
 | `db_command(store,command)` | any command of this document |
+
+Reads give a document as it is stored, without making JSON of it. `db_text`,
+`db_int`, `db_bool` and `db_has` read one field of `note.document`, `db_field`
+gives a field that is a document or a list itself, and `db_json` or
+`db_json_text` give the whole as JSON. `db_get` returns a `status` and a
+`document`; `db_list`, `db_list_back` and `db_find` return a `status` and
+`records`, each with a `key` and a `document`.
 
 A write that returns status 0 is on disk. `db_get`, `db_list`, `db_count` and
 writes take the same time in a large collection as in a small one, so choose
@@ -96,6 +103,13 @@ That starts an owner process, and every worker sends it its commands over a
 private socket in the database directory. Without `db_share`, start one worker
 with `http_workers(1)`: a call is then a function call, which is faster, but a
 request that computes for long, such as a password check, holds up all others.
+
+Each process keeps the answers to its latest reads, at most 256 of them and
+about 16 MB, and gives them again until somebody writes to that collection. The
+workers and the owner share a page of memory with a counter for each
+collection, so this needs no message to the owner. A read that starts after a
+write has returned sees that write, whichever worker made it. A database with
+computed collections drops all kept answers at every write.
 
 - If the owner crashes, another one starts and recovers the database. Reads are
   repeated; a write that was cut off returns status 111, because it may or may
