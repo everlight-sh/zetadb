@@ -9,14 +9,21 @@ from kvdb_smoke import fail_syscall
 def port_free():
     import socket
     with socket.socket() as s: s.bind(('127.0.0.1', 0)); return s.getsockname()[1]
+PROC = Path('/proc').is_dir()
 def children(pid):
     found = []
-    for entry in Path('/proc').iterdir() if Path('/proc').is_dir() else []:
+    if not PROC:
+        rows = [line.split() for line in subprocess.run(['ps', '-axo', 'pid=,ppid='], capture_output=True, text=True, check=True).stdout.splitlines()]
+        return [int(child) for child, parent in rows if int(parent) == pid]
+    for entry in Path('/proc').iterdir():
         if entry.name.isdigit():
             try:
                 if int((entry/'stat').read_text().rsplit(')', 1)[1].split()[1]) == pid: found.append(int(entry.name))
             except OSError: pass
     return found
+def exists(pid):
+    try: os.kill(pid, 0); return True
+    except ProcessLookupError: return False
 class Server:
     started = []
     def __init__(self, binary, folder, workers, port=None, preexec=None):
@@ -30,6 +37,8 @@ class Server:
                 time.sleep(.01)
         else: raise AssertionError('the server did not start')
         self.tree = [self.process.pid] + [k for c in children(self.process.pid) for k in [c, *children(c)]]
+        # The keeper, its owner and the workers.
+        assert workers == 0 or len(self.tree) > 3, self.tree
     def call(self, path, body=None, connection=None):
         c = connection or http.client.HTTPConnection('127.0.0.1', self.port, timeout=20)
         c.request('POST' if body is not None else 'GET', path, json.dumps(body) if body is not None else None)
@@ -45,7 +54,7 @@ class Server:
     def stop(self, sig=signal.SIGTERM):
         self.process.send_signal(sig); self.process.wait(20)
         deadline = time.time()+5
-        while any(Path(f'/proc/{p}').exists() for p in self.tree):
+        while any(exists(p) for p in self.tree):
             assert time.time() < deadline, 'a process outlived the program'
             time.sleep(.005)
 
@@ -127,7 +136,7 @@ def fresh(s):
             time.sleep(.002)
         done.set(); [j.result() for j in jobs]
     assert reads[0] > 500 and confirmed[0] > 100, (reads, confirmed)
-    s.tree = [p for p in s.tree if Path(f'/proc/{p}').exists()]+[s.owner()]
+    s.tree = [p for p in s.tree if exists(p)]+[s.owner()]
     return reads[0]
 
 def unsaved(binary, folder):
@@ -198,7 +207,7 @@ def main():
             assert s.call(f'/get?id=w{n}')['value']['v'] >= i, (n, i)
         assert len(confirmed) == 8 and len(unsure) <= 8*8, unsure
         assert s.call('/run', {'op': 'verify'})['status'] == 0
-        s.tree = [self for self in s.tree if Path(f'/proc/{self}').exists()] + [s.owner()]
+        s.tree = [p for p in s.tree if exists(p)] + [s.owner()]
         # A replacement starts at once and takes over when the old one ends.
         slow = threading.Thread(target=lambda: s.call('/slow')); slow.start(); time.sleep(.05)
         s.process.send_signal(signal.SIGTERM)
