@@ -1,0 +1,113 @@
+import "db.neo"
+
+; Numeric, flat-field aggregation over a small binary document format.
+; This optional example is separate from the language core. Groups are i64/null;
+; values are i64/null/missing. Unsupported types and overflow return errors.
+type KvAggregatePlan = { group: Arr u8 _, value: Arr u8 _, filter: Arr u8 _, minimum: i64, max_groups: i64 }
+sealed type KvAggregate = { status: i64, rows: ptr, count: i64 }
+type KvAggregateRow = { id: i64, null_id: bool, count: i64, numeric_count: i64, total: i64, minimum: i64, maximum: i64, average: f64 }
+type KvNumber = { status: i64, kind: i64, value: i64 }
+
+effect(unsafe) fn kv_doc_number(p: ptr, size: i64, name: ptr, name_len: i64) -> KvNumber
+  = if size < 1 || size > 65535 then KvNumber { status = 22, kind = 0, value = 0 } else
+    let count = i64(load_u8(p,size - 1)) in let trailer = size - 1 - count * 2 in
+    if trailer < 0 then KvNumber { status = 22, kind = 0, value = 0 } else
+    loop(i = 0, answer = KvNumber { status = 0, kind = 0, value = 0 }) while i < count && answer.status == 0 && answer.kind == 0
+      next(i + 1,
+           let at = i64(load_u8(p,trailer + i * 2)) + i64(load_u8(p,trailer + i * 2 + 1)) * 256 in
+           let end = if i + 1 == count then trailer else i64(load_u8(p,trailer + i * 2 + 2)) + i64(load_u8(p,trailer + i * 2 + 3)) * 256 in
+           if at >= end || end > trailer then KvNumber { status = 22, kind = 0, value = 0 } else
+           let length = i64(load_u8(p,at)) in
+           if at + length + 2 > end then KvNumber { status = 22, kind = 0, value = 0 } else
+           if length != name_len || !kv_equal(ptr_add(p,at + 1),name,name_len) then answer else
+           let kind = load_u8(p,at + length + 1) in let payload = at + length + 2 in
+           if kind == u8(1) && payload == end then KvNumber { status = 0, kind = 3, value = 0 }
+           else if kind == u8(3) && payload + 8 == end then KvNumber { status = 0, kind = 1, value = load_i64(p,payload) }
+           else KvNumber { status = 22, kind = 0, value = 0 })
+      yield KvNumber { status = answer.status, kind = if answer.kind == 3 then 0 else answer.kind, value = answer.value }
+
+effect(unsafe) fn kv_group_hash(tag: i64, id: i64) -> i64
+  = wrapping_mul(bit_xor(id,wrapping_mul(tag,1099511628211)),-7046029254386353131)
+
+effect(unsafe) fn kv_group_slot(table: ptr, cap: i64, tag: i64, id: i64) -> i64
+  = loop(i = bit_and(kv_group_hash(tag,id),cap - 1)) while load_i64(table,i * 56) != 0 &&
+      (load_i64(table,i * 56) != tag || load_i64(table,i * 56 + 8) != id)
+      next(bit_and(i + 1,cap - 1)) yield i
+
+effect(unsafe) fn kv_groups_grow(state: ptr) -> unit
+  = let cap = load_i64(state,8) in let size = cap * 2 in let table = kv_memory(size * 56) in let old = load_ptr(state,0) in
+    let moved = loop(i = 0) while i < cap
+      next(let tag = load_i64(old,i * 56) in let copied = if tag == 0 then null() else
+        let id = load_i64(old,i * 56 + 8) in let slot = kv_group_slot(table,size,tag,id) in memcpy(ptr_add(table,slot * 56),ptr_add(old,i * 56),56) in i + 1) yield i in
+    let freed = kv_memory_free(old,cap * 56) in let saved = store_ptr(state,0,table) in store_i64(state,8,size)
+
+effect(unsafe) fn kv_group_add(state: ptr, tag: i64, id: i64, numeric: bool, value: i64) -> i64
+  = let grown = if load_i64(state,16) * 10 >= load_i64(state,8) * 7 then kv_groups_grow(state) else noop() in
+    let table = load_ptr(state,0) in let slot = kv_group_slot(table,load_i64(state,8),tag,id) in let at = slot * 56 in
+    let empty = load_i64(table,at) == 0 in
+    if empty && load_i64(state,16) >= load_i64(state,24) then 27 else
+    let total = load_i64(table,at + 32) in
+    if numeric && ((value > 0 && total > 9223372036854775807 - value) || (value < 0 && total < -9223372036854775808 - value)) then 34 else
+    let created = if !empty then noop() else
+      let saved_tag = store_i64(table,at,tag) in let saved_id = store_i64(table,at + 8,id) in store_i64(state,16,load_i64(state,16) + 1) in
+    let count = store_i64(table,at + 16,load_i64(table,at + 16) + 1) in
+    if !numeric then 0 else
+    let first = load_i64(table,at + 24) == 0 in let added = store_i64(table,at + 32,total + value) in
+    let minimum = store_i64(table,at + 40,if first || value < load_i64(table,at + 40) then value else load_i64(table,at + 40)) in
+    let maximum = store_i64(table,at + 48,if first || value > load_i64(table,at + 48) then value else load_i64(table,at + 48)) in
+    let numeric_count = store_i64(table,at + 24,load_i64(table,at + 24) + 1) in 0
+
+effect(unsafe) fn kv_group_compare(a: ptr, b: ptr) -> i64
+  = let x = load_i64(a,0) in let y = load_i64(b,0) in
+    if x != y then if x == 2 then -1 else 1 else
+    if load_i64(a,8) < load_i64(b,8) then -1 else if load_i64(a,8) > load_i64(b,8) then 1 else 0
+
+effect(unsafe) fn kv_group_down(rows: ptr, n: i64, root: i64) -> unit
+  = let value = stack_alloc(56) in let saved = memcpy(value,ptr_add(rows,root * 56),56) in
+    let at = loop(i = root, done = false) while !done && i * 2 + 1 < n
+      next(let left = i * 2 + 1 in let right = left + 1 in
+           let child = if right < n && kv_group_compare(ptr_add(rows,left * 56),ptr_add(rows,right * 56)) < 0 then right else left in
+           if kv_group_compare(value,ptr_add(rows,child * 56)) >= 0 then i else let moved = memcpy(ptr_add(rows,i * 56),ptr_add(rows,child * 56),56) in child,
+           let left = i * 2 + 1 in let right = left + 1 in
+           let child = if right < n && kv_group_compare(ptr_add(rows,left * 56),ptr_add(rows,right * 56)) < 0 then right else left in
+           kv_group_compare(value,ptr_add(rows,child * 56)) >= 0) yield i in
+    let restored = memcpy(ptr_add(rows,at * 56),value,56) in noop()
+
+effect(unsafe) fn kv_group_sort(rows: ptr, n: i64) -> unit
+  = let built = loop(i = n / 2) while i > 0 next(let down = kv_group_down(rows,n,i - 1) in i - 1) yield i in
+    let temp = stack_alloc(56) in
+    let sorted = loop(left = n) while left > 1
+      next(let a = memcpy(temp,rows,56) in let b = memcpy(rows,ptr_add(rows,(left - 1) * 56),56) in
+           let c = memcpy(ptr_add(rows,(left - 1) * 56),temp,56) in let down = kv_group_down(rows,left - 1,0) in left - 1) yield left in noop()
+
+effect(unsafe) fn kv_aggregate_i64(db: KvDB, plan: KvAggregatePlan) -> KvAggregate
+  = if plan.max_groups < 1 || plan.max_groups > 262144 || len(plan.group) > 255 || len(plan.value) < 1 || len(plan.value) > 255 || len(plan.filter) > 255 then
+      KvAggregate { status = 22, rows = null(), count = 0 } else
+    let state = calloc(1,32) in let initial = store_ptr(state,0,kv_memory(128 * 56)) in
+    let cap = store_i64(state,8,128) in let limit = store_i64(state,24,plan.max_groups) in
+    let group_field = plan.group in let value_field = plan.value in let filter_field = plan.filter in
+    let cursor = kv_scan(db) in
+    let status = loop(row = kv_cursor_read(cursor), following = kv_next(cursor), status = 0) while status == 0 && row.status == 0 && row.found
+      next(kv_cursor_read(following),kv_next(following),
+           let filter = if len(plan.filter) == 0 then KvNumber { status = 0, kind = 1, value = plan.minimum } else kv_doc_number(row.value,row.value_len,data(filter_field),len(plan.filter)) in
+           if filter.status != 0 then filter.status else if filter.kind != 1 || filter.value < plan.minimum then 0 else
+           let group = if len(plan.group) == 0 then KvNumber { status = 0, kind = 0, value = 0 } else kv_doc_number(row.value,row.value_len,data(group_field),len(plan.group)) in
+           let value = kv_doc_number(row.value,row.value_len,data(value_field),len(plan.value)) in
+           if group.status != 0 || value.status != 0 then 22 else
+           kv_group_add(state,if group.kind == 0 then 2 else 1,group.value,value.kind == 1,value.value))
+      yield if status != 0 then status else row.status in
+    let count = load_i64(state,16) in let rows = if status != 0 then null() else kv_memory(count * 56) in
+    let gathered = if status != 0 then 0 else loop(i = 0, at = 0) while i < load_i64(state,8)
+      next(i + 1,if load_i64(load_ptr(state,0),i * 56) == 0 then at else
+        let copied = memcpy(ptr_add(rows,at * 56),ptr_add(load_ptr(state,0),i * 56),56) in at + 1) yield at in
+    let freed = kv_memory_free(load_ptr(state,0),load_i64(state,8) * 56) in let released = ax_release(state) in
+    let sorted = if status != 0 then noop() else kv_group_sort(rows,count) in
+    KvAggregate { status = status, rows = rows, count = if status == 0 then count else 0 }
+
+effect(unsafe) fn kv_aggregate_row(result: KvAggregate, at: i64) -> KvAggregateRow
+  = check result.status == 0 && at >= 0 && at < result.count in
+    let p = ptr_add(result.rows,at * 56) in let numeric = load_i64(p,24) in let total = load_i64(p,32) in
+    KvAggregateRow { id = load_i64(p,8), null_id = load_i64(p,0) == 2, count = load_i64(p,16), numeric_count = numeric,
+      total = total, minimum = load_i64(p,40), maximum = load_i64(p,48), average = if numeric == 0 then 0.0 else f64(total) / f64(numeric) }
+
+effect(unsafe) fn kv_aggregate_release(result: KvAggregate) -> unit = kv_memory_free(result.rows,result.count * 56)

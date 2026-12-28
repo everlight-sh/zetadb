@@ -1,0 +1,12 @@
+[package]
+name = "db"
+version = "0.3.1"
+entry = "src/lib.neo"
+
+[command]
+name = "db"
+entry = "src/command.neo"
+files = ["src", "docs", "README.md", "LICENSE"]
+
+[tool.neo]
+integration = "tests/integration.py"

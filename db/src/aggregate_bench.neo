@@ -1,0 +1,78 @@
+import "aggregate.neo"
+import "std:json"
+
+; Both engines ingest the same independently encoded binary-document fixture.
+effect(fs,process) fn agg_check(ok: bool) -> unit
+  = if ok then noop() else let shown = print_error("aggregation benchmark failed\n") in process_exit(2)
+
+effect(unsafe) fn agg_key(base: ptr, offsets: ptr, id: i64) -> Arr u8 _ = view(ptr_add(base,load_i64(offsets,id * 8) + 4),8)
+effect(unsafe) fn agg_value(base: ptr, offsets: ptr, id: i64) -> Arr u8 _
+  = let at = load_i64(offsets,id * 8) in let n = kv_u32(base,at) in check n >= 0 in view(ptr_add(base,at + 12),n)
+
+effect(fs,process,unsafe) fn agg_write(db: KvDB, base: ptr, offsets: ptr, n: i64, state: i64) -> unit
+  = if n == 0 then noop() else check n > 0 in let count = if state == 0 then n else n / 10 in
+    let done = loop(i = 0) while i < count
+      next(let end = if i + 1000 < count then i + 1000 else count in let batch = kv_batch() in
+           let staged = loop(j = i) while j < end next(let id = if state == 0 then (j * 104729 + 17) % n else j * 10 + 3 in
+             let key = agg_key(base,offsets,id) in let value = agg_value(base,offsets,if state == 0 then id else (id + 1) % n) in
+             let put = kv_put(batch,key,value) in let checked = agg_check(put == 0) in
+             let deleted = if state == 0 then 0 else kv_delete(batch,agg_key(base,offsets,j * 10 + 7)) in
+             let checked = agg_check(deleted == 0) in j + 1) yield j in
+           let committed = kv_commit(db,batch) in let checked = agg_check(committed == 0) in end) yield i in
+    let synced = kv_sync(db) in agg_check(synced == 0)
+
+effect(fs,unsafe) fn agg_emit(phase: Arr u8 _, result: KvAggregate, wall: i64, cpu: i64, repeats: i64) -> unit
+  = let buffer = kv_memory(result.count * 320 + 512) in
+    let prefix = concat("{\"phase\":",json_quote(phase),",\"status\":",int_text(result.status),",\"wall_ns\":",int_text(wall),",\"cpu_ns\":",int_text(cpu),",\"repeats\":",int_text(repeats),",\"rows\":[") in
+    let copied = memcpy(buffer,data(prefix),len(prefix)) in
+    let length = loop(i = 0, used = len(prefix)) while i < result.count
+      next(i + 1,let row = kv_aggregate_row(result,i) in
+           let text = concat(if i == 0 then "" else ",","{\"id\":",if row.null_id then "null" else int_text(row.id),",\"n\":",int_text(row.count),",\"numeric\":",int_text(row.numeric_count),
+             ",\"sum\":",int_text(row.total),",\"min\":",if row.numeric_count == 0 then "null" else int_text(row.minimum),",\"max\":",if row.numeric_count == 0 then "null" else int_text(row.maximum),
+             ",\"avg\":",if row.numeric_count == 0 then "null" else agg_decimal(row.average),"}") in
+           let copy = memcpy(ptr_add(buffer,used),data(text),len(text)) in used + len(text)) yield used in
+    let suffix = memcpy(ptr_add(buffer,length),data("]}\n"),3) in let size = length + 3 in check size >= 0 in
+    let shown = print_out(view(buffer,size)) in let freed = kv_memory_free(buffer,result.count * 320 + 512) in noop()
+
+effect(fs,env,process,unsafe) fn main(n: i64{n >= 0, n <= 1000000}) -> unit
+  = let directory = env_get("ZETADB_DIR") in let input = env_get("ZETADB_FIXTURE") in let queryfile = env_get("ZETADB_QUERIES") in
+    let file = file_open(input.value,0) in let checked = agg_check(directory.present && input.present && queryfile.present && file.ok) in
+    let length = rt_file_size(file.value) in let mapped = if length == 0 then ptr_to_i64(kv_memory(1)) else rt_map_file(file.value,length) in
+    let checked = agg_check(mapped >= 0) in let base = ptr_from_i64(mapped) in let offsets = kv_memory(n * 8) in
+    let indexed = loop(i = 0, at = 0) while i < n
+      next(i + 1,let checked = agg_check(at + 12 <= length) in let size = kv_u32(base,at) in
+           let checked = agg_check(at + 12 + size <= length) in let saved = store_i64(offsets,i * 8,at) in at + 12 + size) yield at in
+    let checked = agg_check(indexed == length) in let source = fs_read(queryfile.value) in let queries = json_parse(source.value) in
+    let checked = agg_check(source.ok && queries.ok && queries.value.kind == 5) in
+    let opened = kv_open(directory.value,false) in let checked = agg_check(opened.status == 0) in
+    let loaded = agg_write(opened.db,base,offsets,n,0) in
+    let final = loop(i = 0, state = 0, db = opened.db) while i < json_array_len(queries.value)
+      next(i + 1,json_int(json_get(json_array_get(queries.value,i).value,"state").value).value,
+           let query = json_array_get(queries.value,i).value in let requested = json_int(json_get(query,"state").value).value in
+           let changed = if requested >= 2 && state < 2 then agg_write(db,base,offsets,n,2) else noop() in
+           let current = if requested >= 3 && state < 3 then
+             let closed = kv_close(db) in let opened = kv_open(directory.value,false) in let checked = agg_check(closed == 0 && opened.status == 0) in opened.db else db in
+           let plan = KvAggregatePlan { group = json_text(json_get(query,"group").value).value, value = json_text(json_get(query,"value").value).value,
+             filter = json_text(json_get(query,"filter").value).value, minimum = json_int(json_get(query,"minimum").value).value, max_groups = json_int(json_get(query,"max_groups").value).value } in
+           let repeats = json_int(json_get(query,"repeats").value).value in let checked = agg_check(repeats > 0 && repeats <= 10) in
+           let start = rt_clock_ns() in let cpu = rt_cpu_ns() in
+           let result = kv_aggregate_i64(current,plan) in
+           let last = loop(pass = 1, result = result) while pass < repeats
+             next(pass + 1,let released = kv_aggregate_release(result) in kv_aggregate_i64(current,plan)) yield result in
+           let wall = rt_clock_ns() - start in let used = rt_cpu_ns() - cpu in
+           let shown = agg_emit(json_text(json_get(query,"phase").value).value,last,wall,used,repeats) in let freed = kv_aggregate_release(last) in current) yield db in
+    let closed = kv_close(final) in let checked = agg_check(closed == 0) in
+    let freed = kv_memory_free(offsets,n * 8) in let unmapped = rt_munmap(base,if length == 0 then 4096 else length) in let closed = file_close(file.value) in noop()
+
+; Fixture amounts are bounded to +/-1000. Nine fractional digits preserve
+; averages to 5e-10 for independently checked result serialization.
+fn agg_decimal(value: f64) -> Arr u8 _
+  = let magnitude = if value < 0.0 then 0.0 - value else value in
+    let scaled = i64(magnitude * 1000000000.0 + 0.5) in
+    let whole = scaled / 1000000000 in let fraction = scaled % 1000000000 in
+    check fraction >= 0 in
+    let tail = arr(i in 0..9) u8(48 + (fraction / agg_power(8 - i)) % 10) in
+    concat(if value < 0.0 then "-" else "",int_text(whole),".",tail)
+
+fn agg_power(n: i64{n >= 0, n <= 8}) -> i64{result > 0}
+  = loop(j = 0, power: i64{power > 0} = 1) while j < n next(j + 1,power * 10) yield power

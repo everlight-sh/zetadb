@@ -1,0 +1,68 @@
+; What reads give, and the answers a process keeps to give again while nothing
+; has been written. A version is any number that changes with the data: the
+; revision of an open database, or the counters of shared.neo.
+import "document/session.neo"
+import "std:hash"
+
+type DbRecord = { key:Arr u8 _,document:DocValue }
+type DbList = { status:i64,records:Arr DbRecord _ }
+fn db_no_records(status:i64) -> DbList = DbList { status=status,records=arr(i in 0..0) DbRecord { key="",document=doc_value_null() } }
+
+; A read. op is 1 for one document, 2 for a list and 3 for a find; key is the
+; document's key, or where a list goes on; filter is JSON.
+type DbAsk = { op:i64,collection:Arr u8 _,key:Arr u8 _,limit:i64,back:bool,filter:Arr u8 _ }
+private fn dc_text(borrow bytes:Arr u8 _,from:i64,size:i64) -> Arr u8 _
+  = if from<0 || size<0 || from+size>len(bytes) then "" else byte_slice(bytes,from,from+size)
+; An ask as bytes: 1, op, back, limit, three lengths and the three texts. No
+; JSON command starts with 1.
+fn db_ask_bytes(borrow ask:DbAsk) -> Arr u8 _
+  = let head=arr(i in 0..24) u8(0) in
+    let head=byte_write_le(byte_write_le(byte_write_le(byte_write_le(head,0,1,1),1,ask.op,1),2,if ask.back then 1 else 0,1),4,ask.limit,8) in
+    concat(byte_write_le(byte_write_le(byte_write_le(head,12,len(ask.collection),4),16,len(ask.key),4),20,len(ask.filter),4),ask.collection,ask.key,ask.filter)
+fn db_ask_read(borrow bytes:Arr u8 n) -> DbAsk
+  = if n<24 then DbAsk { op=0,collection="",key="",limit=0,back=false,filter="" } else
+    let a=bytes_le32(bytes,12) in let b=bytes_le32(bytes,16) in let c=bytes_le32(bytes,20) in
+    DbAsk { op=if 24+a+b+c==n then str_byte(bytes,1) else 0,collection=dc_text(bytes,24,a),key=dc_text(bytes,24+a,b),
+      limit=bytes_le64(bytes,4),back=str_byte(bytes,2)==1,filter=dc_text(bytes,24+a+b,c) }
+
+; Records as bytes: the lengths of key and document, 4 bytes each, and both.
+private fn dc_size(borrow record:DbRecord) -> i64 = 8+len(record.key)+len(record.document.raw)
+fn db_list_size(borrow list:DbList) -> i64 = sum(i in 0..len(list.records)) dc_size(list.records[i])
+private type DcWrite = { bytes:Arr u8 _,at:i64 }
+fn db_list_bytes(borrow list:DbList) -> Arr u8 _
+  = let size=db_list_size(list) in check size>=0 in
+    let written=loop(i=0,state=DcWrite { bytes=arr(j in 0..size) u8(0),at=0 }) while i<len(list.records)
+      next(i+1,check i>=0 && i<len(list.records) in let record=list.records[i] in let at=state.at in let a=len(record.key) in let b=len(record.document.raw) in
+        DcWrite { bytes=byte_copy(byte_copy(byte_write_le(byte_write_le(state.bytes,at,a,4),at+4,b,4),at+8,record.key),at+8+a,record.document.raw),at=at+8+a+b }) yield state in
+    written.bytes
+private type DcRead = { records:Vec<DbRecord>,at:i64 }
+fn db_list_read(borrow bytes:Arr u8 n) -> DbList
+  = let read=loop(state=DcRead { records=vec_empty::<DbRecord>(),at=0 }) while state.at>=0 && state.at<n
+      next(let at=state.at in if at+8>n then state with { at= -1 } else
+        let a=bytes_le32(bytes,at) in let b=bytes_le32(bytes,at+4) in if at+8+a+b>n then state with { at= -1 } else
+        let document=doc_value_decode(dc_text(bytes,at+8+a,b)) in if !document.ok then state with { at= -1 } else
+        DcRead { records=vec_push(state.records,DbRecord { key=dc_text(bytes,at+8,a),document=document.value }),at=at+8+a+b }) yield state in
+    if read.at!=n then db_no_records(5) else let count=vec_len(read.records) in check count>=0 in
+    DbList { status=0,records=arr(i in 0..count) match vec_get(read.records,i) { None=>DbRecord { key="",document=doc_value_null() },Some(record)=>record } }
+
+; At most 256 answers and about 16 MiB; a new answer takes the place of another
+; one with the same hash, and passing the limit empties the cache.
+private type DbKept = { name:Arr u8 _,version:i64,list:DbList }
+type DbCache = { kept:Arr DbKept _,bytes:i64 }
+fn db_cache_empty() -> DbCache = DbCache { kept=arr(i in 0..0) dc_none(),bytes=0 }
+private fn dc_none() -> DbKept = DbKept { name="",version= -1,list=db_no_records(0) }
+fn db_ask_name(borrow ask:DbAsk) -> Arr u8 _ = db_ask_bytes(ask)
+private fn dc_place(borrow name:Arr u8 _) -> i64 = bit_and(hash_bytes(name,81985529,2309737967),255)
+; The answer, or status -1.
+fn db_cache_get(borrow cache:DbCache,borrow name:Arr u8 _,version:i64) -> DbList
+  = let at=dc_place(name) in if version<0 || at<0 || at>=len(cache.kept) then db_no_records( -1) else
+    let kept=cache.kept[at] in if kept.version!=version || !str_equal(kept.name,name) then db_no_records( -1) else kept.list
+fn db_cache_put(move cache:DbCache,name:Arr u8 _,version:i64,list:DbList) -> DbCache
+  = let size=256+len(name)+db_list_size(list)+64*len(list.records) in
+    if version<0 || size>4194304 || list.status!=0 && list.status!=404 then cache else
+    let bytes=cache.bytes in let held=cache.kept in
+    let full=len(held)==0 || bytes+size>16777216 in
+    let kept=if full then arr(i in 0..256) dc_none() else held in
+    let at=dc_place(name) in check at>=0 && at<len(kept) in
+    ; What was there is not subtracted: at worst the cache is emptied early.
+    DbCache { kept=set(kept,at,DbKept { name=name,version=version,list=list }),bytes=if full then size else bytes+size }
