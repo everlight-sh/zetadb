@@ -92,6 +92,10 @@ for seed in SEEDS:
             general, spans = staged(commands)
             other = answers(run(BINARY, folders[1], general), spans)
             for at, (command, a, b) in enumerate(zip(commands, plain, other, strict=True)):
+                if command['op'] == 'stats':
+                    # A put leaves up to an eighth of the rows marked as deleted; a transaction drops them.
+                    marked, plainly = a['value'].pop('residentEstimate'), b['value'].pop('residentEstimate')
+                    assert plainly <= marked <= plainly * 1.25 + 4096, (seed, part, at, marked, plainly)
                 same = a['status'] == b['status'] if command['op'] in WRITES and a['status'] else a == b
                 assert same, (seed, part, at, str(command)[:200], str(a)[:300], str(b)[:300])
             assert plain[-2]['status'] == 0, plain[-2]

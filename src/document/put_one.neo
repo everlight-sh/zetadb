@@ -7,15 +7,18 @@ import "storage.neo"
 ; and synced, and only then is the state changed. The frame is the one the
 ; general commit writes (AXDTB005), and a held snapshot keeps its own rows.
 ;
+; Index entries are changed in place too, and the frame then is AXDTB006.
+;
 ; It applies to a collection of more than 64 documents that no collection is
-; derived from, in a database without indexes. Everything else, and every
-; command that has an error to report, takes the general path.
+; derived from. Everything else, and every command that has an error to
+; report, takes the general path, and so does a write once an eighth of the
+; rows are only marked as deleted: it drops those.
 type DocumentPutOne = {ready:bool,at:i64,value:DocValue}
 private fn document_put_one_no() -> DocumentPutOne = DocumentPutOne {ready=false,at= -1,value=doc_value_null()}
 fn document_put_one_plan(borrow db:DocumentDB,borrow command:Json,borrow op:Arr u8 _) -> DocumentPutOne
   = let insert=str_equal(op,"insert") in let replace=str_equal(op,"replace") in
     if !insert && !replace && !str_equal(op,"upsert") then document_put_one_no() else
-    if len(db.snapshot.state.records)<65 || len(db.snapshot.state.indexes)>0 || bitset_len(db.snapshot.state.deleted)>0 ||
+    if len(db.snapshot.state.records)<65 || bitset_len(db.snapshot.state.deleted)*8>len(db.snapshot.state.records) ||
        db.snapshot.state.absent.count>0 || len(db.snapshot.state.read.names)==0 || len(db.snapshot.state.read.slots)!=len(db.snapshot.state.records) then document_put_one_no() else
     let collection=json_view_text(json_get_view(command,"collection")).value in let key=json_view_text(json_get_view(command,"key")).value in
     let count=match hashmap_get(db.snapshot.state.read.collections,collection) {None=>0,Some(range)=>range.count} in
@@ -29,7 +32,7 @@ fn document_put_one_plan(borrow db:DocumentDB,borrow command:Json,borrow op:Arr 
     let computed=doc_computed(document,doc_field(metadata,"fields")) in
     if computed.status!=0 then document_put_one_no() else let value=doc_value_pack(computed.value) in
     let same=at>=0 && at<len(db.snapshot.state.records) && (check at>=0 && at<len(db.snapshot.state.records) in str_equal(db.snapshot.state.records[at].document.raw,value.raw)) in
-    if same || len(value.raw)>524288 then document_put_one_no() else DocumentPutOne {ready=true,at=at,value=value}
+    if same || len(value.raw)>524288 || !document_indexes_accept(db.snapshot.state.indexes,document_record_packed(collection,key,value),db.snapshot.state.records,at) then document_put_one_no() else DocumentPutOne {ready=true,at=at,value=value}
 
 type DocumentPutOneResult = {done:bool,db:DocumentDB}
 ; done is false, with the database as it was, when the general path must decide.
@@ -51,11 +54,17 @@ effect(fs,unsafe) fn document_put_one(move db:DocumentDB,borrow command:Json,bor
     if len(names)!=1 || !document_put_events_fit(events) || length>document_journal_chunk_size() || length>db.options.max_transaction ||
        db.end>9223372036854775807-length-48 then DocumentPutOneResult {done=false,db=db} else
     ; At the limit only what makes the database larger is refused, and at once.
+    ; Rows only marked as deleted make room, once the general path drops them.
+    let marked=bitset_len(db.snapshot.state.deleted) in
+    if marked>0 && (n>=db.options.max_records || resident>db.options.max_memory) then DocumentPutOneResult {done=false,db=db} else
     if at<0 && n>=db.options.max_records || (at<0 || record_bytes>db.snapshot.state.record_bytes) && resident>db.options.max_memory then
       DocumentPutOneResult {done=true,db=document_full(db)} else
     let placed=document_event_offsets_at(events,first,db.end+32,true) in
     let bytes=document_binary_put_encode(floor,names,placed) in
-    let written=document_write_commit_frame(db,bytes,"AXDTB005",sequence) in
+    ; AXDTB006 says that there are index entries before or after this frame.
+    let candidate=document_record_packed(collection,key,plan.value) in
+    let entries=len(db.snapshot.state.indexes)>0 && (document_indexes_entries(db.snapshot.state.indexes)>0 || document_indexes_enter(db.snapshot.state.indexes,candidate)) in
+    let written=document_write_commit_frame(db,bytes,if entries then "AXDTB006" else "AXDTB005",sequence) in
     if written.status!=0 then DocumentPutOneResult {done=true,db=written} else
     let final=check len(placed)==1 in placed[0] in
     let record=document_record_packed(collection,key,plan.value) with {key_at=final.key_at,at=final.after_at} in

@@ -42,18 +42,14 @@ private effect(fs) fn document_journal_event(fd:i64,move buffer:DocumentJournalB
     document_journal_span(fd,buffer,event.after.raw)
 
 effect(fs) fn document_journal_body(fd:i64,borrow prefix:Arr u8 _,length:i64,borrow state:DocumentState,
-    index_bytes:i64,borrow events:Arr DocumentEvent n) -> DocumentJournalResult
+    borrow indexes:Arr u8 _,borrow events:Arr DocumentEvent n) -> DocumentJournalResult
   = let capacity=document_journal_buffer_size() in check capacity>=0 in
     let start=DocumentJournalBuffer {bytes=arr(i in 0..capacity) u8(0),used=0,hash=document_frame_hash_begin(prefix,length),status=0} in
     let catalog=state.catalog.raw in
     let buffer=document_journal_span(fd,start,concat(document_binary_u64(state.floor),document_binary_u64(len(catalog)))) in
     let buffer=document_journal_span(fd,buffer,catalog) in
-    let buffer=document_journal_span(fd,buffer,concat(document_binary_u64(index_bytes),"[")) in
-    let buffer=loop(i=0,out=buffer) while i<len(state.indexes) && out.status==0 next(i+1,
-      check i>=0 && i<len(state.indexes) in
-      let out=if i==0 then out else document_journal_span(fd,out,",") in
-      document_journal_span(fd,out,state.indexes[i].raw)) yield out in
-    let buffer=document_journal_span(fd,buffer,concat("]",document_binary_u64(0),document_binary_u64(n))) in
+    let buffer=document_journal_span(fd,document_journal_span(fd,buffer,document_binary_u64(len(indexes))),indexes) in
+    let buffer=document_journal_span(fd,buffer,concat(document_binary_u64(0),document_binary_u64(n))) in
     let buffer=loop(i=0,out=buffer) while i<n && out.status==0 next(i+1,
       check i>=0 && i<n in document_journal_event(fd,out,events[i])) yield out in
     if buffer.status!=0 then DocumentJournalResult {hash=0,status=buffer.status} else

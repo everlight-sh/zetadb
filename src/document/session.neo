@@ -114,9 +114,17 @@ private effect(fs,process,unsafe) fn document_session_put(move session:DocumentS
 private effect(fs,process,unsafe) fn document_session_write(move session:DocumentSession,command:Json,op:Arr u8 _) -> DocumentStep
   = let plan=document_put_one_plan(session.db,command,op) in
     if plan.ready then document_session_put(session,command,plan) else document_session_general(session,command,op)
+; Like a put, the delete changes the state in place, so the session hands its
+; database over instead of keeping it beside the new one.
+private effect(fs,unsafe) fn document_session_delete(move session:DocumentSession,borrow deleted:BitSet) -> DocumentStep
+  = let snapshots=session.snapshots in let transactions=session.transactions in let point_file=session.point_file in let point_reads=session.point_reads in
+    let session=DocumentSession {db=document_commit_deletes(session.db,deleted),snapshots=snapshots,transactions=transactions,point_file=point_file,point_reads=point_reads} in
+    let status=session.db.status in let revision=session.db.snapshot.state.revision in
+    DocumentStep {session=session,result=DocResult {status=status,value=json_value_int(revision)}}
 private effect(fs,process,unsafe) fn document_session_general(session:DocumentSession,command:Json,op:Arr u8 _) -> DocumentStep
   = let deleted=document_delete_command(session.db.snapshot.state,command,op) in
-      let db=if deleted.valid && deleted.plain then document_commit_deletes(session.db,deleted.deleted) else
+      if deleted.valid && deleted.plain then document_session_delete(session,deleted.deleted) else
+      let db=
         let db=document_settled(session.db) in
         let deleted=if deleted.valid && bitset_len(session.db.snapshot.state.deleted)>0 then document_delete_command(db.snapshot.state,command,op) else deleted in
         document_commit(db,if deleted.valid then document_begin_without(db.snapshot,deleted.deleted,db.options)

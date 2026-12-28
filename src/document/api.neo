@@ -75,24 +75,23 @@ fn document_candidates(snapshot:DocumentSnapshot,collection:Arr u8 _,index:Arr u
     let definition=doc_field(doc_field(doc_field(snapshot.state.catalog,collection),"indexes"),index) in let fields=json_object_keys(doc_field(definition,"fields")) in
     if len(fields)==0 then arr(i in 0..0) document_record("","",json_value_null()) else check len(fields)>0 in
     let field=fields[0] in let clause=doc_field(filter,field) in let equality=if clause.kind==6 then doc_field(clause,"$eq") else clause in
-    let keys=if equality.kind>1 && equality.kind<5 then
-      let found=bytesmap_get(snapshot.state.lookup,document_bucket_key(collection,index,equality)) in
-      if found.present then json_array_values(json_parse(found.value).value) else arr(i in 0..0) json_value_null()
-    else loop(i=0,out=vec_empty::<Json>()) while i<len(snapshot.state.indexes) next(i+1,check i>=0 && i<len(snapshot.state.indexes) in
-      let entry=snapshot.state.indexes[i] in
-      if str_equal(doc_text(doc_field(entry,"collection")),collection) && str_equal(doc_text(doc_field(entry,"index")),index) &&
-        json_bool(doc_match_field(doc_field(doc_field(entry,"tuple"),field),clause).value).value then vec_push(out,doc_field(entry,"key")) else out) yield doc_vec(out) in
-    if len(keys)==0 then arr(i in 0..0) document_record("","",json_value_null()) else
-    if len(keys)==1 then check len(keys)==1 in
-      match document_live_position(snapshot.state,collection,doc_text(keys[0])) {
-        None=>arr(i in 0..0) document_record("","",json_value_null()),
-        Some(at)=>check at>=0 && at<len(snapshot.state.records) in arr(i in 0..1) snapshot.state.records[at]
-      }
-    else loop(i=0,out=vec_empty::<DocumentRecord>(),seen=bytesmap_empty(11271,171931)) while i<len(keys) next(i+1,
-      check i>=0 && i<len(keys) in let key=doc_text(keys[i]) in let prior=bytesmap_get(seen,key) in
-      if prior.present then out else match document_live_position(snapshot.state,collection,key) { None=>out,Some(at)=>
-        check at>=0 && at<len(snapshot.state.records) in vec_push(out,snapshot.state.records[at]) },
-      check i>=0 && i<len(keys) in bytesmap_put(seen,doc_text(keys[i]),"1")) yield document_records_vector(out)
+    let slot=document_index_slot(snapshot.state.indexes,collection,index) in let records=snapshot.state.records in
+    let rows=if slot<0 then arr(i in 0..0) 0 else check slot>=0 && slot<len(snapshot.state.indexes) in
+      if equality.kind>1 && equality.kind<5 then document_table_rows(snapshot.state.indexes[slot].values,document_index_hash_json(equality))
+      else document_index_scan(snapshot,snapshot.state.indexes[slot].group,clause) in
+    arr(i in 0..len(rows)) let at=rows[i] in if at<0 || at>=len(records) then document_record("","",json_value_null()) else check at>=0 && at<len(records) in records[at]
+private fn document_index_slot(borrow indexes:Arr DocumentIndex n,borrow collection:Arr u8 _,borrow name:Arr u8 _) -> i64
+  = loop(i=0,found= -1) while found<0 && i<n next(i+1,check i>=0 && i<n in if str_equal(indexes[i].group.name,name) && str_equal(indexes[i].group.collection,collection) then i else -1) yield found
+; The rows with a tuple whose first field matches, for clauses other than an
+; equality: the index has no order, so every document is looked at.
+private fn document_index_scan(borrow snapshot:DocumentSnapshot,borrow group:DocumentIndexGroup,clause:Json) -> Arr i64 _
+  = let live=document_live_range(snapshot.state,group.collection) in let records=snapshot.state.records in
+    if len(group.names)==0 then arr(i in 0..0) 0 else check len(group.names)>0 in let field=group.names[0] in
+    let found=loop(i=0,out=vec_empty::<i64>()) while i<live.range.count next(i+1,let at=document_find_slot(live.slots,live.range.start,false,i) in
+      if at<0 || at>=len(records) then out else check at>=0 && at<len(records) in let tuples=document_index_tuples(records[at],group).rows in
+      let matched=loop(j=0,yes=false) while !yes && j<len(tuples) next(j+1,check j>=0 && j<len(tuples) in json_bool(doc_match_field(doc_field(tuples[j],field),clause).value).value) yield yes in
+      if matched then vec_push(out,at) else out) yield out in
+    let count=vec_len(found) in check count>=0 in arr(i in 0..count) match vec_get(found,i) {Some(at)=>at,None=> -1}
 
 type DocumentFindClause = { field:Arr u8 _, wanted:Json, comparison:i64, integer:i64, text:Arr u8 _ }
 fn document_find_clause(field:Arr u8 _,wanted:Json) -> DocumentFindClause
@@ -214,9 +213,14 @@ fn document_find_packed(borrow snapshot:DocumentSnapshot,collection:Arr u8 _,fil
     document_find_packed_page(snapshot,found.records,found.rows,index,examined,offset,limit,fingerprint,options)
 
 ; One equality on a field that leads an index, with no sort, projection or cursor and
-; at most one key in the bucket: the index and the key come from the lookup map.
+; at most one row that has the value.
 ; Status -1 sends every other request through the general path; at is -1 when
 ; nothing matches.
+; For one equality on field, the index a find picks: the first in catalog order
+; led by that field, skipping sparse indexes with more fields.
+private fn document_index_led(borrow indexes:Arr DocumentIndex n,borrow collection:Arr u8 _,borrow field:Arr u8 _) -> i64
+  = loop(i=0,found= -1) while found<0 && i<n next(i+1,check i>=0 && i<n in let names=indexes[i].group.names in
+      if len(names)>0 && (check len(names)>0 in str_equal(names[0],field)) && str_equal(indexes[i].group.collection,collection) && !(indexes[i].group.sparse && len(names)!=1) then i else -1) yield found
 type DocumentDirect = {status:i64,index:Arr u8 _,at:i64,examined:i64}
 private fn document_find_direct_row(borrow snapshot:DocumentSnapshot,collection:Arr u8 _,filter:Json) -> DocumentDirect
   = let miss=DocumentDirect {status= -1,index="",at= -1,examined=0} in
@@ -224,13 +228,10 @@ private fn document_find_direct_row(borrow snapshot:DocumentSnapshot,collection:
     let field=json_object_key_at(filter,0).value in let wanted=json_object_value_at(filter,0).value in
     if len(field)==0 || str_starts(field,"$") || str_find(field,".").present ||
       !(wanted.kind==4 || wanted.kind==3 && json_int(wanted).ok) then miss else
-    let plan=bytesmap_get(snapshot.state.lookup,document_plan_key(collection,field)) in if !plan.present then miss else
-    let index=plan.value in
-    let bucket=bytesmap_get(snapshot.state.lookup,document_bucket_key(collection,index,wanted)) in
-    let raw=if bucket.present then bucket.value else "" in
-    let close=if len(raw)>4 && str_byte(raw,0)==91 && str_byte(raw,1)==34 then json_plain_end(raw,2) else -1 in
-    if bucket.present && (close<2 || close+2!=len(raw) || str_byte(raw,close)!=34) then miss else
-    let at=if !bucket.present then -1 else match document_live_position(snapshot.state,collection,byte_slice(raw,2,close)) {None=> -1,Some(found)=>found} in
+    let slot=document_index_led(snapshot.state.indexes,collection,field) in if slot<0 then miss else check slot>=0 && slot<len(snapshot.state.indexes) in
+    let index=snapshot.state.indexes[slot].group.name in
+    let rows=document_table_rows(snapshot.state.indexes[slot].values,document_index_hash_json(wanted)) in
+    if len(rows)>1 then miss else let at=if len(rows)<1 then -1 else (check len(rows)>0 in rows[0]) in
     let matched=if at<0 || at>=len(snapshot.state.records) then false else check at>=0 && at<len(snapshot.state.records) in
       document_find_match_clause(snapshot.state.records[at].document,document_find_clause(field,wanted)) in
     DocumentDirect {status=0,index=index,at=if matched then at else -1,examined=if at>=0 then 1 else 0}

@@ -1,0 +1,353 @@
+import "query.neo"
+import "packed.neo"
+import "std:bitset"
+
+; Indexes: for every value of a field, the rows whose documents have it.
+;
+; An index keeps no copy of the values and none of the keys. Its table maps a
+; hash of the value to row numbers; whoever reads rows from it compares the
+; documents themselves, so two values with one hash cost a comparison and
+; never a wrong answer. Rows that are only marked as deleted are in no index. Everything here follows from the documents: files hold
+; the entries as JSON (document_index_text) for older readers alone.
+
+; key_at/at are absolute byte offsets of the identity and value bytes in the
+; current database file, or -1 when not (yet) stored there.
+type DocumentRecord = { collection:Arr u8 _,key:Arr u8 _,document:DocValue,key_at:i64,at:i64 }
+
+; ---- a hash and the rows that have it
+
+; rows has for each slot: 0 empty, -1 removed, row+1 for one row, and -2-id
+; for the rows in lists[id], which are in order. idle names the unused lists.
+sealed type DocumentRowTable = {hashes:Arr i64 _,rows:Arr i64 _,used:i64,lists:Arr Arr i64 _ _,idle:Arr i64 _}
+private fn dt_none() -> Arr i64 _ = arr(i in 0..0) 0
+private fn dt_sized(capacity:i64) -> DocumentRowTable
+  = check capacity>=0 in DocumentRowTable {hashes=arr(i in 0..capacity) 0,rows=arr(i in 0..capacity) 0,used=0,lists=arr(i in 0..0) dt_none(),idle=dt_none()}
+fn document_row_table(expected:i64) -> DocumentRowTable
+  = if expected<=0 then dt_sized(0) else dt_sized(loop(capacity=8) while capacity*3<expected*4 next(capacity*2) yield capacity)
+; The slot of hash, or -1.
+private fn dt_find(borrow table:DocumentRowTable,hash:i64) -> i64
+  = let n=len(table.rows) in
+    loop(step=0,at=bit_and(hash,n-1),found= -1) while found== -1 && step<n next(step+1,bit_and(at+1,n-1),
+      if at<0 || at>=n || at>=len(table.hashes) then -2 else check at>=0 && at<len(table.rows) && at<len(table.hashes) in
+      if table.rows[at]==0 then -2 else if table.rows[at]!= -1 && table.hashes[at]==hash then at else -1) yield if found<0 then -1 else found
+private fn dt_word(borrow table:DocumentRowTable,at:i64) -> i64 = if at<0 || at>=len(table.rows) then 0 else check at>=0 && at<len(table.rows) in table.rows[at]
+private fn dt_list(borrow table:DocumentRowTable,word:i64) -> Arr i64 _
+  = let id= -2-word in if id<0 || id>=len(table.lists) then dt_none() else check id>=0 && id<len(table.lists) in table.lists[id]
+; The rows that have hash, in order.
+fn document_table_rows(borrow table:DocumentRowTable,hash:i64) -> Arr i64 _
+  = let word=dt_word(table,dt_find(table,hash)) in
+    if word>0 then arr(i in 0..1) word-1 else if word< -1 then dt_list(table,word) else dt_none()
+; The first position in rows that is not below row.
+private fn dt_place(borrow rows:Arr i64 n,row:i64) -> i64
+  = loop(low=0,high=n) while low<high next(
+      let mid=low+(high-low)/2 in check mid>=0 && mid<n in if rows[mid]<row then mid+1 else low,
+      let mid=low+(high-low)/2 in check mid>=0 && mid<n in if rows[mid]<row then high else mid) yield low
+; A list is changed in place: these take it out of lists first, so that it has
+; one owner (see dt_changed).
+private fn dt_list_shift(move rows:Arr i64 _,place:i64) -> Arr i64 _
+  = loop(i=len(rows)-1,out=rows) while i>place && i>0 next(i-1,
+      check i>0 && i<len(out) && i-1>=0 && i-1<len(out) in let a=out[i-1] in let b=out[i] in
+      let first=set(out,i,a) in check i-1>=0 && i-1<len(first) in set(first,i-1,b)) yield out
+private fn dt_list_add(move rows:Arr i64 _,row:i64) -> Arr i64 _
+  = let place=dt_place(rows,row) in
+    if place<len(rows) && (check place>=0 && place<len(rows) in rows[place]==row) then rows else dt_list_shift(push(rows,row),place)
+private fn dt_list_cut(move rows:Arr i64 n,place:i64) -> Arr i64 _
+  = if n<1 then rows else arr(i in 0..n-1) if i<place then rows[i] else rows[i+1]
+private fn dt_changed(move lists:Arr Arr i64 _ _,id:i64,row:i64,add:bool) -> Arr Arr i64 _ _
+  = if id<0 || id>=len(lists) then lists else check id>=0 && id<len(lists) in
+    let list=lists[id] in dt_returned(set(lists,id,dt_none()),id,list,row,add)
+private fn dt_returned(move lists:Arr Arr i64 _ _,id:i64,move list:Arr i64 _,row:i64,add:bool) -> Arr Arr i64 _ _
+  = check id>=0 && id<len(lists) in
+    if add then set(lists,id,dt_list_add(list,row)) else
+    let place=dt_place(list,row) in
+    if place>=len(list) || (check place>=0 && place<len(list) in list[place]!=row) then set(lists,id,list) else set(lists,id,dt_list_cut(list,place))
+private fn dt_store(move table:DocumentRowTable,at:i64,hash:i64,word:i64,added:i64) -> DocumentRowTable
+  = if at<0 || at>=len(table.rows) || at>=len(table.hashes) then table else check at>=0 && at<len(table.rows) && at<len(table.hashes) in
+    table with {rows=set(table.rows,at,word),hashes=set(table.hashes,at,hash),used=table.used+added}
+; Every slot that is not empty counts as used, so a probe always ends.
+private fn dt_vacant(borrow table:DocumentRowTable,hash:i64) -> i64
+  = let n=len(table.rows) in loop(step=0,at=bit_and(hash,n-1)) while step<n && dt_word(table,at)!=0 next(step+1,bit_and(at+1,n-1)) yield at
+private fn dt_roomy(move table:DocumentRowTable) -> DocumentRowTable
+  = let n=len(table.rows) in if (table.used+1)*4<=n*3 then table else
+    let live=loop(i=0,live=0) while i<n next(i+1,let word=dt_word(table,i) in if word==0 || word== -1 then live else live+1) yield live in
+    let fresh=dt_sized(loop(capacity=8) while capacity<live*2+2 next(capacity*2) yield capacity) in
+    let filled=loop(i=0,out=fresh) while i<n next(i+1,let word=dt_word(table,i) in if word==0 || word== -1 || i>=len(table.hashes) then out else
+      check i>=0 && i<len(table.hashes) in let hash=table.hashes[i] in dt_store(out,dt_vacant(out,hash),hash,word,1)) yield out in
+    filled with {lists=table.lists,idle=table.idle}
+private fn dt_pair(a:i64,b:i64) -> Arr i64 _ = arr(i in 0..2) if (i==0)==(a<b) then a else b
+; A slot whose one row becomes two: they go into an idle list or a new one.
+private fn dt_split(move table:DocumentRowTable,at:i64,hash:i64,first:i64,row:i64) -> DocumentRowTable
+  = let spare=len(table.idle) in
+    if spare>0 then check spare-1>=0 && spare-1<len(table.idle) in let id=table.idle[spare-1] in
+      dt_split_into(table with {idle=arr(i in 0..spare-1) table.idle[i]},at,hash,id,first,row)
+    else let id=len(table.lists) in dt_store(table with {lists=push(table.lists,dt_pair(first,row))},at,hash, -2-id,0)
+private fn dt_split_into(move table:DocumentRowTable,at:i64,hash:i64,id:i64,first:i64,row:i64) -> DocumentRowTable
+  = if id<0 || id>=len(table.lists) then table else check id>=0 && id<len(table.lists) in
+    dt_store(table with {lists=set(table.lists,id,dt_pair(first,row))},at,hash, -2-id,0)
+fn document_table_add(move table:DocumentRowTable,hash:i64,row:i64) -> DocumentRowTable
+  = let at=dt_find(table,hash) in let word=dt_word(table,at) in
+    if at<0 then dt_added(dt_roomy(table),hash,row) else
+    if word==row+1 then table else if word>0 then dt_split(table,at,hash,word-1,row) else
+    table with {lists=dt_changed(table.lists, -2-word,row,true)}
+private fn dt_added(move table:DocumentRowTable,hash:i64,row:i64) -> DocumentRowTable
+  = let at=dt_vacant(table,hash) in dt_store(table,at,hash,row+1,1)
+fn document_table_remove(move table:DocumentRowTable,hash:i64,row:i64) -> DocumentRowTable
+  = let at=dt_find(table,hash) in let word=dt_word(table,at) in
+    if at<0 then table else if word>0 then (if word==row+1 then dt_store(table,at,hash, -1,0) else table) else
+    dt_joined(table with {lists=dt_changed(table.lists, -2-word,row,false)},at,hash, -2-word)
+private fn dt_first(borrow rows:Arr i64 n) -> i64 = if n<1 then -1 else rows[0]
+; A list that is down to one row goes back into its slot.
+private fn dt_joined(move table:DocumentRowTable,at:i64,hash:i64,id:i64) -> DocumentRowTable
+  = if id<0 || id>=len(table.lists) then table else check id>=0 && id<len(table.lists) in let left=len(table.lists[id]) in if left>1 then table else
+    let word=if left<1 then -1 else dt_first(table.lists[id])+1 in
+    dt_store(table with {lists=set(table.lists,id,dt_none()),idle=push(table.idle,id)},at,hash,word,0)
+; Rows moved: remap gives each row its new number.
+fn document_table_moved(borrow table:DocumentRowTable,borrow remap:Arr i64 n) -> DocumentRowTable
+  = table with {
+      rows=arr(i in 0..len(table.rows)) let word=table.rows[i] in if word<=0 || word>n then word else check word-1>=0 && word-1<n in remap[word-1]+1,
+      lists=arr(i in 0..len(table.lists)) let list=table.lists[i] in arr(j in 0..len(list)) let row=list[j] in if row<0 || row>=n then row else check row>=0 && row<n in remap[row]}
+
+; ---- what a document has in an index
+
+fn document_index_tuple(value:Json,fields:Json) -> DocResult
+  = let names=json_object_keys(fields) in
+    loop(i=0,out=doc_ok(doc_object())) while out.status==0 && i<len(names) next(i+1,check i>=0 && i<len(names) in
+      let part=doc_path(value,names[i]) in
+      if part.kind>=5 then doc_error(22) else doc_ok(doc_set(out.value,names[i],if part.kind==0 then json_value_null() else part))) yield out
+; Encode equal scalars identically, with unambiguous component boundaries.
+; Keep exact int64 values, and merge an integral float only if it equals
+; that integer. Quoting decoded strings normalizes JSON escape spellings.
+fn document_index_component(value:Json) -> Arr u8 _
+  = if value.kind<=1 then "n"
+    else if value.kind==2 then (if json_bool(value).value then "t" else "f")
+    else if value.kind==4 then json_quote(doc_text(value))
+    else
+      let integer=json_int(value) in
+      if integer.ok then byte_write_le("i........",1,integer.value,8) else
+      let number=json_float(value).value in
+      let in_range=number>= -9223372036854775808.0 && number<9223372036854775808.0 in
+      let rounded=if in_range then i64(number) else 0 in
+      if in_range && number==f64(rounded) then byte_write_le("i........",1,rounded,8)
+      else byte_write_le("d........",1,float_bits(number),8)
+fn document_index_variants(value:Json,fields:Json,borrow names:Arr Arr u8 _ _) -> DocRows
+  = if len(names)!=1 then let tuple=document_index_tuple(value,fields) in
+      if tuple.status!=0 then doc_rows_error(tuple.status) else doc_rows(arr(i in 0..1) tuple.value)
+    else check len(names)==1 in let name=names[0] in let part=doc_path(value,name) in
+      if part.kind==0 then doc_rows(arr(i in 0..0) json_value_null()) else
+      if part.kind!=5 then let tuple=document_index_tuple(value,fields) in
+        if tuple.status!=0 then doc_rows_error(tuple.status) else doc_rows(arr(i in 0..1) tuple.value)
+      else let values=json_array_values(part) in
+        doc_rows(loop(i=0,out=vec_empty::<Json>()) while i<len(values) next(i+1,check i>=0 && i<len(values) in
+          let exists=loop(j=0,found=false) while !found && j<i next(j+1,check j>=0 && j<len(values) in doc_equal(values[j],values[i])) yield found in
+          if exists || values[i].kind>=5 then out else vec_push(out,doc_set(doc_object(),name,values[i]))) yield doc_vec(out))
+type DocumentIndexGroup = {collection:Arr u8 _,name:Arr u8 _,fields:Json,names:Arr Arr u8 _ _,sparse:bool,unique:bool,nulls_distinct:bool}
+fn document_index_groups(catalog:Json) -> Vec<DocumentIndexGroup>
+  = let collections=json_object_keys(catalog) in
+    loop(c=0,out=vec_empty::<DocumentIndexGroup>()) while c<len(collections) next(c+1,check c>=0 && c<len(collections) in
+      let collection=collections[c] in let indexes=doc_field(doc_field(catalog,collection),"indexes") in let ids=json_object_keys(indexes) in
+      loop(x=0,groups=out) while x<len(ids) next(x+1,check x>=0 && x<len(ids) in
+        let definition=doc_field(indexes,ids[x]) in let fields=doc_field(definition,"fields") in
+        vec_push(groups,DocumentIndexGroup {collection=collection,name=ids[x],fields=fields,names=json_object_keys(fields),
+          sparse=json_bool(doc_field(definition,"sparse")).value,unique=json_bool(doc_field(definition,"unique")).value,nulls_distinct=json_bool(doc_field(definition,"nullsDistinct")).value})) yield groups) yield out
+; The tuples of one document: one, none, or one for every element of an array.
+fn document_index_tuples(borrow record:DocumentRecord,borrow group:DocumentIndexGroup) -> DocRows
+  = let value=doc_value_json(record.document) in let names=group.names in
+    let missing=group.sparse && (loop(i=0,found=false) while !found && i<len(names)
+      next(i+1,check i>=0 && i<len(names) in doc_path(value,names[i]).kind==0) yield found) in
+    if missing then doc_rows(arr(i in 0..0) json_value_null()) else document_index_variants(value,group.fields,names)
+; What a unique index compares; checked is false for a tuple with a null where
+; nulls are distinct.
+type DocumentIndexOwner = {identity:Arr u8 _,checked:bool}
+fn document_index_owner(tuple:Json,borrow group:DocumentIndexGroup) -> DocumentIndexOwner
+  = let names=group.names in
+    let nullable=group.nulls_distinct && (loop(i=0,found=false) while !found && i<len(names)
+      next(i+1,check i>=0 && i<len(names) in doc_field(tuple,names[i]).kind<=1) yield found) in
+    if nullable then DocumentIndexOwner {identity="",checked=false} else
+    DocumentIndexOwner {identity=loop(i=0,key="") while i<len(names)
+      next(i+1,check i>=0 && i<len(names) in concat(key,document_index_component(doc_field(tuple,names[i])))) yield key,checked=true}
+
+; Equal scalars have one hash, whatever their spelling: 1 and 1.0 are equal.
+; The packed form of every scalar but a fraction is unique already.
+fn document_index_hash(borrow value:DocValue) -> i64
+  = let integer=len(value.raw)==9 && str_byte(value.raw,0)==3 in
+    if value.kind!=3 || integer then hash_bytes(value.raw,654721,943321) else
+    document_index_hash_json(doc_value_json(value))
+; A fraction that is a whole number must hash like that integer.
+fn document_index_hash_json(value:Json) -> i64
+  = if value.kind<=1 then document_index_hash(doc_value_null()) else
+    if value.kind==3 && !json_int(value).ok then
+      let component=document_index_component(value) in
+      if str_byte(component,0)==105 then document_index_hash(doc_value_pack(json_value_int(bytes_le64(component,1)))) else hash_bytes(component,654721,943321)
+    else document_index_hash(doc_value_pack(value))
+
+; hashes: of the first field of every tuple. owner: of the whole tuple, where
+; an index of several fields is unique.
+type DocumentIndexKeys = {status:i64,hashes:Arr i64 _,owned:bool,owner:i64}
+private fn dx_keys(status:i64,hashes:Arr i64 _) -> DocumentIndexKeys = DocumentIndexKeys {status=status,hashes=hashes,owned=false,owner=0}
+fn document_index_keys(borrow record:DocumentRecord,borrow group:DocumentIndexGroup) -> DocumentIndexKeys
+  = if !str_equal(record.collection,group.collection) || len(group.names)==0 then dx_keys(0,dt_none()) else check len(group.names)>0 in
+    let name=group.names[0] in let plain=len(group.names)==1 && !str_find(name,".").present in
+    let direct=if plain then doc_value_field(record.document,name) else doc_value_null() in
+    if plain && direct.kind==0 then dx_keys(0,dt_none()) else
+    if plain && direct.kind<5 && str_byte(direct.raw,0)!=7 then let hash=document_index_hash(direct) in dx_keys(0,arr(i in 0..1) hash) else
+    let tuples=document_index_tuples(record,group) in if tuples.status!=0 then dx_keys(tuples.status,dt_none()) else
+    let hashes=arr(i in 0..len(tuples.rows)) document_index_hash_json(doc_field(tuples.rows[i],name)) in
+    if !group.unique || len(group.names)<2 || len(tuples.rows)<1 then dx_keys(0,hashes) else check len(tuples.rows)>0 in
+    let owner=document_index_owner(tuples.rows[0],group) in
+    DocumentIndexKeys {status=0,hashes=hashes,owned=owner.checked,owner=hash_bytes(owner.identity,193939,27449)}
+; Whether two documents may not both be in a unique index.
+fn document_index_clash(borrow a:DocumentRecord,borrow b:DocumentRecord,borrow group:DocumentIndexGroup) -> bool
+  = if !str_equal(a.collection,b.collection) then false else
+    let left=document_index_tuples(a,group).rows in let right=document_index_tuples(b,group).rows in
+    loop(i=0,clash=false) while !clash && i<len(left) next(i+1,check i>=0 && i<len(left) in let one=document_index_owner(left[i],group) in
+      one.checked && (loop(j=0,same=false) while !same && j<len(right) next(j+1,check j>=0 && j<len(right) in
+        let other=document_index_owner(right[j],group) in other.checked && str_equal(one.identity,other.identity)) yield same)) yield clash
+
+; ---- one index
+
+type DocumentIndex = {group:DocumentIndexGroup,values:DocumentRowTable,owners:DocumentRowTable,entries:i64}
+fn document_index_none() -> DocumentIndex
+  = DocumentIndex {group=DocumentIndexGroup {collection="",name="",fields=json_value_null(),names=arr(i in 0..0) "",sparse=false,unique=false,nulls_distinct=false},
+      values=document_row_table(0),owners=document_row_table(0),entries=0}
+private fn dx_hashes_add(move table:DocumentRowTable,borrow hashes:Arr i64 n,row:i64) -> DocumentRowTable
+  = loop(i=0,out=table) while i<n next(i+1,check i>=0 && i<n in document_table_add(out,hashes[i],row)) yield out
+private fn dx_hashes_remove(move table:DocumentRowTable,borrow hashes:Arr i64 n,row:i64) -> DocumentRowTable
+  = loop(i=0,out=table) while i<n next(i+1,check i>=0 && i<n in document_table_remove(out,hashes[i],row)) yield out
+fn document_index_add(move index:DocumentIndex,borrow keys:DocumentIndexKeys,row:i64) -> DocumentIndex
+  = if !keys.owned then index with {values=dx_hashes_add(index.values,keys.hashes,row),entries=index.entries+len(keys.hashes)} else
+    index with {values=dx_hashes_add(index.values,keys.hashes,row),owners=document_table_add(index.owners,keys.owner,row),entries=index.entries+len(keys.hashes)}
+fn document_index_remove(move index:DocumentIndex,borrow keys:DocumentIndexKeys,row:i64) -> DocumentIndex
+  = if !keys.owned then index with {values=dx_hashes_remove(index.values,keys.hashes,row),entries=index.entries-len(keys.hashes)} else
+    index with {values=dx_hashes_remove(index.values,keys.hashes,row),owners=document_table_remove(index.owners,keys.owner,row),entries=index.entries-len(keys.hashes)}
+; A change to other fields leaves the index as it is.
+private fn dx_same_keys(borrow a:DocumentIndexKeys,borrow b:DocumentIndexKeys) -> bool
+  = let n=len(a.hashes) in a.owned==b.owned && a.owner==b.owner && n==len(b.hashes) &&
+      (loop(i=0,same=true) while same && i<n next(i+1,check i>=0 && i<len(a.hashes) && i<len(b.hashes) in a.hashes[i]==b.hashes[i]) yield same)
+private fn dx_rows_free(borrow rows:Arr i64 k,borrow record:DocumentRecord,borrow records:Arr DocumentRecord n,borrow group:DocumentIndexGroup,row:i64) -> bool
+  = loop(i=0,free=true) while free && i<k next(i+1,check i>=0 && i<k in let other=rows[i] in
+      other==row || other<0 || other>=n || (check other>=0 && other<n in !document_index_clash(record,records[other],group))) yield free
+; Whether record may be in the index at row: no other row has its value. The index may have the row already.
+fn document_index_free(borrow index:DocumentIndex,borrow keys:DocumentIndexKeys,borrow record:DocumentRecord,borrow records:Arr DocumentRecord _,row:i64) -> bool
+  = if !index.group.unique then true else
+    if len(index.group.names)>1 then !keys.owned || dx_rows_free(document_table_rows(index.owners,keys.owner),record,records,index.group,row) else
+    loop(i=0,free=true) while free && i<len(keys.hashes) next(i+1,check i>=0 && i<len(keys.hashes) in
+      dx_rows_free(document_table_rows(index.values,keys.hashes[i]),record,records,index.group,row)) yield free
+fn document_index_moved(borrow index:DocumentIndex,borrow remap:Arr i64 _) -> DocumentIndex
+  = index with {values=document_table_moved(index.values,remap),owners=document_table_moved(index.owners,remap)}
+
+; ---- all indexes
+
+fn document_indexes_none() -> Arr DocumentIndex _ = arr(i in 0..0) document_index_none()
+fn document_indexes_entries(borrow indexes:Arr DocumentIndex n) -> i64 = sum(i in 0..n) indexes[i].entries
+; An estimate from the entries alone, so that it does not depend on how the
+; tables came about: 16 bytes for a slot, of which up to three quarters are in
+; use, and up to 32 for a row in a list.
+fn document_indexes_bytes(borrow indexes:Arr DocumentIndex n) -> i64
+  = sum(i in 0..n) 512+(if indexes[i].group.unique && len(indexes[i].group.names)>1 then 112 else 56)*indexes[i].entries
+type DocumentIndexBuild = {status:i64,index:DocumentIndex}
+private fn dx_build_row(move build:DocumentIndexBuild,borrow records:Arr DocumentRecord n,row:i64) -> DocumentIndexBuild
+  = check row>=0 && row<n in if !str_equal(records[row].collection,build.index.group.collection) then build else
+    let keys=document_index_keys(records[row],build.index.group) in
+    if keys.status!=0 then build with {status=keys.status} else
+    if !document_index_free(build.index,keys,records[row],records,row) then build with {status=17} else
+    build with {index=document_index_add(build.index,keys,row)}
+; The status is that of the first row that cannot be in the index.
+private fn dx_build(borrow records:Arr DocumentRecord n,group:DocumentIndexGroup) -> DocumentIndexBuild
+  = let rows=if n<1024 then 0 else sum(i in 0..n) if str_equal(records[i].collection,group.collection) then 1 else 0 in
+    let empty=document_index_none() with {group=group,values=document_row_table(rows),owners=document_row_table(if group.unique && len(group.names)>1 then rows else 0)} in
+    loop(row=0,build=DocumentIndexBuild {status=0,index=empty}) while build.status==0 && row<n next(row+1,dx_build_row(build,records,row)) yield build
+type DocumentIndexesBuild = {status:i64,indexes:Arr DocumentIndex _}
+fn document_indexes_build(borrow records:Arr DocumentRecord _,catalog:Json) -> DocumentIndexesBuild
+  = let groups=document_index_groups(catalog) in
+    loop(g=0,out=DocumentIndexesBuild {status=0,indexes=document_indexes_none()}) while out.status==0 && g<vec_len(groups) next(g+1,
+      match vec_get(groups,g) {None=>out,Some(group)=>let built=dx_build(records,group) in
+        if built.status!=0 then DocumentIndexesBuild {status=built.status,indexes=document_indexes_none()} else out with {indexes=push(out.indexes,built.index)}}) yield out
+
+; The changes of a commit: before has the documents the rows had, so far as
+; they are older than the commit, and records those they have now.
+private fn dx_changed(move index:DocumentIndex,borrow before:Arr DocumentRecord b,borrow records:Arr DocumentRecord n,row:i64) -> DocumentIndexBuild
+  = if row<0 || row>=n || (check row>=0 && row<n in !str_equal(records[row].collection,index.group.collection)) then DocumentIndexBuild {status=0,index=index} else
+    check row>=0 && row<n in let keys=document_index_keys(records[row],index.group) in
+    if keys.status!=0 then DocumentIndexBuild {status=keys.status,index=index} else
+    if row>=b then DocumentIndexBuild {status=0,index=document_index_add(index,keys,row)} else check row>=0 && row<b in
+    let old=document_index_keys(before[row],index.group) in
+    if dx_same_keys(old,keys) then DocumentIndexBuild {status=0,index=index} else
+    DocumentIndexBuild {status=0,index=document_index_add(document_index_remove(index,old,row),keys,row)}
+fn document_index_apply(index:DocumentIndex,borrow before:Arr DocumentRecord _,borrow records:Arr DocumentRecord n,borrow rows:Vec<i64>) -> DocumentIndexBuild
+  = let count=vec_len(rows) in
+    let changed=loop(k=0,build=DocumentIndexBuild {status=0,index=index}) while build.status==0 && k<count next(k+1,
+      dx_changed(build.index,before,records,match vec_get(rows,k) {Some(row)=>row,None=> -1})) yield build in
+    if changed.status!=0 || !changed.index.group.unique then changed else
+    let free=loop(k=0,free=true) while free && k<count next(k+1,match vec_get(rows,k) {None=>true,Some(row)=>if row<0 || row>=n then true else check row>=0 && row<n in
+      let keys=document_index_keys(records[row],changed.index.group) in document_index_free(changed.index,keys,records[row],records,row)}) yield free in
+    if free then changed else changed with {status=17}
+
+; Whether one document may take the place of the one at row (at -1: be added);
+; false also when an index cannot hold it.
+fn document_indexes_accept(borrow indexes:Arr DocumentIndex k,borrow record:DocumentRecord,borrow records:Arr DocumentRecord _,at:i64) -> bool
+  = loop(i=0,ok=true) while ok && i<k next(i+1,check i>=0 && i<k in
+      if !str_equal(indexes[i].group.collection,record.collection) then true else
+      let keys=document_index_keys(record,indexes[i].group) in keys.status==0 && document_index_free(indexes[i],keys,record,records,at)) yield ok
+; Whether any index has an entry for the document.
+fn document_indexes_enter(borrow indexes:Arr DocumentIndex k,borrow record:DocumentRecord) -> bool
+  = loop(i=0,found=false) while !found && i<k next(i+1,check i>=0 && i<k in
+      str_equal(indexes[i].group.collection,record.collection) && len(document_index_keys(record,indexes[i].group).hashes)>0) yield found
+; That change, in place. old is the document that row had; fresh rows had none.
+private fn dx_put(move index:DocumentIndex,borrow old:DocumentRecord,fresh:bool,borrow record:DocumentRecord,row:i64) -> DocumentIndex
+  = if !str_equal(index.group.collection,record.collection) then index else
+    let keys=document_index_keys(record,index.group) in
+    if fresh then document_index_add(index,keys,row) else
+    let gone=document_index_keys(old,index.group) in if dx_same_keys(gone,keys) then index else document_index_add(document_index_remove(index,gone,row),keys,row)
+private fn dx_put_at(move indexes:Arr DocumentIndex _,at:i64,move index:DocumentIndex,borrow old:DocumentRecord,fresh:bool,borrow record:DocumentRecord,row:i64) -> Arr DocumentIndex _
+  = check at>=0 && at<len(indexes) in set(indexes,at,dx_put(index,old,fresh,record,row))
+private fn dx_put_taken(move indexes:Arr DocumentIndex _,at:i64,borrow old:DocumentRecord,fresh:bool,borrow record:DocumentRecord,row:i64) -> Arr DocumentIndex _
+  = check at>=0 && at<len(indexes) in let index=indexes[at] in dx_put_at(set(indexes,at,document_index_none()),at,index,old,fresh,record,row)
+fn document_indexes_put(move indexes:Arr DocumentIndex _,borrow old:DocumentRecord,fresh:bool,borrow record:DocumentRecord,row:i64) -> Arr DocumentIndex _
+  = loop(i=0,out=indexes) while i<len(out) next(i+1,dx_put_taken(out,i,old,fresh,record,row)) yield out
+
+; The indexes without the documents of the deleted rows, whose numbers stay.
+; Rows are renumbered (document_indexes_moved) when the table drops them.
+private fn dx_without(move index:DocumentIndex,borrow records:Arr DocumentRecord n,borrow deleted:BitSet) -> DocumentIndex
+  = loop(position=bitset_next(deleted,0),out=index) while option_is_some::<i64>(position)
+      next(match position {None=>None::<i64>(),Some(at)=>bitset_next(deleted,at+1)},
+        match position {None=>out,Some(at)=>if at<0 || at>=n then out else check at>=0 && at<n in document_index_remove(out,document_index_keys(records[at],out.group),at)}) yield out
+private fn dx_cut_at(move indexes:Arr DocumentIndex _,at:i64,move index:DocumentIndex,borrow records:Arr DocumentRecord _,borrow deleted:BitSet) -> Arr DocumentIndex _
+  = check at>=0 && at<len(indexes) in set(indexes,at,dx_without(index,records,deleted))
+private fn dx_cut_taken(move indexes:Arr DocumentIndex _,at:i64,borrow records:Arr DocumentRecord _,borrow deleted:BitSet) -> Arr DocumentIndex _
+  = check at>=0 && at<len(indexes) in let index=indexes[at] in dx_cut_at(set(indexes,at,document_index_none()),at,index,records,deleted)
+fn document_indexes_cut(move indexes:Arr DocumentIndex _,borrow records:Arr DocumentRecord _,borrow deleted:BitSet) -> Arr DocumentIndex _
+  = loop(i=0,out=indexes) while i<len(out) next(i+1,dx_cut_taken(out,i,records,deleted)) yield out
+fn document_indexes_moved(borrow indexes:Arr DocumentIndex _,borrow remap:Arr i64 _) -> Arr DocumentIndex _
+  = arr(i in 0..len(indexes)) document_index_moved(indexes[i],remap)
+
+; Whether both have the same rows for every value.
+private fn dx_table_equal(borrow a:DocumentRowTable,borrow b:DocumentRowTable) -> bool
+  = let live=loop(i=0,n=0) while i<len(b.rows) next(i+1,let word=dt_word(b,i) in if word==0 || word== -1 then n else n+1) yield n in
+    let same=loop(i=0,n=0) while n>=0 && i<len(a.rows) && i<len(a.hashes) next(i+1,let word=dt_word(a,i) in if word==0 || word== -1 then n else
+      check i>=0 && i<len(a.hashes) in let x=document_table_rows(a,a.hashes[i]) in let y=document_table_rows(b,a.hashes[i]) in
+      if len(x)==len(y) && (loop(j=0,equal=true) while equal && j<len(x) next(j+1,check j>=0 && j<len(x) && j<len(y) in x[j]==y[j]) yield equal) then n+1 else -1) yield n in same==live
+fn document_indexes_equal(borrow a:Arr DocumentIndex n,borrow b:Arr DocumentIndex m) -> bool
+  = n==m && (loop(i=0,equal=true) while equal && i<n next(i+1,check i>=0 && i<n && i<m in
+      a[i].entries==b[i].entries && dx_table_equal(a[i].values,b[i].values) && dx_table_equal(a[i].owners,b[i].owners)) yield equal)
+
+; ---- entries in files
+
+; One document's entries, {"collection":C,"index":I,"key":K,"tuple":T}, each
+; after a comma.
+fn document_index_entry_text(borrow record:DocumentRecord,borrow group:DocumentIndexGroup) -> Arr u8 _
+  = if !str_equal(record.collection,group.collection) then "" else
+    let tuples=document_index_tuples(record,group) in if tuples.status!=0 || len(tuples.rows)==0 then "" else
+    let head=concat(",{\"collection\":",json_quote(group.collection),",\"index\":",json_quote(group.name),",\"key\":",json_quote(record.key),",\"tuple\":") in
+    loop(i=0,out="") while i<len(tuples.rows) next(i+1,check i>=0 && i<len(tuples.rows) in concat(out,head,tuples.rows[i].raw,"}")) yield out
+type DocumentIndexText = {bytes:Arr u8 _,end:i64}
+private fn dx_text_add(move text:DocumentIndexText,borrow part:Arr u8 n) -> DocumentIndexText
+  = let end=text.end in let size=len(text.bytes) in
+    if end+n<=size then text with {bytes=byte_copy(text.bytes,end,part),end=end+n} else
+    let grown=(end+n)*2 in check grown>=0 in
+    DocumentIndexText {bytes=byte_copy(byte_copy(arr(i in 0..grown) u8(0),0,byte_slice(text.bytes,0,end)),end,part),end=end+n}
+; All entries as one JSON array: by index in catalog order, then by row.
+fn document_index_text(borrow records:Arr DocumentRecord n,catalog:Json) -> Arr u8 _
+  = let groups=document_index_groups(catalog) in if vec_len(groups)==0 then "[]" else
+    let text=loop(g=0,out=DocumentIndexText {bytes=arr(i in 0..256) u8(0),end=0}) while g<vec_len(groups) next(g+1,match vec_get(groups,g) {None=>out,Some(group)=>
+      loop(row=0,text=out) while row<n next(row+1,check row>=0 && row<n in dx_text_add(text,document_index_entry_text(records[row],group))) yield text}) yield out in
+    if text.end<2 then "[]" else concat("[",byte_slice(text.bytes,1,text.end),"]")

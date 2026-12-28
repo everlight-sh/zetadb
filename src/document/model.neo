@@ -1,5 +1,4 @@
-import "query.neo"
-import "packed.neo"
+import "index.neo"
 import "computed.neo"
 import "delta.neo"
 import "checksum.neo"
@@ -15,10 +14,8 @@ sealed type DocumentCachedValue = {document:DocValue,encoded:JsonFragment}
 type DocumentCollectionRange = { start:i64,count:i64,cached:Arr DocumentCachedValue _ }
 type DocumentCollectionCounts = { counts:HashMap<Arr u8 _,i64>,names:Vec<Arr u8 _> }
 type DocumentReadCache = { positions:DocumentPositions,primary_filter:Arr i64 _,collections:HashMap<Arr u8 _,DocumentCollectionRange>,slots:Arr i64 _,names:Arr Arr u8 _ _ }
-; key_at/at/before_at/after_at are absolute byte offsets of the identity and
-; value bytes in the current database file, or -1 when not (yet) stored there.
-; Reference checkpoints point at these bytes instead of copying them.
-type DocumentRecord = { collection:Arr u8 _,key:Arr u8 _,document:DocValue,key_at:i64,at:i64 }
+; key_at/before_at/after_at: as in DocumentRecord. Reference checkpoints point at
+; these bytes instead of copying them.
 type DocumentEvent = { collection:Arr u8 _,key:Arr u8 _,before:DocValue,after:DocValue,operation:i64,sequence:i64,ordinal:i64,end:bool,key_at:i64,before_at:i64,after_at:i64 }
 fn document_event(collection:Arr u8 _,key:Arr u8 _,before:Json,after:Json,sequence:i64,ordinal:i64) -> DocumentEvent
   = document_event_packed(collection,key,doc_value_pack(before),doc_value_pack(after),sequence,ordinal)
@@ -149,8 +146,7 @@ fn document_history_array(borrow history:DocumentHistory) -> Arr DocumentEvent _
 ; it by their changed rows instead of summing every record.
 ; absent lists collections whose records a lazily opened state has not loaded,
 ; as name -> [record count, total value bytes]. It is empty for complete states.
-fn document_index_refs_empty() -> Arr i64 _ = arr(i in 0..0) -1
-type DocumentState = { revision:i64, catalog:Json, records:Arr DocumentRecord _, deleted:BitSet, indexes:Arr Json _, index_bytes:i64, index_owners:Arr i64 _, events:DocumentHistory, floor:i64,lookup:BytesMap,read:DocumentReadCache,record_bytes:i64,absent:Json }
+type DocumentState = { revision:i64, catalog:Json, records:Arr DocumentRecord _, deleted:BitSet, indexes:Arr DocumentIndex _, events:DocumentHistory, floor:i64,read:DocumentReadCache,record_bytes:i64,absent:Json }
 fn document_state_complete(borrow state:DocumentState) -> bool = state.absent.count==0
 fn document_state_absent(borrow state:DocumentState,borrow collection:Arr u8 _) -> bool = state.absent.count>0 && json_get_atom(state.absent,collection).present
 fn document_record_bytes(borrow record:DocumentRecord) -> i64 = len(record.collection)+len(record.key)+len(record.document.raw)+128
@@ -172,7 +168,7 @@ sealed type DocumentSnapshot = { origin:Arr u8 _, state:DocumentState }
 type DocumentTxStart = {state:DocumentState,gone:BitSet}
 sealed type DocumentTx = { origin:Arr u8 _, base:i64, catalog:Json, records:Arr DocumentRecord _, status:i64,needs_refresh:bool,full_refresh:bool,pending:Vec<DocChange>,positions:DocumentPositions,positions_valid:bool,prefix_preserved:bool,dirty:BitSet,base_count:i64,read:DocumentReadCache,start:Arr DocumentTxStart _ }
 fn document_empty() -> DocumentState
-  = DocumentState { revision=0,catalog=doc_object(),records=arr(i in 0..0) document_record_packed("","",doc_value_null()),deleted=bitset_empty(),indexes=arr(i in 0..0) json_value_null(),index_bytes=0,index_owners=document_index_refs_empty(),events=document_history_empty(),floor=0,lookup=bytesmap_empty(654721,943321),read=document_read_cache(arr(i in 0..0) document_record_packed("","",doc_value_null())),record_bytes=0,absent=doc_object() }
+  = DocumentState { revision=0,catalog=doc_object(),records=arr(i in 0..0) document_record_packed("","",doc_value_null()),deleted=bitset_empty(),indexes=document_indexes_none(),events=document_history_empty(),floor=0,read=document_read_cache(arr(i in 0..0) document_record_packed("","",doc_value_null())),record_bytes=0,absent=doc_object() }
 fn document_read_cache(borrow records:Arr DocumentRecord n) -> DocumentReadCache
   = document_read_cache_positions(records,document_primary_positions(records))
 fn document_collection_run(borrow records:Arr DocumentRecord n,at:i64) -> i64
@@ -291,19 +287,54 @@ fn document_cached_json(borrow value:DocValue,borrow cached:Arr DocumentCachedVa
 fn document_same_layout(borrow before:Arr DocumentRecord n,borrow after:Arr DocumentRecord m) -> bool
   = n==m && loop(i=0,equal=true) while equal && i<n next(i+1,check i>=0 && i<n && i<m in
       str_equal(before[i].collection,after[i].collection) && str_equal(before[i].key,after[i].key)) yield equal
+; The rows of each collection are in ascending order. Rows that a delete only
+; marks leave their range at once and stand behind it, so a range holds live
+; rows alone and slots still names every row once.
+type DocumentSlotCut = {slots:Arr i64 _,kept:i64,gone:Vec<i64>}
+private fn document_slot_below(borrow slots:Arr i64 n,at:i64,row:i64) -> bool = at>=0 && at<n && (check at>=0 && at<n in slots[at]<row)
+private fn document_slots_first(borrow slots:Arr i64 n,start:i64,count:i64,row:i64) -> i64
+  = let found=loop(low=start,high=start+count) while low<high next(if document_slot_below(slots,low+(high-low)/2,row) then low+(high-low)/2+1 else low,if document_slot_below(slots,low+(high-low)/2,row) then high else low+(high-low)/2) yield low in
+    if found>=start && found<start+count && found<n && (check found>=0 && found<n in slots[found]==row) then found else start
+private fn document_slots_cut(move slots:Arr i64 _,start:i64,count:i64,first:i64,borrow deleted:BitSet) -> DocumentSlotCut
+  = let from=document_slots_first(slots,start,count,first) in let finish=start+count in
+    let cut=loop(i=from,state=DocumentSlotCut {slots=slots,kept=from,gone=vec_empty::<i64>()}) while i>=0 && i<finish && i<len(state.slots) next(i+1,
+      check i>=0 && i<len(state.slots) in let row=state.slots[i] in document_slots_keep(state,row,bitset_has(deleted,row))) yield state in
+    document_slots_behind(cut)
+private fn document_slots_keep(move cut:DocumentSlotCut,row:i64,deleted:bool) -> DocumentSlotCut
+  = if deleted then cut with {gone=vec_push(cut.gone,row)} else let at=cut.kept in
+    if at<0 || at>=len(cut.slots) then cut else check at>=0 && at<len(cut.slots) in cut with {slots=set(cut.slots,at,row),kept=at+1}
+private fn document_slots_behind(move cut:DocumentSlotCut) -> DocumentSlotCut
+  = let gone=cut.gone in let kept=cut.kept in cut with {slots=document_slots_fill(cut.slots,kept,gone)}
+private fn document_slots_fill(move slots:Arr i64 _,start:i64,borrow rows:Vec<i64>) -> Arr i64 _
+  = loop(i=0,out=slots) while i<vec_len(rows) next(i+1,let at=start+i in if at<0 || at>=len(out) then out else
+      match vec_get(rows,i) {None=>out,Some(row)=>check at>=0 && at<len(out) in set(out,at,row)}) yield out
+; first is the collection's lowest deleted row.
+private fn document_read_cut(move read:DocumentReadCache,borrow collection:Arr u8 _,first:i64,borrow deleted:BitSet) -> DocumentReadCache
+  = match hashmap_get(read.collections,collection) {None=>read,Some(range)=>
+      let start=range.start in let count=range.count in let names=read.names in let filter=read.primary_filter in
+      let ranges=read.collections in let positions=read.positions in
+      let cut=document_slots_cut(read.slots,start,count,first,deleted) in
+      DocumentReadCache {positions=positions,primary_filter=filter,names=names,slots=cut.slots,
+        collections=hashmap_put(ranges,collection,DocumentCollectionRange {start=start,count=cut.kept-start,cached=arr(i in 0..0) document_cached_empty()})}}
+; The collections of the deleted rows, each with its lowest one.
+type DocumentCutNames = {names:Vec<Arr u8 _>,first:Vec<i64>}
+private fn document_cut_names(borrow records:Arr DocumentRecord n,borrow deleted:BitSet) -> DocumentCutNames
+  = loop(position=bitset_next(deleted,0),known=bytesmap_empty(48271,69621),out=DocumentCutNames {names=vec_empty::<Arr u8 _>(),first=vec_empty::<i64>()}) while option_is_some::<i64>(position)
+      next(match position {None=>None::<i64>(),Some(at)=>bitset_next(deleted,at+1)},
+        match position {None=>known,Some(at)=>if at<0 || at>=n then known else check at>=0 && at<n in
+          if bytesmap_get(known,records[at].collection).present then known else bytesmap_put(known,records[at].collection,"")},
+        match position {None=>out,Some(at)=>if at<0 || at>=n then out else check at>=0 && at<n in
+          if bytesmap_get(known,records[at].collection).present then out else
+            DocumentCutNames {names=vec_push(out.names,records[at].collection),first=vec_push(out.first,at)}}) yield out
+fn document_read_delete(move read:DocumentReadCache,borrow records:Arr DocumentRecord _,borrow deleted:BitSet) -> DocumentReadCache
+  = let cuts=document_cut_names(records,deleted) in
+    loop(i=0,out=read) while i<vec_len(cuts.names) next(i+1,match vec_get(cuts.names,i) {None=>out,Some(name)=>
+      match vec_get(cuts.first,i) {None=>out,Some(first)=>document_read_cut(out,name,first,deleted)}}) yield out
 type DocumentLiveRange = {range:DocumentCollectionRange,slots:Arr i64 _}
 fn document_live_range(borrow state:DocumentState,borrow collection:Arr u8 _) -> DocumentLiveRange
   = let range=match hashmap_get(state.read.collections,collection) {
       None=>DocumentCollectionRange {start=0,count=0,cached=arr(i in 0..0) document_cached_empty()},Some(value)=>value} in
-    let slots=state.read.slots in
-    if bitset_len(state.deleted)==0 || range.count==0 then DocumentLiveRange {range=range,slots=slots} else
-    let live=loop(i=0,out=vec_with_capacity::<i64>(range.count)) while i<range.count next(i+1,
-      let at=range.start+i in check at>=0 && at<len(slots) in
-      if bitset_has(state.deleted,slots[at]) then out else vec_push(out,slots[at])) yield out in
-    let count=vec_len(live) in check count>=0 in
-    if count==range.count then DocumentLiveRange {range=range,slots=slots} else
-    DocumentLiveRange {range=DocumentCollectionRange {start=0,count=count,cached=arr(i in 0..0) document_cached_empty()},
-      slots=arr(i in 0..count) match vec_get(live,i) {None=> -1,Some(at)=>at}}
+    DocumentLiveRange {range=range,slots=state.read.slots}
 fn document_snapshot_rows(borrow snapshot:DocumentSnapshot,collection:Arr u8 _) -> Arr Json _
   = let live=document_live_range(snapshot.state,collection) in let range=live.range in
     let count=range.count in check count>=0 in arr(i in 0..count)
@@ -311,94 +342,6 @@ fn document_snapshot_rows(borrow snapshot:DocumentSnapshot,collection:Arr u8 _) 
       check at>=0 && at<len(snapshot.state.records) in document_cached_json(snapshot.state.records[at].document,range.cached,i)
 fn document_primary_key(borrow collection:Arr u8 _,borrow key:Arr u8 _) -> Arr u8 _ = let c=len(collection) in let k=len(key) in check c<=4294967295 && c+k+4>=0 in
     byte_copy(byte_copy(byte_write_le(arr(i in 0..4+c+k) u8(0),0,c,4),4,collection),4+c,key)
-fn document_scalar_key(value:Json) -> Arr u8 _
-  = if value.kind!=3 then json_compact(doc_plain(value).raw) else let integer=json_int(value) in
-    if integer.ok then int_text(integer.value) else let number=json_float(value).value in
-    if number>= -9223372036854775808.0 && number<9223372036854775808.0 then
-      let rounded=i64(number) in if number==f64(rounded) then int_text(rounded) else json_value_float(number).value.raw
-    else json_value_float(number).value.raw
-fn document_bucket_key(borrow collection:Arr u8 _,borrow index:Arr u8 _,value:Json) -> Arr u8 _
-  = concat("i",json_quote(collection),json_quote(index),document_scalar_key(value))
-; The keys of one bucket are one JSON array. Entries are counted first, so each
-; key is copied once however many rows share a value.
-type DocumentBuckets = {ids:HashMap<Arr u8 _,i64>,keys:Vec<Arr u8 _>,sizes:Vec<i64>,places:Vec<i64>}
-; The bucket an index entry is in; "" when its index is not in the catalog.
-private fn document_entry_bucket(entry:Json,catalog:Json) -> Arr u8 _
-  = let collection=doc_text(doc_field(entry,"collection")) in let name=doc_text(doc_field(entry,"index")) in
-    let definition=doc_field(doc_field(doc_field(catalog,collection),"indexes"),name) in let fields=json_object_keys(doc_field(definition,"fields")) in
-    if len(fields)==0 then "" else check len(fields)>0 in
-    document_bucket_key(collection,name,doc_field(doc_field(entry,"tuple"),fields[0]))
-private fn document_bucket_count(move out:DocumentBuckets,entry:Json,catalog:Json) -> DocumentBuckets
-  = let key=document_entry_bucket(entry,catalog) in
-    if len(key)==0 then out with {places=vec_push(out.places, -1)} else
-    let size=len(doc_field(entry,"key").raw)+1 in
-    match hashmap_get(out.ids,key) {
-      Some(id)=>let total=match vec_get(out.sizes,id) {Some(v)=>v,None=>0} in out with {sizes=vec_set(out.sizes,id,total+size),places=vec_push(out.places,id)},
-      None=>let id=vec_len(out.keys) in DocumentBuckets {ids=hashmap_put(out.ids,key,id),keys=vec_push(out.keys,key),sizes=vec_push(out.sizes,size),places=vec_push(out.places,id)}}
-fn document_lookup_build(borrow records:Arr DocumentRecord _,borrow indexes:Arr Json _,catalog:Json) -> BytesMap
-  = let counted=loop(i=0,out=DocumentBuckets {ids=hashmap_empty::<Arr u8 _,i64>(654721,943321),keys=vec_empty::<Arr u8 _>(),sizes=vec_empty::<i64>(),places=vec_empty::<i64>()})
-      while i<len(indexes) next(i+1,check i>=0 && i<len(indexes) in document_bucket_count(out,indexes[i],catalog)) yield out in
-    let n=vec_len(counted.keys) in check n>=0 in
-    let sizes=arr(i in 0..n) match vec_get(counted.sizes,i) {Some(v)=>v,None=>0} in
-    let starts=loop(i=0,at=0,out=arr(j in 0..n) 0) while i<n next(i+1,check i>=0 && i<n in at+sizes[i]+1,check i>=0 && i<n in set(out,i,at)) yield out in
-    let total=n+sum(i in 0..n) sizes[i] in check total>=0 in
-    let opened=loop(i=0,out=arr(j in 0..total) u8(44)) while i<n next(i+1,check i>=0 && i<n in byte_write_le(out,starts[i],91,1)) yield out in
-    let filled=loop(i=0,at=starts,out=opened) while i<len(indexes) next(i+1,
-      let id=match vec_get(counted.places,i) {Some(v)=>v,None=> -1} in if id<0 || id>=len(at) then at else
-        check i>=0 && i<len(indexes) && id>=0 && id<len(at) in set(at,id,at[id]+len(doc_field(indexes[i],"key").raw)+1),
-      let id=match vec_get(counted.places,i) {Some(v)=>v,None=> -1} in if id<0 || id>=len(at) then out else
-        check i>=0 && i<len(indexes) && id>=0 && id<len(at) in byte_copy(out,at[id]+1,doc_field(indexes[i],"key").raw)) yield out in
-    let built=loop(i=0,out=bytesmap_empty(654721,943321)) while i<n next(i+1,check i>=0 && i<n in
-      match vec_get(counted.keys,i) {None=>out,Some(key)=>bytesmap_put(out,key,concat(byte_slice(filled,starts[i],starts[i]+sizes[i]),"]"))}) yield out in
-    document_lookup_plans(built,catalog)
-; For one equality on `field`, the index a find picks: the first in catalog order led by
-; that field, skipping sparse indexes with more fields. Kept beside the buckets so a
-; lookup does not walk the catalog.
-fn document_plan_key(borrow collection:Arr u8 _,borrow field:Arr u8 _) -> Arr u8 _ = concat("p",json_quote(collection),json_quote(field))
-fn document_lookup_plans(move map:BytesMap,catalog:Json) -> BytesMap
-  = let collections=json_object_keys(catalog) in
-    loop(i=0,out=map) while i<len(collections) next(i+1,check i>=0 && i<len(collections) in
-      let indexes=doc_field(doc_field(catalog,collections[i]),"indexes") in let names=json_object_keys(indexes) in
-      loop(j=0,inner=out) while j<len(names) next(j+1,check j>=0 && j<len(names) in
-        let definition=doc_field(indexes,names[j]) in let fields=json_object_keys(doc_field(definition,"fields")) in
-        if len(fields)==0 || json_bool(doc_field(definition,"sparse")).value && len(fields)!=1 then inner else check len(fields)>0 in
-        let key=document_plan_key(collections[i],fields[0]) in
-        if bytesmap_get(inner,key).present then inner else bytesmap_put(inner,key,names[j])) yield inner) yield out
-
-; A bucket's text is ["key",...] in row order. Changing one key copies that
-; bucket alone.
-private fn document_bucket_remove(move map:BytesMap,borrow bucket:Arr u8 _,borrow key:Arr u8 _) -> BytesMap
-  = let found=bytesmap_get(map,bucket) in let raw=found.value in let last=len(raw)-1 in
-    if !found.present || last<1 then map else
-    let at=loop(at=1) while at<last && !(bytes_match_at(raw,at,key) && json_skip_string(raw,at)==at+len(key)) next(json_skip_string(raw,at)+1) yield at in
-    if at>=last then map else let end=at+len(key) in
-    if at==1 && end>=last then bytesmap_delete(map,bucket) else
-    bytesmap_put(map,bucket,if at==1 then concat("[",byte_slice(raw,end+1,len(raw))) else concat(byte_slice(raw,0,at-1),byte_slice(raw,end,len(raw))))
-; Rows from base on are new and come in row order, so they go last.
-private fn document_bucket_insert(move map:BytesMap,borrow bucket:Arr u8 _,borrow key:Arr u8 _,row:i64,base:i64,
-    borrow collection:Arr u8 _,borrow records:Arr DocumentRecord _,borrow positions:DocumentPositions) -> BytesMap
-  = let found=bytesmap_get(map,bucket) in let raw=found.value in let last=len(raw)-1 in
-    if !found.present || last<1 then bytesmap_put(map,bucket,concat("[",key,"]")) else
-    let at=if row>=base then last+1 else loop(at=1,after=false) while !after && at<last next(
-        if document_bucket_row(raw,at,collection,records,positions)>row then at else json_skip_string(raw,at)+1,
-        document_bucket_row(raw,at,collection,records,positions)>row) yield (if after then at else last+1) in
-    bytesmap_put(map,bucket,if at>last then concat(byte_slice(raw,0,last),",",key,"]") else concat(byte_slice(raw,0,at),key,",",byte_slice(raw,at,len(raw))))
-private fn document_bucket_row(borrow raw:Arr u8 _,at:i64,borrow collection:Arr u8 _,borrow records:Arr DocumentRecord _,borrow positions:DocumentPositions) -> i64
-  = match document_positions_get(positions,records,collection,json_text(json_parse(byte_slice(raw,at,json_skip_string(raw,at))).value).value) {Some(row)=>row,None=> -1}
-
-fn document_index_owners(borrow indexes:Arr Json _,borrow records:Arr DocumentRecord _,borrow positions:DocumentPositions) -> Arr i64 _
-  = arr(i in 0..len(indexes)) check i>=0 && i<len(indexes) in
-    let entry=indexes[i] in
-    let collection=json_view_text(json_get_view(entry,"collection")).value in
-    let key=json_view_text(json_get_view(entry,"key")).value in
-    match document_positions_get(positions,records,collection,key) {Some(at)=>at,None=> -1}
-
-fn document_indexes_bytes(borrow rows:Arr Json n) -> i64
-  = sum(i in 0..n) check i>=0 && i<n in len(rows[i].raw)+128
-fn document_index_owners_complete(borrow state:DocumentState) -> bool
-  = len(state.index_owners)==len(state.indexes) &&
-    (loop(i=0,ok=true) while ok && i<len(state.index_owners) next(i+1,
-      check i>=0 && i<len(state.index_owners) in state.index_owners[i]>=0 && state.index_owners[i]<len(state.records)) yield ok)
 fn document_live_count(borrow state:DocumentState) -> i64 = len(state.records)-bitset_len(state.deleted)
 fn document_live_position(borrow state:DocumentState,borrow collection:Arr u8 _,borrow key:Arr u8 _) -> Option<i64>
   = match document_positions_get(state.read.positions,state.records,collection,key) {
@@ -420,16 +363,6 @@ fn document_live_records(borrow state:DocumentState) -> Arr DocumentRecord _
   = if bitset_len(state.deleted)==0 then state.records else document_records_without(state.records,state.deleted)
 
 
-fn document_state_index_refs(borrow state:DocumentState) -> DocumentState
-  = if len(state.index_owners)>0 || len(state.indexes)==0 then state else
-    state with {index_owners=document_index_owners(state.indexes,state.records,state.read.positions)}
-
-fn document_delete_positions(borrow state:DocumentState,borrow events:Arr DocumentEvent _) -> BitSet
-  = loop(i=0,deleted=bitset_empty()) while i<len(events) next(i+1,
-    check i>=0 && i<len(events) in let event=events[i] in
-    match document_live_position(state,event.collection,event.key) {
-      Some(at)=>bitset_insert(deleted,at),None=>deleted}) yield deleted
-
 fn document_deleted_add(move deleted:BitSet,borrow added:BitSet) -> BitSet
   = loop(position=bitset_next(added,0),out=deleted) while option_is_some::<i64>(position)
       next(match position {None=>None::<i64>(),Some(at)=>bitset_next(added,at+1)},
@@ -439,35 +372,17 @@ fn document_deleted_add(move deleted:BitSet,borrow added:BitSet) -> BitSet
 ; checkpoint. Reads, replay and subsequent delete commits share old arrays.
 fn document_state_dense(borrow state:DocumentState) -> DocumentState
   = if bitset_len(state.deleted)==0 then state else
-    let state=document_state_index_refs(state) in let n=len(state.records) in
+    let n=len(state.records) in
     let records=document_live_records(state) in
-    let positions=document_positions_after_delete(state.read.positions,records,state.deleted) in
     let remap=document_delete_remap(n,state.deleted) in
-    let read=document_read_cache_without(state.read,records,positions,state.deleted,remap) in
-    let removed=document_index_removed(state) in let count=len(state.indexes)-vec_len(removed) in check count>=0 in
-    let kept=loop(i=0,k=0,out=arr(j in 0..count) 0) while i<len(state.indexes) next(i+1,
-      (match vec_get(removed,k) {Some(at)=>if at==i then k+1 else k,None=>k}),
-      (match vec_get(removed,k) {Some(at)=>if at==i then out else check i-k>=0 && i-k<len(out) in set(out,i-k,i),
-        None=>check i-k>=0 && i-k<len(out) in set(out,i-k,i)})) yield out in
-    let indexes=arr(i in 0..count) let at=kept[i] in check at>=0 && at<len(state.indexes) in state.indexes[at] in
-    let owners=arr(i in 0..count) let at=kept[i] in check at>=0 && at<len(state.index_owners) in
-      let row=state.index_owners[at] in if row<0 || row>=n then -1 else check row>=0 && row<len(remap) in remap[row] in
-    let gone=vec_len(removed) in check gone>=0 in let dropped=arr(i in 0..gone) match vec_get(removed,i) {None=>json_value_null(),
-      Some(at)=>check at>=0 && at<len(state.indexes) in state.indexes[at]} in
-    state with {records=records,read=read,indexes=indexes,index_bytes=state.index_bytes-document_indexes_bytes(dropped),
-      index_owners=owners,lookup=document_lookup_without(state,dropped,records,indexes),
-      record_bytes=document_records_bytes(records),deleted=bitset_empty()}
-; Places of the index entries whose document is deleted, in order.
-private fn document_index_removed(borrow state:DocumentState) -> Vec<i64>
-  = loop(i=0,out=vec_empty::<i64>()) while i<len(state.index_owners) next(i+1,
-      check i>=0 && i<len(state.index_owners) in if bitset_has(state.deleted,state.index_owners[i]) then vec_push(out,i) else out) yield out
-private fn document_lookup_without(borrow state:DocumentState,borrow dropped:Arr Json n,borrow records:Arr DocumentRecord _,borrow indexes:Arr Json _) -> BytesMap
-  = let limit=state.index_bytes/2 in
-    let keys=arr(i in 0..n) if n>4096 then "" else document_entry_bucket(dropped[i],state.catalog) in
-    let cost=if n>4096 then limit+1 else loop(i=0,acc=0) while i<n && acc<=limit next(i+1,check i>=0 && i<n in acc+len(bytesmap_get(state.lookup,keys[i]).value)) yield acc in
-    if cost>limit then document_lookup_build(records,indexes,state.catalog) else
-    loop(i=0,out=state.lookup) while i<n next(i+1,check i>=0 && i<n in document_bucket_remove(out,keys[i],doc_field(dropped[i],"key").raw)) yield out
-
+    let positions=document_positions_after_delete(state.read.positions,records,state.deleted,remap) in
+    state with {records=records,read=document_read_cache_without(state.read,records,positions,state.deleted,remap),
+      indexes=document_indexes_moved(state.indexes,remap),record_bytes=document_records_bytes(records),deleted=bitset_empty()}
+; The state without some rows. A state's marked rows are never in its indexes,
+; so these leave them first.
+fn document_state_without(borrow state:DocumentState,borrow deleted:BitSet) -> DocumentState
+  = if bitset_len(deleted)==0 then state else
+    document_state_dense(state with {deleted=deleted,indexes=document_indexes_cut(state.indexes,state.records,deleted)})
 fn document_snapshot(origin:Arr u8 _,move state:DocumentState) -> DocumentSnapshot = DocumentSnapshot { origin=origin,state=state }
 fn document_begin(snapshot:DocumentSnapshot) -> DocumentTx
   = document_begin_state(snapshot.origin,document_state_dense(snapshot.state))
@@ -478,7 +393,7 @@ fn document_begin_state(origin:Arr u8 _,borrow state:DocumentState) -> DocumentT
 ; state, and gone marks the rows in the snapshot. It is an array, so that a
 ; transaction stays small to copy.
 fn document_begin_without(borrow snapshot:DocumentSnapshot,borrow deleted:BitSet,options:DocumentOptions) -> DocumentTx
-  = let previous=document_state_dense(snapshot.state) in let start=document_state_dense(previous with {deleted=deleted}) in
+  = let previous=document_state_dense(snapshot.state) in let start=document_state_without(previous,deleted) in
     let pending=loop(position=bitset_next(deleted,0),out=vec_empty::<DocChange>()) while option_is_some::<i64>(position)
       next(match position {None=>None::<i64>(),Some(at)=>bitset_next(deleted,at+1)},
         match position {None=>out,Some(at)=>if at<0 || at>=len(previous.records) then out else check at>=0 && at<len(previous.records) in let row=previous.records[at] in
@@ -723,7 +638,8 @@ fn document_write_source(move tx:DocumentTx,collection:Arr u8 _,key:Arr u8 _,val
       let pending=if document_has_dependents(tx.catalog,collection) then vec_push(tx.pending,DocChange {collection=collection,key=key,before=prior,after=doc_value_null()}) else tx.pending in
       if at<0 then tx with {pending=pending,needs_refresh=true,prefix_preserved=false} else
       let records=document_records_set(tx.records,at,collection,key,json_value_null(),true) in
-      let positions=if tx.positions_valid then document_positions_after_delete(tx.positions,records,bitset_insert(bitset_empty(),at)) else tx.positions in
+      let gone=bitset_insert(bitset_empty(),at) in
+      let positions=if tx.positions_valid then document_positions_after_delete(tx.positions,records,gone,document_delete_remap(len(tx.records),gone)) else tx.positions in
       tx with {pending=pending,needs_refresh=true,prefix_preserved=false,records=records,positions=positions} else
     let checked=doc_validate(value,0) in if len(value.raw)>16777216 then document_tx_error(tx,27) else if value.kind!=6 || checked!=0 then document_tx_error(tx,if checked!=0 then checked else 22) else
     let computed=doc_computed(value,doc_field(metadata,"fields")) in
@@ -874,11 +790,10 @@ fn document_delete_remap(n:i64,borrow deleted:BitSet) -> Arr i64 _
     loop(i=0,next_at=0,out=arr(j in 0..n) -1) while i<n next(i+1,
       next_at+(if bitset_has(deleted,i) then 0 else 1),
       check i>=0 && i<n in if bitset_has(deleted,i) then out else set(out,i,next_at)) yield out
-fn document_positions_after_delete(borrow prior:DocumentPositions,borrow records:Arr DocumentRecord _,borrow deleted:BitSet) -> DocumentPositions
+fn document_positions_after_delete(borrow prior:DocumentPositions,borrow records:Arr DocumentRecord _,borrow deleted:BitSet,borrow remap:Arr i64 _) -> DocumentPositions
   = let n=len(prior.slots) in let dead=prior.tombstones+bitset_len(deleted) in
     if len(records)==0 then document_positions_empty(0) else
     if dead*4>=n then document_primary_positions(records) else
-    let remap=document_delete_remap(prior.count,deleted) in
     let slots=arr(i in 0..n) check i>=0 && i<n in let old=prior.slots[i] in
       if old<=0 then old else check old-1>=0 && old-1<len(remap) in
       let at=remap[old-1] in if at<0 then -1 else at+1 in
@@ -905,7 +820,7 @@ fn document_bulk_delete_attempt(borrow tx:DocumentTx,borrow schemas:Arr Document
     if !scanned.valid || str_byte(raw,scanned.at)!=93 then fallback else
     if bitset_len(scanned.deleted)==0 then DocumentBulkAttempt {applicable=true,tx=tx} else
     let records=document_records_without(tx.records,scanned.deleted) in
-    let positions=document_positions_after_delete(tx.positions,records,scanned.deleted) in
+    let positions=document_positions_after_delete(tx.positions,records,scanned.deleted,document_delete_remap(len(tx.records),scanned.deleted)) in
     DocumentBulkAttempt {applicable=true,tx=tx with {records=records,positions=positions,prefix_preserved=false}}
 
 type DocumentReplacement = {position:i64,value:DocValue,tracked:bool}
@@ -983,122 +898,25 @@ fn document_drop_index(move tx:DocumentTx,collection:Arr u8 _,name:Arr u8 _) -> 
   = let metadata=doc_field(tx.catalog,collection) in let indexes=doc_field(metadata,"indexes") in
     if tx.status!=0 then tx else if !json_get_atom(indexes,name).present then document_tx_error(tx,404) else
       tx with { catalog=doc_set(tx.catalog,collection,doc_set(metadata,"indexes",doc_remove(indexes,name))) }
-fn document_index_tuple(value:Json,fields:Json) -> DocResult
-  = let names=json_object_keys(fields) in
-    loop(i=0,out=doc_ok(doc_object())) while out.status==0 && i<len(names) next(i+1,check i>=0 && i<len(names) in
-      let part=doc_path(value,names[i]) in
-      if part.kind>=5 then doc_error(22) else doc_ok(doc_set(out.value,names[i],if part.kind==0 then json_value_null() else part))) yield out
-; Encode equal scalars identically, with unambiguous component boundaries.
-; Keep exact int64 values, and merge an integral float only if it equals
-; that integer. Quoting decoded strings normalizes JSON escape spellings.
-fn document_index_component(value:Json) -> Arr u8 _
-  = if value.kind<=1 then "n"
-    else if value.kind==2 then (if json_bool(value).value then "t" else "f")
-    else if value.kind==4 then json_quote(doc_text(value))
-    else
-      let integer=json_int(value) in
-      if integer.ok then byte_write_le("i........",1,integer.value,8) else
-      let number=json_float(value).value in
-      let in_range=number>= -9223372036854775808.0 && number<9223372036854775808.0 in
-      let rounded=if in_range then i64(number) else 0 in
-      if in_range && number==f64(rounded) then byte_write_le("i........",1,rounded,8)
-      else byte_write_le("d........",1,float_bits(number),8)
-fn document_index_variants(value:Json,fields:Json,borrow names:Arr Arr u8 _ _) -> DocRows
-  = if len(names)!=1 then let tuple=document_index_tuple(value,fields) in
-      if tuple.status!=0 then doc_rows_error(tuple.status) else doc_rows(arr(i in 0..1) tuple.value)
-    else check len(names)==1 in let name=names[0] in let part=doc_path(value,name) in
-      if part.kind==0 then doc_rows(arr(i in 0..0) json_value_null()) else
-      if part.kind!=5 then let tuple=document_index_tuple(value,fields) in
-        if tuple.status!=0 then doc_rows_error(tuple.status) else doc_rows(arr(i in 0..1) tuple.value)
-      else let values=json_array_values(part) in
-        doc_rows(loop(i=0,out=vec_empty::<Json>()) while i<len(values) next(i+1,check i>=0 && i<len(values) in
-          let exists=loop(j=0,found=false) while !found && j<i next(j+1,check j>=0 && j<len(values) in doc_equal(values[j],values[i])) yield found in
-          if exists || values[i].kind>=5 then out else vec_push(out,doc_set(doc_object(),name,values[i]))) yield doc_vec(out))
-type DocumentIndexRows = { status:i64, rows:Vec<Json> }
-type DocumentIndexOwner = { identity:Arr u8 _, key:Arr u8 _, check_unique:bool }
-
-fn document_index_record(borrow record:DocumentRecord,collection:Arr u8 _,name:Arr u8 _,fields:Json,
-    borrow names:Arr Arr u8 _ _,sparse:bool) -> DocRows
-  = if !str_equal(record.collection,collection) then doc_rows(arr(i in 0..0) json_value_null()) else
-    let value=doc_value_json(record.document) in
-    let missing=sparse && (loop(i=0,found=false) while !found && i<len(names)
-      next(i+1,check i>=0 && i<len(names) in doc_path(value,names[i]).kind==0) yield found) in
-    if missing then doc_rows(arr(i in 0..0) json_value_null()) else
-    let variants=document_index_variants(value,fields,names) in
-    if variants.status!=0 then variants else
-    let base=doc_set(doc_set(doc_set(doc_object(),"collection",doc_string(collection)),"index",doc_string(name)),"key",doc_string(record.key)) in
-    doc_rows(arr(i in 0..len(variants.rows)) check i>=0 && i<len(variants.rows) in doc_set(base,"tuple",variants.rows[i]))
-
-fn document_index_owner(entry:Json,borrow names:Arr Arr u8 _ _,nulls_distinct:bool) -> DocumentIndexOwner
-  = let tuple=doc_field(entry,"tuple") in
-    let nullable=nulls_distinct && (loop(i=0,found=false) while !found && i<len(names)
-      next(i+1,check i>=0 && i<len(names) in doc_field(tuple,names[i]).kind<=1) yield found) in
-    let identity=if nullable then "" else loop(i=0,key="") while i<len(names)
-      next(i+1,check i>=0 && i<len(names) in concat(key,document_index_component(doc_field(tuple,names[i])))) yield key in
-    DocumentIndexOwner {identity=identity,key=doc_text(doc_field(entry,"key")),check_unique= !nullable}
-
-fn document_index_has_duplicate(borrow rows:Vec<Json>,start:i64,borrow names:Arr Arr u8 _ _,nulls_distinct:bool) -> bool
-  = let end=vec_len(rows) in check start>=0 && start<=end in
-    let owners=arr(i in 0..end-start) match vec_get(rows,start+i) {
-      Some(entry)=>document_index_owner(entry,names,nulls_distinct),
-      None=>DocumentIndexOwner {identity="",key="",check_unique=false}
-    } in
-    loop(i=0,duplicate=false,seen=hashmap_empty::<Arr u8 _,Arr u8 _>(11271,171931)) while !duplicate && i<len(owners)
-      next(i+1,check i>=0 && i<len(owners) in let owner=owners[i] in
-        owner.check_unique && (match hashmap_get(seen,owner.identity) {None=>false,Some(key)=> !str_equal(key,owner.key)}),
-        check i>=0 && i<len(owners) in let owner=owners[i] in
-        if owner.check_unique then hashmap_put(seen,owner.identity,owner.key) else seen) yield duplicate
-
-; Pass the owned vector directly through the append loop. Carrying it in a
-; record at each append prevents the generated code from reusing its storage.
-fn document_index_append(move rows:Vec<Json>,borrow batch:Arr Json _) -> Vec<Json>
-  = loop(i=0,out=rows) while i<len(batch) next(i+1,check i>=0 && i<len(batch) in vec_push(out,batch[i])) yield out
-
-fn document_build_index(move prior:DocumentIndexRows,borrow records:Arr DocumentRecord _,collection:Arr u8 _,name:Arr u8 _,definition:Json) -> DocumentIndexRows
-  = let fields=doc_field(definition,"fields") in let names=json_object_keys(fields) in
-    let sparse=json_bool(doc_field(definition,"sparse")).value in
-    let batches=arr(i in 0..len(records)) check i>=0 && i<len(records) in
-      document_index_record(records[i],collection,name,fields,names,sparse) in
-    let prefix=loop(i=0) while i<len(batches) && (check i>=0 && i<len(batches) in batches[i].status==0)
-      next(i+1) yield i in
-    let status=if prefix==len(batches) then 0 else check prefix>=0 && prefix<len(batches) in batches[prefix].status in
-    let start=vec_len(prior.rows) in
-    let rows=loop(i=0,out=prior.rows) while i<prefix
-      next(i+1,check i>=0 && i<len(batches) in document_index_append(out,batches[i].rows)) yield out in
-    let duplicate=json_bool(doc_field(definition,"unique")).value &&
-      document_index_has_duplicate(rows,start,names,json_bool(doc_field(definition,"nullsDistinct")).value) in
-    DocumentIndexRows {status=if duplicate then 17 else status,rows=rows}
-
-fn document_index_entries(tx:DocumentTx) -> DocRows = document_index_rows(tx.records,tx.catalog)
-fn document_index_rows(borrow records:Arr DocumentRecord _,catalog:Json) -> DocRows
-  = let names=json_object_keys(catalog) in
-    let built=loop(c=0,out=DocumentIndexRows {status=0,rows=vec_empty::<Json>()}) while out.status==0 && c<len(names)
-      next(c+1,check c>=0 && c<len(names) in let collection=names[c] in
-        let indexes=doc_field(doc_field(catalog,collection),"indexes") in let ids=json_object_keys(indexes) in
-        loop(x=0,entries=out) while entries.status==0 && x<len(ids)
-          next(x+1,check x>=0 && x<len(ids) in let name=ids[x] in
-            document_build_index(entries,records,collection,name,doc_field(indexes,name))) yield entries) yield out in
-    if built.status!=0 then doc_rows_error(built.status) else doc_rows(doc_vec(built.rows))
-
-; What a state derives from its rows: the read cache, index entries, their rows
-; and the lookup. After a commit that keeps every earlier row in place, only the
-; entries of its changed (dirty) and added rows are read again. Entries stay in
-; the order a full build gives: by index in catalog order, then by row.
-type DocumentDerived = {status:i64,read:DocumentReadCache,indexes:Arr Json _,index_bytes:i64,owners:Arr i64 _,lookup:BytesMap}
-type DocumentIndexGroup = {collection:Arr u8 _,name:Arr u8 _,prefix:Arr u8 _,fields:Json,names:Arr Arr u8 _ _,sparse:bool,unique:bool,nulls_distinct:bool}
-; removed is -1 when the row's entries stay as they are and -2 when they cannot be built.
-type DocumentIndexEdit = {at:i64,removed:i64,row:i64,group:i64,rows:Arr Json _}
-type DocumentIndexEdits = {ok:bool,start:i64,edits:Vec<DocumentIndexEdit>}
-private fn document_index_groups(catalog:Json) -> Vec<DocumentIndexGroup>
-  = let collections=json_object_keys(catalog) in
-    loop(c=0,out=vec_empty::<DocumentIndexGroup>()) while c<len(collections) next(c+1,check c>=0 && c<len(collections) in
-      let collection=collections[c] in let indexes=doc_field(doc_field(catalog,collection),"indexes") in let ids=json_object_keys(indexes) in
-      loop(x=0,groups=out) while x<len(ids) next(x+1,check x>=0 && x<len(ids) in
-        let definition=doc_field(indexes,ids[x]) in let fields=doc_field(definition,"fields") in
-        let head=doc_set(doc_set(doc_object(),"collection",doc_string(collection)),"index",doc_string(ids[x])).raw in
-        vec_push(groups,DocumentIndexGroup {collection=collection,name=ids[x],prefix=concat(byte_slice(head,0,len(head)-1),","),fields=fields,names=json_object_keys(fields),
-          sparse=json_bool(doc_field(definition,"sparse")).value,unique=json_bool(doc_field(definition,"unique")).value,nulls_distinct=json_bool(doc_field(definition,"nullsDistinct")).value})) yield groups) yield out
 fn document_index_defined(catalog:Json) -> bool = vec_len(document_index_groups(catalog))>0
+; What files hold of the indexes; state has no deleted rows.
+fn document_state_index_text(borrow state:DocumentState) -> Arr u8 _
+  = if len(state.indexes)==0 then "[]" else document_index_text(state.records,state.catalog)
+; What a state derives from its rows. After a commit that keeps every earlier
+; row in place, only its changed (dirty) and added rows are read again.
+type DocumentDerived = {status:i64,read:DocumentReadCache,indexes:Arr DocumentIndex _}
+fn document_derive_all(borrow records:Arr DocumentRecord _,catalog:Json,read:DocumentReadCache) -> DocumentDerived
+  = let built=document_indexes_build(records,catalog) in DocumentDerived {status=built.status,read=read,indexes=built.indexes}
+; before holds no deleted rows and has the same catalog.
+fn document_derive_changed(borrow before:DocumentState,borrow records:Arr DocumentRecord m,read:DocumentReadCache,borrow dirty:BitSet) -> DocumentDerived
+  = let count=len(before.indexes) in if count==0 then DocumentDerived {status=0,read=read,indexes=before.indexes} else
+    let changed=document_changed_rows(before.records,records,dirty) in
+    if vec_len(changed)*2>m then document_derive_all(records,before.catalog,read) else
+    let applied=arr(i in 0..count) document_index_apply(before.indexes[i],before.records,records,changed) in
+    let ok=loop(i=0,ok=true) while ok && i<count next(i+1,check i>=0 && i<count in applied[i].status==0) yield ok in
+    ; The full build reports which rule a refused commit breaks.
+    if !ok then document_derive_all(records,before.catalog,read) else
+    DocumentDerived {status=0,read=read,indexes=arr(i in 0..count) applied[i].index}
 fn document_changed_rows(borrow before:Arr DocumentRecord _,borrow after:Arr DocumentRecord m,borrow dirty:BitSet) -> Vec<i64>
   = let n=len(before) in
     let replaced=loop(position=bitset_next(dirty,0),out=vec_empty::<i64>()) while option_is_some::<i64>(position)
@@ -1106,118 +924,6 @@ fn document_changed_rows(borrow before:Arr DocumentRecord _,borrow after:Arr Doc
         match position {None=>out,Some(at)=>if at<0 || at>=n || at>=m then out else check at>=0 && at<n && at<m in
           if str_equal(before[at].document.raw,after[at].document.raw) then out else vec_push(out,at)}) yield out in
     loop(i=n,out=replaced) while i<m next(i+1,vec_push(out,i)) yield out
-private fn document_index_edit(borrow entries:Arr Json n,borrow owners:Arr i64 n,borrow record:DocumentRecord,borrow group:DocumentIndexGroup,place:i64,start:i64,end:i64,row:i64) -> DocumentIndexEdit
-  = let same=DocumentIndexEdit {at=start,removed= -1,row=row,group=place,rows=arr(i in 0..0) json_value_null()} in
-    if !str_equal(record.collection,group.collection) then same else
-    let first=loop(low=start,high=end) while low<high next(
-      let mid=low+(high-low)/2 in check mid>=0 && mid<n in if owners[mid]<row then mid+1 else low,
-      let mid=low+(high-low)/2 in check mid>=0 && mid<n in if owners[mid]<row then high else mid) yield low in
-    let last=loop(i=first) while i>=0 && i<end && i<n && (check i>=0 && i<n in owners[i]==row) next(i+1) yield i in
-    let built=document_index_record(record,group.collection,group.name,group.fields,group.names,group.sparse) in
-    if built.status!=0 then same with {removed= -2} else let rows=built.rows in
-    if last-first==len(rows) && (loop(i=0,equal=true) while equal && i<len(rows) next(i+1,
-        check i>=0 && i<len(rows) && first+i>=0 && first+i<n in str_equal(entries[first+i].raw,rows[i].raw)) yield equal) then same else
-    DocumentIndexEdit {at=first,removed=last-first,row=row,group=place,rows=rows}
-; The entries of one index are contiguous and in row order.
-private fn document_index_group_edits(move state:DocumentIndexEdits,borrow entries:Arr Json n,borrow owners:Arr i64 n,borrow records:Arr DocumentRecord _,
-    borrow group:DocumentIndexGroup,place:i64,borrow changed:Vec<i64>) -> DocumentIndexEdits
-  = let start=state.start in
-    let end=loop(low=start,high=n) while low<high next(
-      let mid=low+(high-low)/2 in check mid>=0 && mid<n in if bytes_match_at(entries[mid].raw,0,group.prefix) then mid+1 else low,
-      let mid=low+(high-low)/2 in check mid>=0 && mid<n in if bytes_match_at(entries[mid].raw,0,group.prefix) then high else mid) yield low in
-    let ordered=len(group.names)>0 && (loop(i=start+1,ok=true) while ok && i<end next(i+1,check i-1>=0 && i<n in owners[i-1]<=owners[i]) yield ok) in
-    if !ordered then state with {ok=false} else
-    loop(k=0,ok=true,edits=state.edits) while ok && k<vec_len(changed) next(k+1,
-      let row=match vec_get(changed,k) {Some(v)=>v,None=>0} in check row>=0 && row<len(records) in
-        document_index_edit(entries,owners,records[row],group,place,start,end,row).removed!= -2,
-      let row=match vec_get(changed,k) {Some(v)=>v,None=>0} in check row>=0 && row<len(records) in
-        let edit=document_index_edit(entries,owners,records[row],group,place,start,end,row) in if edit.removed<0 then edits else vec_push(edits,edit))
-      yield DocumentIndexEdits {ok=ok,start=end,edits=edits}
-type DocumentIndexMerge = {src:Arr i64 _,fresh:Vec<Json>,rows:Vec<i64>}
-private fn document_index_fresh(borrow edits:Vec<DocumentIndexEdit>) -> DocumentIndexMerge
-  = loop(k=0,fresh=vec_empty::<Json>(),rows=vec_empty::<i64>()) while k<vec_len(edits) next(k+1,
-      match vec_get(edits,k) {None=>fresh,Some(edit)=>document_index_append(fresh,edit.rows)},
-      match vec_get(edits,k) {None=>rows,Some(edit)=>loop(i=0,out=rows) while i<len(edit.rows) next(i+1,vec_push(out,edit.row)) yield out})
-      yield DocumentIndexMerge {src=arr(i in 0..0) 0,fresh=fresh,rows=rows}
-; For each place in the new array: the old entry there, or -1-i for fresh entry i.
-private fn document_index_sources(borrow edits:Vec<DocumentIndexEdit>,n:i64,total:i64) -> Arr i64 _
-  = check total>=0 in let none=DocumentIndexEdit {at=n,removed=0,row=0,group=0,rows=arr(i in 0..0) json_value_null()} in
-    loop(k=0,from=0,to=0,used=0,out=arr(i in 0..total) 0) while k<=vec_len(edits) next(k+1,
-      let edit=match vec_get(edits,k) {Some(v)=>v,None=>none} in edit.at+edit.removed,
-      let edit=match vec_get(edits,k) {Some(v)=>v,None=>none} in to+edit.at-from+len(edit.rows),
-      let edit=match vec_get(edits,k) {Some(v)=>v,None=>none} in used+len(edit.rows),
-      let edit=match vec_get(edits,k) {Some(v)=>v,None=>none} in let span=edit.at-from in
-        let copied=loop(i=0,part=out) while i<span next(i+1,check to+i>=0 && to+i<len(part) in set(part,to+i,from+i)) yield part in
-        loop(i=0,part=copied) while i<len(edit.rows) next(i+1,check to+span+i>=0 && to+span+i<len(part) in set(part,to+span+i, -1-used-i)) yield part) yield out
-; Bytes of the buckets the edits touch: what updating the lookup copies. A
-; unique index of several fields also reads each of its bucket's documents.
-private fn document_index_cost(borrow lookup:BytesMap,borrow entries:Arr Json n,borrow groups:Vec<DocumentIndexGroup>,borrow edits:Vec<DocumentIndexEdit>,limit:i64) -> i64
-  = loop(k=0,total=0) while total<=limit && k<vec_len(edits) next(k+1,match vec_get(edits,k) {None=>total,Some(edit)=>
-      match vec_get(groups,edit.group) {None=>total,Some(group)=>
-        let old=loop(i=0,acc=total) while i<edit.removed next(i+1,check edit.at+i>=0 && edit.at+i<n in acc+len(bytesmap_get(lookup,document_group_bucket(group,entries[edit.at+i])).value)) yield acc in
-        let weight=if group.unique && len(group.names)>1 then 32 else 1 in
-        loop(i=0,acc=old) while i<len(edit.rows) next(i+1,check i>=0 && i<len(edit.rows) in acc+weight*len(bytesmap_get(lookup,document_group_bucket(group,edit.rows[i])).value)) yield acc}}) yield total
-private fn document_group_bucket(borrow group:DocumentIndexGroup,entry:Json) -> Arr u8 _
-  = if len(group.names)==0 then "" else check len(group.names)>0 in document_bucket_key(group.collection,group.name,doc_field(doc_field(entry,"tuple"),group.names[0]))
-private fn document_lookup_edit(move map:BytesMap,borrow entries:Arr Json n,borrow group:DocumentIndexGroup,borrow edit:DocumentIndexEdit,base:i64,
-    borrow records:Arr DocumentRecord _,borrow positions:DocumentPositions) -> BytesMap
-  = let m=len(edit.rows) in
-    let stays=edit.removed==1 && m==1 && (check edit.at>=0 && edit.at<n && m>0 in
-      str_equal(document_group_bucket(group,entries[edit.at]),document_group_bucket(group,edit.rows[0])) && str_equal(doc_field(entries[edit.at],"key").raw,doc_field(edit.rows[0],"key").raw)) in
-    if stays then map else
-    let less=loop(i=0,out=map) while i<edit.removed next(i+1,check edit.at+i>=0 && edit.at+i<n in let entry=entries[edit.at+i] in
-      document_bucket_remove(out,document_group_bucket(group,entry),doc_field(entry,"key").raw)) yield out in
-    loop(i=0,out=less) while i<m next(i+1,check i>=0 && i<m in let entry=edit.rows[i] in
-      document_bucket_insert(out,document_group_bucket(group,entry),doc_field(entry,"key").raw,edit.row,base,group.collection,records,positions)) yield out
-; Two entries of a unique index with one value are in one bucket.
-private fn document_edit_unique(borrow lookup:BytesMap,borrow group:DocumentIndexGroup,borrow edit:DocumentIndexEdit,borrow records:Arr DocumentRecord _,borrow positions:DocumentPositions) -> bool
-  = if !group.unique then true else
-    loop(i=0,ok=true) while ok && i<len(edit.rows) next(i+1,check i>=0 && i<len(edit.rows) in
-      let owner=document_index_owner(edit.rows[i],group.names,group.nulls_distinct) in if !owner.check_unique then true else
-      let raw=bytesmap_get(lookup,document_group_bucket(group,edit.rows[i])).value in
-      loop(at=1,free=true) while free && at<len(raw)-1 next(json_skip_string(raw,at)+1,
-        let row=document_bucket_row(raw,at,group.collection,records,positions) in
-        if row==edit.row then true else if row<0 || row>=len(records) then false else check row>=0 && row<len(records) in
-        let other=document_index_record(records[row],group.collection,group.name,group.fields,group.names,group.sparse) in
-        other.status==0 && (loop(j=0,apart=true) while apart && j<len(other.rows) next(j+1,check j>=0 && j<len(other.rows) in
-          !str_equal(document_index_owner(other.rows[j],group.names,group.nulls_distinct).identity,owner.identity)) yield apart)) yield free) yield ok
-fn document_derive_all(borrow records:Arr DocumentRecord _,catalog:Json,read:DocumentReadCache) -> DocumentDerived
-  = let built=document_index_rows(records,catalog) in let rows=built.rows in
-    if built.status!=0 then DocumentDerived {status=built.status,read=read,indexes=arr(i in 0..0) json_value_null(),index_bytes=0,owners=document_index_refs_empty(),lookup=bytesmap_empty(654721,943321)} else
-    DocumentDerived {status=0,read=read,indexes=rows,index_bytes=document_indexes_bytes(rows),owners=document_index_owners(rows,records,read.positions),lookup=document_lookup_build(records,rows,catalog)}
-; before holds no deleted rows and has the same catalog.
-fn document_derive_changed(borrow before:DocumentState,borrow records:Arr DocumentRecord m,read:DocumentReadCache,borrow dirty:BitSet) -> DocumentDerived
-  = let state=document_state_index_refs(before) in let n=len(state.indexes) in let base=len(state.records) in
-    let groups=document_index_groups(state.catalog) in
-    if vec_len(groups)==0 && n==0 then DocumentDerived {status=0,read=read,indexes=state.indexes,index_bytes=state.index_bytes,owners=state.index_owners,lookup=state.lookup} else
-    let changed=document_changed_rows(state.records,records,dirty) in let count=vec_len(changed) in
-    if len(state.index_owners)!=n || count>32 && count*8>m then document_derive_all(records,state.catalog,read) else
-    let entries=state.indexes in let owners=arr(i in 0..n) check i>=0 && i<len(state.index_owners) in state.index_owners[i] in
-    let walked=loop(g=0,out=DocumentIndexEdits {ok=true,start=0,edits=vec_empty::<DocumentIndexEdit>()}) while out.ok && g<vec_len(groups) next(g+1,
-      match vec_get(groups,g) {None=>out,Some(group)=>document_index_group_edits(out,entries,owners,records,group,g,changed)}) yield out in
-    if !walked.ok || walked.start!=n || n>0 && (check n>0 in owners[0]<0) then document_derive_all(records,state.catalog,read) else
-    let edits=walked.edits in
-    if vec_len(edits)==0 then DocumentDerived {status=0,read=read,indexes=entries,index_bytes=state.index_bytes,owners=state.index_owners,lookup=state.lookup} else
-    let limit=state.index_bytes*2+65536 in
-    if document_index_cost(state.lookup,entries,groups,edits,limit)>limit then document_derive_all(records,state.catalog,read) else
-    let lookup=loop(k=0,out=state.lookup) while k<vec_len(edits) next(k+1,match vec_get(edits,k) {None=>out,Some(edit)=>
-      match vec_get(groups,edit.group) {None=>out,Some(group)=>document_lookup_edit(out,entries,group,edit,base,records,read.positions)}}) yield out in
-    let unique=loop(k=0,ok=true) while ok && k<vec_len(edits) next(k+1,match vec_get(edits,k) {None=>true,Some(edit)=>
-      match vec_get(groups,edit.group) {None=>true,Some(group)=>document_edit_unique(lookup,group,edit,records,read.positions)}}) yield ok in
-    ; The full build reports which rule a refused commit breaks.
-    if !unique then document_derive_all(records,state.catalog,read) else
-    let fresh=document_index_fresh(edits) in let added=vec_len(fresh.fresh) in
-    let removed=loop(k=0,acc=0) while k<vec_len(edits) next(k+1,match vec_get(edits,k) {None=>acc,Some(edit)=>acc+edit.removed}) yield acc in
-    let gone=loop(k=0,acc=0) while k<vec_len(edits) next(k+1,match vec_get(edits,k) {None=>acc,Some(edit)=>
-      loop(i=0,bytes=acc) while i<edit.removed next(i+1,check edit.at+i>=0 && edit.at+i<n in bytes+len(entries[edit.at+i].raw)+128) yield bytes}) yield acc in
-    let came=loop(i=0,acc=0) while i<added next(i+1,match vec_get(fresh.fresh,i) {None=>acc,Some(row)=>acc+len(row.raw)+128}) yield acc in
-    let total=n-removed+added in check total>=0 in let src=document_index_sources(edits,n,total) in
-    let indexes=arr(i in 0..total) check i>=0 && i<len(src) in let at=src[i] in if at>=0 then (check at>=0 && at<n in entries[at]) else
-      match vec_get(fresh.fresh, -1-at) {Some(row)=>row,None=>json_value_null()} in
-    let places=arr(i in 0..total) check i>=0 && i<len(src) in let at=src[i] in if at>=0 then (check at>=0 && at<n in owners[at]) else
-      match vec_get(fresh.rows, -1-at) {Some(row)=>row,None=> -1} in
-    DocumentDerived {status=0,read=read,indexes=indexes,index_bytes=state.index_bytes-gone+came,owners=places,lookup=lookup}
-
 ; The unfiltered feed writes complete before/after/value images directly into
 ; one response buffer. Parse only the completed response, preserving the sealed
 ; JSON boundary and all normal depth/UTF-8 validation.
@@ -1510,6 +1216,16 @@ private fn document_put_one_cache(move read:DocumentReadCache,borrow records:Arr
       collections=document_put_one_ranges(read.collections,names,collection,place),slots=document_put_one_slots(read.slots,place,row)}
 private fn document_put_one_history(borrow events:DocumentHistory,floor:i64,borrow added:Arr DocumentEvent n,bytes:i64) -> DocumentHistory
   = document_history_append_sized(document_history_trim(events,floor),added,bytes)
+; The indexes are changed first: they need the document that the row still has.
+private fn document_put_one_indexed(move state:DocumentState,at:i64,borrow record:DocumentRecord) -> DocumentState
+  = if len(state.indexes)==0 then state else
+    if at>=0 && at<len(state.records) then (check at>=0 && at<len(state.records) in state with {indexes=document_indexes_put(state.indexes,state.records[at],false,record,at)})
+    else let row=len(state.records) in state with {indexes=document_indexes_put(state.indexes,record,true,record,row)}
+fn document_deletes_snapshot(move snapshot:DocumentSnapshot,borrow deleted:BitSet,borrow events:Arr DocumentEvent _,sequence:i64,floor:i64) -> DocumentSnapshot
+  = snapshot with {state=document_deletes_state(snapshot.state,deleted,events,sequence,floor)}
+private fn document_deletes_state(move state:DocumentState,borrow deleted:BitSet,borrow events:Arr DocumentEvent _,sequence:i64,floor:i64) -> DocumentState
+  = state with {revision=sequence,floor=floor,indexes=document_indexes_cut(state.indexes,state.records,deleted),
+      read=document_read_delete(state.read,state.records,deleted),events=document_history_append(document_history_trim(state.events,floor),events),deleted=document_deleted_add(state.deleted,deleted)}
 private fn document_put_one_state(move state:DocumentState,at:i64,record:DocumentRecord,sequence:i64,floor:i64,borrow events:Arr DocumentEvent n,added:i64,record_bytes:i64) -> DocumentState
   = if at>=0 then state with {revision=sequence,floor=floor,record_bytes=record_bytes,
       events=document_put_one_history(state.events,floor,events,added),records=document_put_one_rows(state.records,at,record)} else
@@ -1518,4 +1234,4 @@ private fn document_put_one_state(move state:DocumentState,at:i64,record:Documen
 private fn document_put_one_cached(move state:DocumentState,record:DocumentRecord) -> DocumentState
   = state with {read=document_put_one_cache(state.read,state.records,record.collection,record.key)}
 fn document_put_one_snapshot(move snapshot:DocumentSnapshot,at:i64,record:DocumentRecord,sequence:i64,floor:i64,borrow events:Arr DocumentEvent n,added:i64,record_bytes:i64) -> DocumentSnapshot
-  = snapshot with {state=document_put_one_state(snapshot.state,at,record,sequence,floor,events,added,record_bytes)}
+  = snapshot with {state=document_put_one_state(document_put_one_indexed(snapshot.state,at,record),at,record,sequence,floor,events,added,record_bytes)}

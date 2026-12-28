@@ -1,11 +1,5 @@
 import "api.neo"
 
-; Index entries follow the order rows were written in, which files from earlier
-; releases do not keep across a reopen: compare them as a set.
-private fn document_entries_equal(borrow expected:Arr Json n,borrow stored:Arr Json m) -> bool
-  = if n!=m then false else
-    let known=loop(i=0,out=bytesmap_empty(48271,69621)) while i<m next(i+1,check i>=0 && i<m in bytesmap_put(out,stored[i].raw,"1")) yield out in
-    loop(i=0,ok=true) while ok && i<n next(i+1,check i>=0 && i<n in bytesmap_get(known,expected[i].raw).present) yield ok
 ; A group keeps the spelling of the row that opened it, and 1 and 1.0 are one
 ; group: compare maintained groups under one spelling.
 private fn document_verify_grouped(pipeline:Json) -> bool
@@ -19,8 +13,8 @@ private fn document_verify_records(borrow records:Arr DocumentRecord n,catalog:J
       let plain=doc_scalar_identity(id) in document_record(record.collection,plain,doc_set(value,"_id",json_parse(plain).value))
 fn document_verify(snapshot:DocumentSnapshot) -> i64
   = let snapshot=document_snapshot(snapshot.origin,document_state_dense(snapshot.state)) in
-    let tx=document_begin_state(snapshot.origin,snapshot.state) in let indices=document_index_entries(tx) in
-    if indices.status!=0 then indices.status else if !document_entries_equal(indices.rows,snapshot.state.indexes) then 84 else
+    let tx=document_begin_state(snapshot.origin,snapshot.state) in let built=document_indexes_build(snapshot.state.records,snapshot.state.catalog) in
+    if built.status!=0 then built.status else if !document_indexes_equal(built.indexes,snapshot.state.indexes) then 84 else
     let checked=loop(i=0,status=0) while status==0 && i<len(snapshot.state.records) next(i+1,check i>=0 && i<len(snapshot.state.records) in
       let record=snapshot.state.records[i] in let collection=record.collection in let key=record.key in let value=doc_value_json(record.document) in
       if len(key)==0 || len(key)>4032 || !json_get_atom(snapshot.state.catalog,collection).present || value.kind!=6 then 84 else

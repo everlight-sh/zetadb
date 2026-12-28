@@ -60,7 +60,7 @@ fn document_compact_encode(borrow state:DocumentState) -> Arr u8 _
     let table=loop(i=0,table=rows) while i<event_count next(i+1,document_compact_add_event(table,document_history_get(state.events,i))) yield table in
     let strings=vec_len(table.strings) in let values=vec_len(table.values) in check strings>=0 && values>=0 && table.cursor==len(table.references) in
     let string_bytes=table.string_bytes in let value_bytes=table.value_bytes in
-    let catalog=state.catalog.raw in let indexes=doc_list(state.indexes).raw in let header=24+len(catalog)+len(indexes) in
+    let catalog=state.catalog.raw in let indexes=document_state_index_text(state) in let header=24+len(catalog)+len(indexes) in
     let total=header+32+string_bytes+value_bytes+12*len(state.records)+36*event_count in check total>=0 in
     let out=byte_copy(byte_write_le(byte_write_le(arr(i in 0..total) u8(0),0,state.floor,8),8,len(catalog),8),16,catalog) in
     let out=byte_write_le(byte_copy(byte_write_le(out,16+len(catalog),len(indexes),8),24+len(catalog),indexes),header,strings,8) in
@@ -137,4 +137,4 @@ fn document_compact_decode(borrow bytes:Arr u8 n,revision:i64,options:DocumentOp
     let ec=document_binary_count(bytes,records.end,36,16777216) in if ec.status!=0 then document_binary_error() else let count=ec.value in check count>=0 in
     let events=loop(i=0,state=DocumentBinaryEvents {status=0,end=ec.end,rows=arr(i in 0..count) document_event_packed("","",doc_value_null(),doc_value_null(),0,0)}) while state.status==0 && i<count next(i+1,document_compact_read_event(state,i,bytes,strings.rows,values.rows,revision,strings.offsets,values.offsets,base)) yield state in
     if events.status!=0 || events.end!=n then document_binary_error() else
-    DocumentBinary {status=0,catalog=catalog.value,indexes=json_array_values(indexes.value),records=records.rows,events=events.rows,floor=floor}
+    DocumentBinary {status=0,catalog=catalog.value,entries=indexes.value.count,records=records.rows,events=events.rows,floor=floor}
