@@ -16,12 +16,14 @@ def children(pid):
     if not PROC:
         rows = [line.split() for line in subprocess.run(['ps', '-axo', 'pid=,ppid=,stat='], capture_output=True, text=True, check=True).stdout.splitlines()]
         return [int(child) for child, parent, state, *_ in rows if int(parent) == pid and state[0] != 'Z']
-    for entry in Path('/proc').iterdir():
-        if entry.name.isdigit():
-            try:
-                state, parent = (entry/'stat').read_text().rsplit(')', 1)[1].split()[:2]
-                if int(parent) == pid and state != 'Z': found.append(int(entry.name))
-            except OSError: pass
+    # The kernel's own list. Looking through all processes takes long enough
+    # beside busy threads to leave little time for the writes under test.
+    try: listed = [int(child) for task in Path(f'/proc/{pid}/task').iterdir() for child in (task/'children').read_text().split()]
+    except OSError: return []
+    for child in listed:
+        try:
+            if Path(f'/proc/{child}/stat').read_text().rsplit(')', 1)[1].split()[0] != 'Z': found.append(child)
+        except OSError: pass
     return found
 def exists(pid):
     try: os.kill(pid, 0); return True
@@ -147,6 +149,7 @@ def fresh(s):
         done.set(); [j.result() for j in jobs]
     assert reads[0] > 500 and confirmed[0] > 100, (reads, confirmed)
     assert kills >= 3 and len(refused) <= 8*kills, (len(refused), kills)
+    print(f'{confirmed[0]} saves and {reads[0]} reads beside {kills} kills, {len(refused)} reads refused', flush=True)
     s.tree = [p for p in s.tree if exists(p)]+[s.owner()]
     return reads[0]
 
