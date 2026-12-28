@@ -5,7 +5,7 @@ import re
 import subprocess
 
 # Earlier releases lack std:process_slot.
-MINIMUM_NATIVE = (0, 3, 0)
+MINIMUM_NATIVE = (0, 3, 1)
 
 
 def neo_root(directory):
@@ -34,7 +34,7 @@ def neo_problem(root):
         return f'{root}: could not read the version from neo --version'
     version = tuple(int(part) for part in found[0])
     if version < MINIMUM_NATIVE:
-        return f'{root} has Neo {".".join(map(str, version))}; zetaDB needs Neo 0.3.0 or later'
+        return f'{root} has Neo {".".join(map(str, version))}; zetaDB needs Neo 0.3.1 or later'
     return None
 
 
@@ -59,5 +59,5 @@ def compiler_home(root):
         if problem is None:
             return home
         reasons.append(problem)
-    raise ValueError('Neo compiler not found. Install Neo 0.3.0 or later in ../neo or ~/.neo, or set NEO_HOME.'
+    raise ValueError('Neo compiler not found. Install Neo 0.3.1 or later in ../neo or ~/.neo, or set NEO_HOME.'
                      + ''.join('\n  ' + reason for reason in reasons))

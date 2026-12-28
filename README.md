@@ -1,7 +1,7 @@
 # db
 
 Neo's document database, called zetaDB until 0.1. It is an extension of
-[Neo](https://github.com/everlight-sh/neo) 0.3.0 or newer: `neo add db` puts it
+[Neo](https://github.com/everlight-sh/neo) 0.3.1 or newer: `neo add db` puts it
 inside your program ([below](#inside-an-application)). It also runs as a program
 of its own, `zetadb-server`.
 
@@ -27,7 +27,7 @@ for Linux x86-64, Linux ARM64 or macOS ARM64. Verify the archive against
 
 ### Build from source
 
-This source needs Neo 0.3.0 or newer, Clang and a linker; the 0.1.0 release was
+This source needs Neo 0.3.1 or newer, Clang and a linker; the 0.1.0 release was
 built with [Neo 0.2.28](https://github.com/everlight-sh/neo/releases/tag/v0.2.28). The tests and benchmarks need Python 3.11 or newer.
 Set `NEO_HOME` to an extracted compiler release to select it explicitly.
 Otherwise, `./neo` prefers the version named in `.neo-version` under
@@ -395,7 +395,7 @@ bytes retain their existing names so existing databases remain readable.
 
 ## Containers and historical KV
 
-Extract the Neo 0.3.0 **Linux** archive for the target architecture into
+Extract the Neo 0.3.1 **Linux** archive for the target architecture into
 `../neo-linux` so that `../neo-linux/bin/neoc` exists. From the source directory, run
 
 ```sh

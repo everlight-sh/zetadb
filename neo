@@ -3,7 +3,7 @@
 # AXON_HOME) selects it. Prefer the installed release in .neo-version,
 # then try sibling toolchains and ~/.neo. Keep scripts/toolchain.py in sync.
 #
-# Accepted: native Neo 0.3.0 or later, as a release (bin/neoc), a checkout
+# Accepted: native Neo 0.3.1 or later, as a release (bin/neoc), a checkout
 # built with compiler/bootstrap.sh (.neo-build/bin/neoc) or an install made by
 # Neo's install.sh (bin/neo linking into versions/); or a checkout with the
 # Python compiler (neoc/). Earlier releases lack
@@ -43,8 +43,8 @@ neo_problem() {
     set -- "$1" $version
     if [ $# -ne 4 ]; then
         echo "$1: could not read the version from neo --version"
-    elif [ "$2" -eq 0 ] && [ "$3" -lt 3 ]; then
-        echo "$1 has Neo $2.$3.$4; zetaDB needs Neo 0.3.0 or later"
+    elif [ "$2" -eq 0 ] && { [ "$3" -lt 3 ] || { [ "$3" -eq 3 ] && [ "$4" -lt 1 ]; }; }; then
+        echo "$1 has Neo $2.$3.$4; zetaDB needs Neo 0.3.1 or later"
     fi
 }
 
@@ -76,7 +76,7 @@ else
   $problem"
     done
     if [ -z "$root" ]; then
-        echo "Neo compiler not found. Install Neo 0.3.0 or later in ../neo or ~/.neo, or set NEO_HOME.$reasons" >&2
+        echo "Neo compiler not found. Install Neo 0.3.1 or later in ../neo or ~/.neo, or set NEO_HOME.$reasons" >&2
         exit 1
     fi
 fi
