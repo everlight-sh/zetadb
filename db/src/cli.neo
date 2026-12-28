@@ -1,0 +1,46 @@
+import "db.neo"
+import "std:json"
+
+fn kv_hex(bytes: Arr u8 n) -> Arr u8 _
+  = arr(i in 0..n * 2) json_hex_digit(if i % 2 == 0 then i64(bytes[i / 2]) / 16 else i64(bytes[i / 2]) % 16)
+fn kv_unhex(text: Arr u8 n) -> BytesResult
+  = if n % 2 != 0 || (sum(i in 0..n) (if json_hex(i64(text[i])) < 0 then 1 else 0)) != 0 then bytes_error(22,"invalid hex",0) else
+      bytes_ok(arr(i in 0..n / 2) u8(json_hex(i64(text[i * 2])) * 16 + json_hex(i64(text[i * 2 + 1]))))
+fn kv_field(value: Json, name: Arr u8 n) -> Arr u8 _
+  = json_text(json_get(value,name).value).value
+fn kv_status(status: i64) -> Arr u8 _ = concat("{\"status\":",int_text(status),"}")
+
+effect(fs,unsafe) fn kv_cli_batch(db: KvDB, operations: Json, abort: bool) -> i64
+  = let batch = kv_batch() in let count = json_array_len(operations) in
+    let status = loop(i = 0, result = if operations.kind == 5 then 0 else 22) while result == 0 && i < count
+      next(i + 1, let item = json_array_get(operations,i).value in let op = kv_field(item,"op") in
+           let key = kv_unhex(kv_field(item,"key")) in let value = kv_unhex(kv_field(item,"value")) in
+           if !key.ok || !value.ok then 22 else if str_equal(op,"put") then kv_put(batch,key.value,value.value)
+           else if str_equal(op,"delete") then kv_delete(batch,key.value) else 22) yield result in
+    if status != 0 || abort then let freed = kv_abort(batch) in status else kv_commit(db,batch)
+
+effect(unsafe) fn kv_scan_json(db: KvDB) -> Arr u8 _
+  = let initial = kv_scan(db) in
+    loop(cursor = initial, text = "", count = 0, status = 0, finished = false) while !finished && status == 0
+      next(kv_next(cursor),
+           let row = kv_cursor_read(cursor) in if !row.found then text else
+             let kn = row.key_len in let vn = row.value_len in check kn >= 0 && vn >= 0 in
+             concat(text,if count == 0 then "" else ",","[",json_quote(kv_hex(view(row.key,kn))),",",json_quote(kv_hex(view(row.value,vn))),"]"),
+           count + (if kv_cursor_read(cursor).found then 1 else 0),kv_cursor_read(cursor).status,!kv_cursor_read(cursor).found)
+      yield concat("{\"status\":",int_text(status),",\"rows\":[",text,"]}")
+
+effect(fs,time,unsafe) fn kv_cli_command(db: KvDB, command: Json) -> Arr u8 _
+  = let op = kv_field(command,"op") in
+    if str_equal(op,"count") then concat("{\"status\":0,\"count\":",int_text(kv_count(db)),"}")
+    else if str_equal(op,"scan") then kv_scan_json(db)
+    else if str_equal(op,"sync") then kv_status(kv_sync(db))
+    else if str_equal(op,"pause") then let waited = sleep_ms(json_int(json_get(command,"ms").value).value) in kv_status(if waited.ok then 0 else waited.error.code)
+    else if str_equal(op,"batch") || str_equal(op,"abort") then kv_status(kv_cli_batch(db,json_get(command,"ops").value,str_equal(op,"abort")))
+    else let key = kv_unhex(kv_field(command,"key")) in if !key.ok then kv_status(22) else
+      if str_equal(op,"get") then let result = kv_get(db,key.value) in
+        concat("{\"status\":",int_text(result.status),",\"found\":",if result.found then "true" else "false",",\"value\":",json_quote(kv_hex(result.value)),"}")
+      else if str_equal(op,"put") || str_equal(op,"delete") then
+        let value = kv_unhex(kv_field(command,"value")) in if !value.ok then kv_status(22) else
+        let batch = kv_batch() in let added = if str_equal(op,"put") then kv_put(batch,key.value,value.value) else kv_delete(batch,key.value) in
+        if added != 0 then let freed = kv_abort(batch) in kv_status(added) else kv_status(kv_commit(db,batch))
+      else kv_status(22)

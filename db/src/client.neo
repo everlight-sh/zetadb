@@ -1,0 +1,41 @@
+import "document/value.neo"
+import "std:arena"
+import "std:http_client"
+import "std:sse"
+
+type DocumentRemote = { host:Arr u8 _,port:i64,token:Arr u8 _,timeout_ms:i64 }
+type DocumentReply = { result:DocResult,commit_unknown:bool }
+private effect(net,time,process) fn document_remote_read(socket:Ref<Socket>,deadline:i64) -> BytesResult
+  = socket_read(borrow_ref(socket),deadline)
+private effect(net,time,process) fn document_remote_write(socket:Ref<Socket>,bytes:Arr u8 _,deadline:i64) -> IntResult
+  = socket_write(borrow_ref(socket),bytes,deadline)
+fn document_remote_io(socket:Ref<Socket>) -> HttpIO<Ref<Socket>>
+  = HttpIO::<Ref<Socket>> { context=socket,read=function(document_remote_read),write=function(document_remote_write) }
+fn document_remote_headers(token:Arr u8 _) -> Arr HttpHeader _
+  = arr(i in 0..2) if i==0 then HttpHeader { name="Authorization",value=concat("Bearer ",token) } else HttpHeader { name="Content-Type",value="application/json" }
+type DocumentReadReply = { reader:HttpReader,body:Arr u8 _ }
+private effect(net,time,process) fn document_reply_step<C>(io:HttpIO<C>,state:DocumentReadReply,deadline:i64) -> DocumentReadReply
+  = let next_reader=http_read_next_io(io,state.reader,deadline) in DocumentReadReply { reader=next_reader,body=concat(state.body,next_reader.chunk) }
+effect(fs,net,time,process) fn document_remote_call(remote:DocumentRemote,command:Json) -> DocumentReply
+  = let timeout=deadline_after(remote.timeout_ms) in
+    if !timeout.ok || len(remote.token)<16 then DocumentReply { result=doc_error(22),commit_unknown=false } else
+    using arena=new_arena(1) in
+    using socket=tcp_connect_ipv4(remote.host,remote.port,timeout.value) in
+    if !socket_status(socket).ok then DocumentReply { result=doc_error(socket_status(socket).error.code),commit_unknown=false } else
+    let reference=adopt(socket,arena) in let io=document_remote_io(reference) in
+    let reader=http_start_io(io,"POST","/rpc",remote.host,command.raw,timeout.value,16777216,document_remote_headers(remote.token)) in
+    let final=loop(state=DocumentReadReply { reader=reader,body=reader.chunk }) while state.reader.ok && !state.reader.done
+      next(document_reply_step(io,state,timeout.value)) yield state in
+    if !final.reader.ok then DocumentReply { result=doc_error(final.reader.error.code),commit_unknown=true } else
+    if final.reader.status!=200 then DocumentReply { result=doc_error(final.reader.status),commit_unknown=false } else
+    let response=json_parse(final.body) in let status=json_int(doc_field(response.value,"status")) in
+    if !response.ok || !status.ok || !json_get(response.value,"value").present then DocumentReply { result=doc_error(22),commit_unknown=true } else
+      DocumentReply { result=DocResult { status=status.value,value=doc_field(response.value,"value") },commit_unknown=false }
+effect(net,time,process) fn document_remote_watch_start<C>(io:HttpIO<C>,remote:DocumentRemote,options:Json,last_id:Arr u8 _,deadline:i64) -> HttpReader
+  = let headers=arr(i in 0..3) if i==0 then HttpHeader { name="Authorization",value=concat("Bearer ",remote.token) } else if i==1 then HttpHeader { name="Content-Type",value="application/json" } else HttpHeader { name="Last-Event-ID",value=last_id } in
+    http_start_io(io,"POST","/watch",remote.host,options.raw,deadline,1073741824,headers)
+type DocumentRemoteWatch = { reader:HttpReader,decoder:SSE }
+type DocumentRemoteEvents = { state:DocumentRemoteWatch,events:Vec<SSEEvent>,status:i64 }
+effect(net,time,process) fn document_remote_watch_next<C>(io:HttpIO<C>,state:DocumentRemoteWatch,deadline:i64) -> DocumentRemoteEvents
+  = let reader=http_read_next_io(io,state.reader,deadline) in let decoded=sse_feed(state.decoder,reader.chunk,1048576) in
+    DocumentRemoteEvents { state=DocumentRemoteWatch { reader=reader,decoder=decoded.state },events=decoded.events,status=if !reader.ok then reader.error.code else if !decoded.ok then 22 else if reader.status!=200 then reader.status else 0 }

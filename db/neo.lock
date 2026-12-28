@@ -1,0 +1,14 @@
+{
+  "format": 1,
+  "packages": {
+    "db@0.3.0": {
+      "dependencies": {},
+      "dependency_paths": {},
+      "name": "db",
+      "path": ".",
+      "sha256": null,
+      "version": "0.3.0"
+    }
+  },
+  "root": "db@0.3.0"
+}

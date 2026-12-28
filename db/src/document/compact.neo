@@ -1,0 +1,140 @@
+import "binary.neo"
+import "checksum.neo"
+
+; Compact checkpoints intern repeated identities and immutable documents.
+; References are bounded u32 table indices, never process pointers.
+type DocumentCompactIntern = {strings:Vec<Arr u8 _>,string_ids:Arr i64 _,values:Vec<DocValue>,value_ids:Arr i64 _,references:Arr u8 _,cursor:i64,string_bytes:i64,value_bytes:i64}
+fn document_compact_capacity(maximum:i64) -> i64
+  = check maximum>=0 && maximum<=2147483647 in loop(capacity=8) while capacity<maximum*2 next(capacity*2) yield capacity
+fn document_compact_empty(size:i64,strings:i64,values:i64) -> DocumentCompactIntern
+  = let sc=document_compact_capacity(strings) in let vc=document_compact_capacity(values) in check sc>=8 && vc>=8 in
+    DocumentCompactIntern {strings=vec_empty::<Arr u8 _>(),string_ids=arr(i in 0..sc) 0,values=vec_empty::<DocValue>(),value_ids=arr(i in 0..vc) 0,references=check size>=0 in arr(i in 0..size) u8(0),cursor=0,string_bytes=0,value_bytes=0}
+private fn document_compact_string_slot(borrow state:DocumentCompactIntern,borrow value:Arr u8 _) -> i64
+  = let slots=state.string_ids in let n=len(slots) in check n>0 in
+    let first=bit_and(hash_bytes(value,44291,73129),n-1) in
+    loop(i=0,at=first,found= -1) while found<0 && i<n next(i+1,bit_and(at+1,n-1),
+      check at>=0 && at<n in let id=slots[at] in if id==0 || (match vec_get(state.strings,id-1) {None=>false,Some(text)=>str_equal(text,value)}) then at else -1) yield found
+private fn document_compact_value_slot_strong(borrow state:DocumentCompactIntern,borrow value:Arr u8 _) -> i64
+  = let slots=state.value_ids in let n=len(slots) in check n>0 in
+    let first=bit_and(hash_bytes(value,9317,76123),n-1) in
+    loop(i=0,at=first,found= -1) while found<0 && i<n next(i+1,bit_and(at+1,n-1),
+      check at>=0 && at<n in let id=slots[at] in if id==0 || (match vec_get(state.values,id-1) {None=>false,Some(text)=>str_equal(text.raw,value)}) then at else -1) yield found
+private fn document_compact_value_slot(borrow state:DocumentCompactIntern,borrow value:Arr u8 _,hash:i64) -> i64
+  = let slots=state.value_ids in let n=len(slots) in check n>0 in
+    let first=bit_and(hash,n-1) in
+    let found=loop(i=0,at=first,found= -1) while found<0 && i<n && i<16 next(i+1,bit_and(at+1,n-1),
+      check at>=0 && at<n in let id=slots[at] in if id==0 || (match vec_get(state.values,id-1) {None=>false,Some(text)=>str_equal(text.raw,value)}) then at else -1) yield found in
+    if found>=0 then found else document_compact_value_slot_strong(state,value)
+fn document_compact_add_string(move state:DocumentCompactIntern,borrow value:Arr u8 _) -> DocumentCompactIntern
+  = let slot=document_compact_string_slot(state,value) in let storage=state.string_ids in check slot>=0 && slot<len(storage) in
+    let previous=storage[slot] in let fresh=previous==0 in let id=if fresh then vec_len(state.strings) else previous-1 in
+    let at=state.cursor in check id>=0 && id<=4294967295 in
+    state with {string_ids=if fresh then set(storage,slot,id+1) else storage,strings=if fresh then vec_push(state.strings,value) else state.strings,
+      string_bytes=state.string_bytes+(if fresh then 8+len(value) else 0),references=byte_write_le(state.references,at,id,4),cursor=at+4}
+fn document_compact_add_value(move state:DocumentCompactIntern,value:DocValue) -> DocumentCompactIntern
+  = let slot=document_compact_value_slot(state,value.raw,document_frame_hash("\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0",value.raw)) in let storage=state.value_ids in check slot>=0 && slot<len(storage) in
+    let previous=storage[slot] in let fresh=previous==0 in let id=if fresh then vec_len(state.values) else previous-1 in
+    let at=state.cursor in check id>=0 && id<=4294967295 in
+    state with {value_ids=if fresh then set(storage,slot,id+1) else storage,values=if fresh then vec_push(state.values,value) else state.values,
+      value_bytes=state.value_bytes+(if fresh then 8+len(value.raw) else 0),references=byte_write_le(state.references,at,id,4),cursor=at+4}
+; Fingerprint injection exercises the same capped lookup under collisions.
+fn document_compact_add_value_hashed(move state:DocumentCompactIntern,value:DocValue,hash:i64) -> DocumentCompactIntern
+  = let slot=document_compact_value_slot(state,value.raw,hash) in let storage=state.value_ids in check slot>=0 && slot<len(storage) in
+    let previous=storage[slot] in let fresh=previous==0 in let id=if fresh then vec_len(state.values) else previous-1 in
+    let at=state.cursor in check id>=0 && id<=4294967295 in
+    state with {value_ids=if fresh then set(storage,slot,id+1) else storage,values=if fresh then vec_push(state.values,value) else state.values,
+      value_bytes=state.value_bytes+(if fresh then 8+len(value.raw) else 0),references=byte_write_le(state.references,at,id,4),cursor=at+4}
+fn document_compact_add_record(move state:DocumentCompactIntern,borrow row:DocumentRecord) -> DocumentCompactIntern
+  = document_compact_add_value(document_compact_add_string(document_compact_add_string(state,row.collection),row.key),row.document)
+fn document_compact_add_event(move state:DocumentCompactIntern,borrow event:DocumentEvent) -> DocumentCompactIntern
+  = let at=state.cursor in
+    let state=state with {references=byte_write_le(byte_write_le(byte_write_le(state.references,at,event.sequence,8),at+8,event.ordinal,8),at+16,event.operation+(if event.end then 8 else 0),4),cursor=at+20} in
+    document_compact_add_value(document_compact_add_value(document_compact_add_string(document_compact_add_string(state,event.collection),event.key),event.before),event.after)
+fn document_compact_string(borrow state:DocumentCompactIntern,index:i64) -> Arr u8 _
+  = match vec_get(state.strings,index) {Some(value)=>value,None=>""}
+fn document_compact_value(borrow state:DocumentCompactIntern,index:i64) -> DocValue
+  = match vec_get(state.values,index) {Some(value)=>value,None=>doc_value_null()}
+fn document_compact_encode(borrow state:DocumentState) -> Arr u8 _
+  = let event_count=document_history_len(state.events) in
+    let rows=loop(i=0,table=document_compact_empty(12*len(state.records)+36*event_count,2*len(state.records)+2*event_count,len(state.records)+2*event_count)) while i<len(state.records) next(i+1,check i>=0 && i<len(state.records) in document_compact_add_record(table,state.records[i])) yield table in
+    let table=loop(i=0,table=rows) while i<event_count next(i+1,document_compact_add_event(table,document_history_get(state.events,i))) yield table in
+    let strings=vec_len(table.strings) in let values=vec_len(table.values) in check strings>=0 && values>=0 && table.cursor==len(table.references) in
+    let string_bytes=table.string_bytes in let value_bytes=table.value_bytes in
+    let catalog=state.catalog.raw in let indexes=doc_list(state.indexes).raw in let header=24+len(catalog)+len(indexes) in
+    let total=header+32+string_bytes+value_bytes+12*len(state.records)+36*event_count in check total>=0 in
+    let out=byte_copy(byte_write_le(byte_write_le(arr(i in 0..total) u8(0),0,state.floor,8),8,len(catalog),8),16,catalog) in
+    let out=byte_write_le(byte_copy(byte_write_le(out,16+len(catalog),len(indexes),8),24+len(catalog),indexes),header,strings,8) in
+    let names=loop(i=0,state=DocValueWrite {bytes=out,end=header+8}) while i<strings next(i+1,
+      let text=document_compact_string(table,i) in let end=state.end in DocValueWrite {bytes=byte_copy(byte_write_le(state.bytes,end,len(text),8),end+8,text),end=end+8+len(text)}) yield state in
+    let end=names.end in let documents=loop(i=0,state=DocValueWrite {bytes=byte_write_le(names.bytes,end,values,8),end=end+8}) while i<values next(i+1,
+      let text=document_compact_value(table,i).raw in let end=state.end in DocValueWrite {bytes=byte_copy(byte_write_le(state.bytes,end,len(text),8),end+8,text),end=end+8+len(text)}) yield state in
+    let end=documents.end in let row_bytes=12*len(state.records) in
+    let out=byte_copy(byte_write_le(documents.bytes,end,len(state.records),8),end+8,byte_slice(table.references,0,row_bytes)) in
+    let end=end+8+row_bytes in
+    byte_copy(byte_write_le(out,end,event_count,8),end+8,byte_slice(table.references,row_bytes,len(table.references)))
+
+; After writing a compact body at file offset base, point the in-memory records
+; and events at the string/value table bytes they were encoded as. Walks only
+; the encoder's own length prefixes and reference tables; nothing is decoded.
+type DocumentCompactPlaced = {records:Arr DocumentRecord _,events:Arr DocumentEvent _}
+fn document_compact_positions(borrow body:Arr u8 n,start:i64) -> DocumentCompactStrings
+  = let count=if start<0 || start+8>n then 0 else bytes_le64(body,start) in check count>=0 in
+    loop(i=0,state=DocumentCompactStrings {status=0,end=start+8,rows=arr(j in 0..0) "",offsets=arr(j in 0..count) 0}) while i<count && state.end+8<=n
+      next(i+1,let at=state.end in check i>=0 && i<len(state.offsets) in state with {end=at+8+bytes_le64(body,at),offsets=set(state.offsets,i,at+8)}) yield state
+fn document_compact_placed(borrow body:Arr u8 n,borrow state:DocumentState,base:i64) -> DocumentCompactPlaced
+  = let c=bytes_le64(body,8) in let x=bytes_le64(body,16+c) in
+    let strings=document_compact_positions(body,24+c+x) in let values=document_compact_positions(body,strings.end) in
+    let rows=values.end+8 in let m=len(state.records) in let events=rows+12*m+8 in let h=document_history_len(state.events) in check m>=0 && h>=0 in
+    DocumentCompactPlaced {
+      records=arr(i in 0..m) let at=rows+12*i in check i>=0 && i<m in
+        state.records[i] with {key_at=document_compact_at(strings.offsets,bytes_le32(body,at+4),base),at=document_compact_at(values.offsets,bytes_le32(body,at+8),base)},
+      events=arr(i in 0..h) let at=events+36*i in
+        document_history_get(state.events,i) with {key_at=document_compact_at(strings.offsets,bytes_le32(body,at+24),base),
+          before_at=document_compact_at(values.offsets,bytes_le32(body,at+28),base),after_at=document_compact_at(values.offsets,bytes_le32(body,at+32),base)}}
+type DocumentCompactStrings = {status:i64,end:i64,rows:Arr Arr u8 _ _,offsets:Arr i64 _}
+fn document_compact_read_string(move state:DocumentCompactStrings,index:i64,borrow bytes:Arr u8 _) -> DocumentCompactStrings
+  = let span=document_binary_span(bytes,state.end) in if span.status!=0 || !utf8_valid(span.bytes) then state with {status=84} else
+    check index>=0 && index<len(state.rows) && index<len(state.offsets) in DocumentCompactStrings {status=0,end=span.end,rows=set(state.rows,index,span.bytes),offsets=set(state.offsets,index,state.end+8)}
+type DocumentCompactValues = {status:i64,end:i64,rows:Arr DocValue _,offsets:Arr i64 _}
+fn document_compact_read_value(move state:DocumentCompactValues,index:i64,borrow bytes:Arr u8 _,borrow shape:DocValueShape) -> DocumentCompactValues
+  = let span=document_binary_span(bytes,state.end) in if span.status!=0 then state with {status=84} else
+    let value=doc_value_decode_shaped(span.bytes,shape) in if !value.ok then state with {status=84} else
+    check index>=0 && index<len(state.rows) && index<len(state.offsets) in DocumentCompactValues {status=0,end=span.end,rows=set(state.rows,index,value.value),offsets=set(state.offsets,index,state.end+8)}
+fn document_compact_read_record(move state:DocumentBinaryRecords,index:i64,borrow bytes:Arr u8 n,borrow strings:Arr Arr u8 _ s,borrow values:Arr DocValue v,catalog:Json,borrow string_at:Arr i64 _,borrow value_at:Arr i64 _,base:i64) -> DocumentBinaryRecords
+  = let at=state.end in if at<0 || at>n || n-at<12 then state with {status=84} else
+    let c=bytes_le32(bytes,at) in let k=bytes_le32(bytes,at+4) in let d=bytes_le32(bytes,at+8) in
+    if c>=s || k>=s || d>=v then state with {status=84} else check c>=0 && c<s && k>=0 && k<s && d>=0 && d<v in
+    let collection=strings[c] in let key=strings[k] in let value=values[d] in
+    let known=c>=0 && index>0 && index-1<len(state.rows) && (check index-1>=0 && index-1<len(state.rows) in str_equal(state.rows[index-1].collection,collection)) in
+    if len(collection)<1 || len(collection)>255 || len(key)<1 || len(key)>4032 || value.kind!=6 || !known && !json_get_atom(catalog,collection).present then state with {status=84} else
+    check index>=0 && index<len(state.rows) in DocumentBinaryRecords {status=0,end=at+12,rows=set(state.rows,index,document_record_packed(collection,key,value) with {key_at=document_compact_at(string_at,k,base),at=document_compact_at(value_at,d,base)})}
+fn document_compact_read_event(move state:DocumentBinaryEvents,index:i64,borrow bytes:Arr u8 n,borrow strings:Arr Arr u8 _ s,borrow values:Arr DocValue v,revision:i64,borrow string_at:Arr i64 _,borrow value_at:Arr i64 _,base:i64) -> DocumentBinaryEvents
+  = let at=state.end in if at<0 || at>n || n-at<36 then state with {status=84} else
+    let flags=bytes_le32(bytes,at+16) in let c=bytes_le32(bytes,at+20) in let k=bytes_le32(bytes,at+24) in let b=bytes_le32(bytes,at+28) in let a=bytes_le32(bytes,at+32) in
+    if flags>13 || c>=s || k>=s || b>=v || a>=v then state with {status=84} else check c>=0 && c<s && k>=0 && k<s && b>=0 && b<v && a>=0 && a<v in
+    let event=DocumentEvent {collection=strings[c],key=strings[k],before=values[b],after=values[a],sequence=bytes_le64(bytes,at),ordinal=bytes_le64(bytes,at+8),operation=bit_and(flags,7),end=flags>=8,
+      key_at=document_compact_at(string_at,k,base),before_at=document_compact_at(value_at,b,base),after_at=document_compact_at(value_at,a,base)} in
+    if !document_event_valid(event,revision) then state with {status=84} else check index>=0 && index<len(state.rows) in
+    DocumentBinaryEvents {status=0,end=at+36,rows=set(state.rows,index,event)}
+fn document_compact_at(borrow offsets:Arr i64 m,index:i64,base:i64) -> i64
+  = if base<0 || index<0 || index>=m then -1 else check index>=0 && index<m in base+offsets[index]
+fn document_compact_decode(borrow bytes:Arr u8 n,revision:i64,options:DocumentOptions,base:i64) -> DocumentBinary
+  = if n<8 then document_binary_error() else let floor=bytes_le64(bytes,0) in
+    let catalog_span=document_binary_span(bytes,8) in let index_span=document_binary_span(bytes,catalog_span.end) in
+    let catalog=json_parse(catalog_span.bytes) in let indexes=json_parse(index_span.bytes) in
+    if floor<0 || floor>revision || catalog_span.status!=0 || index_span.status!=0 || !catalog.ok || catalog.value.kind!=6 || !indexes.ok || indexes.value.kind!=5 then document_binary_error() else
+    let sc=document_binary_count(bytes,index_span.end,8,33554432) in if sc.status!=0 then document_binary_error() else let count=sc.value in check count>=0 in
+    let strings=loop(i=0,state=DocumentCompactStrings {status=0,end=sc.end,rows=arr(i in 0..count) "",offsets=arr(i in 0..count) 0}) while state.status==0 && i<count next(i+1,document_compact_read_string(state,i,bytes)) yield state in
+    if strings.status!=0 then document_binary_error() else
+    let vc=document_binary_count(bytes,strings.end,8,50331648) in if vc.status!=0 then document_binary_error() else let count=vc.value in check count>=0 in
+    let first_value=if count>0 then doc_value_decode(document_binary_span(bytes,vc.end).bytes) else DocValueResult {ok=false,value=doc_value_null()} in
+    let shape=if first_value.ok then doc_value_shape(first_value.value) else doc_value_shape_empty() in
+    let values=loop(i=0,state=DocumentCompactValues {status=0,end=vc.end,rows=arr(i in 0..count) doc_value_null(),offsets=arr(i in 0..count) 0}) while state.status==0 && i<count next(i+1,document_compact_read_value(state,i,bytes,shape)) yield state in
+    if values.status!=0 then document_binary_error() else
+    let rc=document_binary_count(bytes,values.end,12,options.max_records) in if rc.status!=0 then document_binary_error() else let count=rc.value in check count>=0 in
+    let records=loop(i=0,state=DocumentBinaryRecords {status=0,end=rc.end,rows=arr(i in 0..count) document_record_packed("","",doc_value_null())}) while state.status==0 && i<count next(i+1,document_compact_read_record(state,i,bytes,strings.rows,values.rows,catalog.value,strings.offsets,values.offsets,base)) yield state in
+    if records.status!=0 then document_binary_error() else
+    let ec=document_binary_count(bytes,records.end,36,16777216) in if ec.status!=0 then document_binary_error() else let count=ec.value in check count>=0 in
+    let events=loop(i=0,state=DocumentBinaryEvents {status=0,end=ec.end,rows=arr(i in 0..count) document_event_packed("","",doc_value_null(),doc_value_null(),0,0)}) while state.status==0 && i<count next(i+1,document_compact_read_event(state,i,bytes,strings.rows,values.rows,revision,strings.offsets,values.offsets,base)) yield state in
+    if events.status!=0 || events.end!=n then document_binary_error() else
+    DocumentBinary {status=0,catalog=catalog.value,indexes=json_array_values(indexes.value),records=records.rows,events=events.rows,floor=floor}

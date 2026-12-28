@@ -1,0 +1,20 @@
+import "db.neo"
+
+; Test-only driver: stage a large transaction, then expose acknowledgement
+; boundaries so the external test can SIGKILL during append or after fsync.
+effect(fs,env,process,time,unsafe) fn main() -> unit
+  = let path = env_get("ZETADB_DIR") in let opened = kv_open(path.value,true) in
+    if opened.status != 0 then process_exit(2) else
+    let batch = kv_batch() in let key = ax_alloc(8) in
+    let value = arr(i in 0..8192) u8(0) in
+    let staged = loop(i = 0) while i < 512
+      next(let stored = store_i64(key,0,byte_swap64(-9223372036854775808 + i)) in
+           let added = kv_put(batch,view(key,8),value) in
+           if added != 0 then let aborted = process_exit(3) in 512 else i + 1) yield i in
+    let ready = print_out("staged\n") in
+    let committed = kv_commit(opened.db,batch) in
+    if committed != 0 then process_exit(4) else
+      let acknowledged = print_out("committed\n") in
+      let mode = env_get("ZETADB_CHECKPOINT") in let synced = if mode.present then kv_sync(opened.db) else 0 in
+      let checked = if synced != 0 then process_exit(5) else noop() in let waited = sleep_ms(10000) in
+      let closed = kv_close(opened.db) in let released = ax_release(key) in noop()
