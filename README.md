@@ -1,4 +1,10 @@
-# zetaDB
+# db
+
+Neo's document database, called zetaDB until 0.1. This branch is version 0.3,
+the `db` extension of the coming Neo 0.3.0 (`neo add db`), and needs a Neo built
+from its `main` branch until that is published. With Neo 0.2.28, use the
+[zetaDB 0.1.0 release](https://github.com/everlight-sh/zetadb/releases/tag/v0.1.0)
+and its source.
 
 A standalone collection/document database written entirely in Neo. Collections,
 JSON documents, computed fields, maintained collections, indexes, transactions,
@@ -22,8 +28,8 @@ for Linux x86-64, Linux ARM64 or macOS ARM64. Verify the archive against
 
 ### Build from source
 
-The release uses [Neo 0.2.28](https://github.com/everlight-sh/neo/releases/tag/v0.2.28),
-Clang and a linker. The tests and benchmarks need Python 3.11 or newer.
+The 0.1.0 release uses [Neo 0.2.28](https://github.com/everlight-sh/neo/releases/tag/v0.2.28);
+this source needs the Neo of its `main` branch. Both need Clang and a linker. The tests and benchmarks need Python 3.11 or newer.
 Set `NEO_HOME` to an extracted compiler release to select it explicitly.
 Otherwise, `./neo` prefers the version named in `.neo-version` under
 `~/.neo/versions/`, then tries `../neo`, `../axon` and `~/.neo`.
