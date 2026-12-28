@@ -11,14 +11,16 @@ def port_free():
     with socket.socket() as s: s.bind(('127.0.0.1', 0)); return s.getsockname()[1]
 PROC = Path('/proc').is_dir()
 def children(pid):
+    """Its running children; one that has ended and is not yet collected is none."""
     found = []
     if not PROC:
-        rows = [line.split() for line in subprocess.run(['ps', '-axo', 'pid=,ppid='], capture_output=True, text=True, check=True).stdout.splitlines()]
-        return [int(child) for child, parent in rows if int(parent) == pid]
+        rows = [line.split() for line in subprocess.run(['ps', '-axo', 'pid=,ppid=,stat='], capture_output=True, text=True, check=True).stdout.splitlines()]
+        return [int(child) for child, parent, state, *_ in rows if int(parent) == pid and state[0] != 'Z']
     for entry in Path('/proc').iterdir():
         if entry.name.isdigit():
             try:
-                if int((entry/'stat').read_text().rsplit(')', 1)[1].split()[1]) == pid: found.append(int(entry.name))
+                state, parent = (entry/'stat').read_text().rsplit(')', 1)[1].split()[:2]
+                if int(parent) == pid and state != 'Z': found.append(int(entry.name))
             except OSError: pass
     return found
 def exists(pid):
@@ -48,9 +50,14 @@ class Server:
         if not connection: c.close()
         return value
     def owner(self):
-        """The keeper's child: the process that has the database's lock."""
-        for c in children(self.process.pid):
-            for k in children(c): return k
+        """The keeper's child: the process that has the database's lock. Where it
+        was killed the keeper starts another one, at once."""
+        deadline = time.time()+5
+        while time.time() < deadline:
+            for c in children(self.process.pid):
+                for k in children(c): return k
+            time.sleep(.002)
+        raise AssertionError('no owner process after 5 seconds')
     def stop(self, sig=signal.SIGTERM):
         self.process.send_signal(sig); self.process.wait(20)
         deadline = time.time()+5
@@ -119,12 +126,15 @@ def fresh(s):
     for path, body in (('/list?in=notes&at=&n=0', None), ('/list?in=notes&at=&n=10001', None), ('/find?in=notes&n=5', {'v': {'$no': 1}})):
         assert {g['status'] for g in everywhere(path, body)} == {22}, path
     # Readers never see less than what was confirmed before they asked, while
-    # owners are killed.
-    confirmed, reads, done = [0], [0], threading.Event()
+    # owners are killed. A read that the server handles together with a save gets
+    # that save's 500 when the owner dies before the disk has it: it could show
+    # what was never saved. At most once for each reader and kill.
+    confirmed, reads, refused, done = [0], [0], [], threading.Event()
     assert s.call('/set?id=clock&v=0')['status'] == 0
     def reader(link):
         while not done.is_set():
             before = confirmed[0]; got = s.call('/get?id=clock', connection=link)
+            if got == {'status': 111}: refused.append(got); continue
             assert got['status'] == 0 and got['v'] >= before, (got, before); reads[0] += 1
     with cf.ThreadPoolExecutor(9) as pool:
         jobs = [pool.submit(reader, link) for link in links[:8]]
@@ -136,6 +146,7 @@ def fresh(s):
             time.sleep(.002)
         done.set(); [j.result() for j in jobs]
     assert reads[0] > 500 and confirmed[0] > 100, (reads, confirmed)
+    assert kills >= 3 and len(refused) <= 8*kills, (len(refused), kills)
     s.tree = [p for p in s.tree if exists(p)]+[s.owner()]
     return reads[0]
 
@@ -201,7 +212,7 @@ def main():
         threads = [threading.Thread(target=writer, args=(n,)) for n in range(8)]
         for t in threads: t.start()
         for _ in range(8):
-            time.sleep(.25); owner = s.owner(); assert owner; os.kill(owner, signal.SIGKILL)
+            time.sleep(.25); os.kill(s.owner(), signal.SIGKILL)
         time.sleep(.5); stopping.set(); [t.join() for t in threads]
         for n, i in confirmed.items():
             assert s.call(f'/get?id=w{n}')['value']['v'] >= i, (n, i)
