@@ -30,9 +30,10 @@ import "std:process_slot"
 
 sealed type Db = { path:Arr u8 _,memory:i64 }
 fn db(path:Arr u8 n) -> Db = Db { path=path,memory=0 }
-; The database keeps all its documents in memory. It may use a third of the
-; memory that the machine or container has, 128 MB at least, or as many
-; megabytes as the program says: db_memory(db("data"),2048). At that limit a
+; The documents are read from the file; a table of rows and the indexes are in
+; memory. They may use a third of the memory that the machine or container has,
+; 128 MB at least, or as many megabytes as the program says:
+; db_memory(db("data"),2048). At that limit a
 ; write that would make the database larger returns status 27. Reading, deleting
 ; and opening the database go on. The call that opens it decides, which is
 ; db_share when that is used.

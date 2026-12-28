@@ -100,25 +100,32 @@ A write that returns status 0 is on disk. `db_get`, `db_list`, `db_count` and
 saves of one document take the same time in a large collection as in a small
 one, so choose keys in the order you show records: a time that counts down puts
 new ones first. `db_find` looks at every document unless the filter's field has
-an index (`create_index`). Some writes copy the table of rows, so they get
-slower as the database grows: every write when there is an index (14 ms with
-300,000 small documents), and the first save after a delete (16 ms with 300,000,
-55 ms with a million).
+an index (`create_index`). An index does not slow saves down noticeably: with a
+million small documents a save or a delete takes about 0.2 ms with a unique
+index and without one.
 
-The database keeps all its documents in memory. It may use a third of the memory
-that the machine, container or service has, but at least 128 MB, so a machine
-with 8 GB has room for some 5 million documents of 70 bytes. Where that memory
-cannot be told (macOS) the limit is 1 GB. `db_memory(db("data"),2048)` sets
-another limit, in megabytes; with `db_share` it is the store given to that call
-that counts. At the limit a write that would make the database larger returns
-status 27. Reading, deleting, saving a smaller document and opening the database
-go on, also with a limit that was lowered or on a smaller machine.
+Documents stay in the file and the system reads them from there, so a database
+may be larger than the memory. What is in memory is the table of rows and the
+indexes, about 500 bytes for each document, and the documents written since the
+file was opened or compacted, up to a point where they too are read from the file.
+200,000 documents of 3 KB, a file of 600 MB, need some 120 MB. For very small
+documents that table is larger than the documents.
+
+A database may use a third of the memory that the machine, container or service
+has, but at least 128 MB, so a machine with 8 GB has room for some 5 million
+documents. Where that memory cannot be told (macOS) the limit is 1 GB.
+`db_memory(db("data"),2048)` sets another limit, in megabytes; with `db_share`
+it is the store given to that call that counts. At the limit a write that would
+make the database larger returns status 27. Reading, deleting, saving a smaller
+document and opening the database go on, also with a limit that was lowered or
+on a smaller machine.
 `db_command(store,json_parse("{\"op\":\"stats\"}").value)` tells the size
-(`residentEstimate`) and the limit (`memoryLimit`) in bytes. The estimate is
-within about a fifth of what was measured; compacting takes up to 2.5 times as much for
-a moment, which is why the limit is only a third. With a million small documents opening
-takes 0.7 s, and compacting, which happens now and then, holds up requests for
-1.1 s. The most is 16,777,216 documents.
+(`residentEstimate`) and the limit (`memoryLimit`) in bytes. The estimate leaves
+out the pages of the file that the system keeps, which it takes back when memory
+is short. Compacting takes up to 2.5 times the estimate for a moment, which is why the
+limit is only a third. With a million small documents opening takes 0.3 to 0.7 s, and
+compacting, which happens now and then, holds up requests for about 1 s.
+The most is 16,777,216 documents.
 
 One process has the files open. A server with several workers calls
 `db_share(store)` once before it starts them, in its startup hook for example.
@@ -251,12 +258,12 @@ blocks to map. A new file starts at 256 KiB. A checkpoint gives back the
 unused reserve, so the file ends within 4 KiB of its last frame until the next
 commit grows it again.
 
-This is still an in-memory document engine backed by a durable journal. It has
-no page-backed B+tree, background checkpointing or bounded-memory disk scans
-yet. Record tables and indexes can still
-need whole-buffer copies/rebuilds. Limits are the memory limit above, a 256 MiB
-transaction frame, 16 MiB document and 1,024 retained revisions, or fewer once
-these take a quarter of the memory limit. The estimate is not a hard RSS cap.
+The rows and the indexes are in memory; the documents are read through a mapping
+of the durable journal. There is no page-backed B+tree or background
+checkpointing, so opening reads the whole file. Limits are the memory limit
+above, a 256 MiB transaction frame, 16 MiB document and 1,024 retained
+revisions, or fewer once these take a quarter of the memory limit. The estimate
+is not a hard RSS cap.
 A checkpoint, a compacted file or a backup holds the whole database in one
 frame, which may be larger than 256 MiB; earlier versions cannot open such a file.
 

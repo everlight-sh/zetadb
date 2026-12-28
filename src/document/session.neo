@@ -38,10 +38,9 @@ fn document_session_read(borrow session:DocumentSession,borrow command:Json,borr
 effect(fs,unsafe) fn document_session_point_file(borrow session:DocumentSession) -> Arr u8 _
   = let end=session.db.end in
     if len(session.point_file)>0 then session.point_file else
-    if !session.db.reserved || end<128 || end>268435456 || end>session.db.options.max_memory/2 then "" else
-    let fd=document_fd(session.db) in let positioned=rt_seek(fd,0) in
-    if positioned<0 then "" else let loaded=document_read_bytes(fd,end) in
-    if !loaded.ok || len(loaded.value)!=end || !document_reference_frames_valid(loaded.value,128,end) then "" else loaded.value
+    if !session.db.reserved || end<128 || end>268435456 then "" else
+    let file=document_file(document_fd(session.db),end) in
+    if len(file.bytes)!=end || !document_reference_frames_valid(file.bytes,128,end) then "" else file.bytes
 effect(fs,unsafe) fn document_session_point(borrow session:DocumentSession,borrow command:Json) -> DocumentStep
   = let fallback=DocumentStep {session=session,result=doc_error( -7)} in
     if session.point_reads>=4 || json_get_atom(command,"snapshot").present || json_get_atom(command,"transaction").present then fallback else

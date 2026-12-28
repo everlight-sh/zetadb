@@ -5,6 +5,7 @@ import "compact.neo"
 import "checksum.neo"
 import "reference.neo"
 import "std:fs"
+import "std:mapped"
 import "std:process_slot"
 
 ; AXDOC001 is an independent collection/document storage format. No KvDB,
@@ -139,7 +140,7 @@ effect(fs,unsafe) fn document_capacity_fill(fd:i64,from:i64,capacity:i64) -> i64
 ; 1.7 to 2.1 times was measured for documents of 70 to 1,100 bytes.
 fn document_state_size(state:DocumentState) -> i64
   = len(state.catalog.raw)+document_indexes_bytes(state.indexes)+document_read_cache_bytes(state.read)+
-    2*state.record_bytes+8*bitset_storage_words(state.deleted)+
+    2*state.record_bytes-state.mapped+8*bitset_storage_words(state.deleted)+
     document_history_bytes(state.events)
 fn document_state_optional_bytes(borrow state:DocumentState) -> i64
   = document_read_cache_bytes(state.read)
@@ -258,6 +259,12 @@ fn document_commit_record_bytes(borrow before:DocumentState,borrow tx:DocumentTx
         match position {None=>delta,Some(at)=>if at<0 || at>=n || at>=m then delta else check at>=0 && at<n && at<m in
           delta+document_record_bytes(tx.records[at])-document_record_bytes(before.records[at])}) yield delta in
     before.record_bytes+changed+(sum(i in n..m) check i>=0 && i<m in document_record_bytes(tx.records[i]))
+fn document_commit_mapped(borrow before:DocumentState,borrow tx:DocumentTx) -> i64
+  = let n=len(before.records) in let end=before.mapped_end in
+    if !tx.prefix_preserved || len(tx.records)<n then document_records_mapped(tx.records,end) else if end==0 then 0 else
+    loop(position=bitset_next(tx.dirty,0),left=before.mapped) while option_is_some::<i64>(position)
+      next(match position {None=>None::<i64>(),Some(at)=>bitset_next(tx.dirty,at+1)},
+        match position {None=>left,Some(at)=>if at<0 || at>=n then left else check at>=0 && at<n in left-document_record_mapped(before.records[at],end)}) yield left
 ; Absolute offsets of each event's key and value bytes inside a journal body
 ; (AXDTB003), or inside a put frame, where the image before an
 ; insert is the frame's null byte and a replacement keeps the offset the
@@ -323,7 +330,7 @@ private fn document_recovered_state(previous:DocumentState,records:Arr DocumentR
   = let read=document_read_cache(records) in let built=document_indexes_build(records,catalog) in
     if document_positions_len(read.positions)!=len(records) || built.status!=0 then DocumentRecovery {status=84,state=previous,end=0} else
     DocumentRecovery {status=0,end=0,state=DocumentState {revision=sequence,catalog=catalog,records=records,deleted=bitset_empty(),indexes=built.indexes,
-      events=events,floor=floor,read=read,record_bytes=document_records_bytes(records),absent=doc_object()}}
+      events=events,floor=floor,read=read,record_bytes=document_records_bytes(records),absent=doc_object(),mapped=0,mapped_end=0}}
 fn document_apply_payload(previous:DocumentState,payload:Json,sequence:i64) -> DocumentRecovery
   = let events=document_events_parse(json_array_values(doc_field(payload,"events"))) in let catalog=doc_field(payload,"catalog") in let indexes=doc_field(payload,"indexes") in let floor=json_int(doc_field(payload,"floor")) in
     if payload.kind!=6 || catalog.kind!=6 || indexes.kind!=5 || doc_field(payload,"events").kind!=5 || !floor.ok || floor.value<previous.floor || floor.value>sequence then
@@ -413,6 +420,33 @@ effect(fs,unsafe) fn document_read_bytes(fd:i64,size:i64) -> BytesResult
     if result.status!=0 then bytes_error(result.status,"document read failed",result.at) else bytes_ok(byte_slice(buffer,0,result.at))
 ; A file that still ends with a finished frame was not cut short: the length that
 ; runs past its end is damaged, and later commits must not be dropped.
+; A file and its first bytes: a mapping, or for a small file a copy. A read
+; beyond them goes to the file.
+type DocumentFile = {fd:i64,bytes:Arr u8 _,mapped:bool}
+private fn document_mapped_least() -> i64 = 1048576
+effect(fs,unsafe) fn document_file(fd:i64,size:i64) -> DocumentFile
+  = let none=DocumentFile {fd=fd,bytes="",mapped=false} in if fd<0 || size<=0 then none else
+    let view=if size>=document_mapped_least() then mapped_range(fd,0,size) else bytes_error(22,"small",0) in
+    if view.ok then none with {bytes=view.value,mapped=true} else if size>document_mapped_least() || rt_seek(fd,0)<0 then none else
+    let bytes=document_read_bytes(fd,size) in if bytes.ok then none with {bytes=bytes.value} else none
+; size bytes at a place, or as many as the file has.
+effect(fs,unsafe) fn document_file_read(borrow file:DocumentFile,at:i64,size:i64) -> BytesResult
+  = if at>=0 && size>=0 && size<=len(file.bytes)-at then bytes_ok(byte_slice(file.bytes,at,at+size)) else
+    if rt_seek(file.fd,at)<0 then bytes_error(5,"document seek failed",at) else document_read_bytes(file.fd,size)
+fn document_file_mapped(borrow file:DocumentFile,move recovery:DocumentRecovery) -> DocumentRecovery
+  = if !file.mapped || recovery.status!=0 then recovery else let end=recovery.end in let known=len(file.bytes) in
+    recovery with {state=document_state_with_mapped(recovery.state,if end<known then end else known)}
+; Once enough was written since the last time, the documents of that part of
+; the file are read from it too. Every row is looked at, so the more there are,
+; the longer it waits; the memory that waits stays a small part of the whole.
+private fn document_map_step(rows:i64) -> i64 = if rows<262144 then 8388608 else 32*rows
+effect(fs,unsafe) fn document_map_written(move db:DocumentDB) -> DocumentDB
+  = let from=db.snapshot.state.mapped_end in let end=db.end in
+    if db.status!=0 || db.poison!=0 || end-from<document_map_step(len(db.snapshot.state.records)) || document_fd(db)<0 then db else
+    let base=from/65536*65536 in let view=mapped_range(document_fd(db),base,end-base) in if !view.ok then db else
+    document_mapped_db(db,DocumentMapping {view=view.value,base=base,from=from,end=end},end)
+private fn document_mapped_db(move db:DocumentDB,borrow map:DocumentMapping,mapped_end:i64) -> DocumentDB
+  = db with {snapshot=document_snapshot_mapped(db.snapshot,map,mapped_end)}
 effect(fs,unsafe) fn document_tail_finished(fd:i64,size:i64,from:i64) -> bool
   = if size-from<48 then false else
     let positioned=rt_seek(fd,size-16) in let footer=document_read_bytes(fd,16) in
@@ -432,32 +466,32 @@ private fn document_put_follows(borrow header:Arr u8 _,borrow magic:Arr u8 _,fre
     if free then !four && !str_equal(magic,"AXDTB004") else five==str_equal(magic,"AXDTB005")
 ; The put frame at a place, or valid=false for anything else, which the caller
 ; reads again and judges.
-effect(fs,unsafe) fn document_put_frame_read(fd:i64,at:i64,size:i64,borrow magic:Arr u8 _,free:bool,sequence:i64,options:DocumentOptions) -> DocumentPutFrame
+effect(fs,unsafe) fn document_put_frame_read(borrow file:DocumentFile,at:i64,size:i64,borrow magic:Arr u8 _,free:bool,sequence:i64,options:DocumentOptions) -> DocumentPutFrame
   = let none=DocumentPutFrame {valid=false,magic="",sequence=0,body=""} in
     if at<0 || size-at<48 then none else
-    let positioned=rt_seek(fd,at) in let header=document_read_bytes(fd,32) in
-    if positioned<0 || !header.ok || len(header.value)!=32 || !document_put_magic(byte_slice(header.value,0,8)) || !document_put_follows(header.value,magic,free) || bytes_le64(header.value,16)!=sequence then none else
+    let header=document_file_read(file,at,32) in
+    if !header.ok || len(header.value)!=32 || !document_put_magic(byte_slice(header.value,0,8)) || !document_put_follows(header.value,magic,free) || bytes_le64(header.value,16)!=sequence then none else
     let length=bytes_le64(header.value,8) in if length<0 || length>options.max_transaction || length>size-at-48 then none else
-    let body=document_read_bytes(fd,length) in let footer=document_read_bytes(fd,16) in
+    let body=document_file_read(file,at+32,length) in let footer=document_file_read(file,at+32+length,16) in
     if !body.ok || !footer.ok || len(body.value)!=length || len(footer.value)!=16 || bytes_le64(footer.value,0)!=length+48 ||
       !str_equal(byte_slice(footer.value,8,16),"AXDONE01") || document_frame_hash(byte_slice(header.value,0,24),body.value)!=bytes_le64(header.value,24) then none else
     DocumentPutFrame {valid=true,magic=byte_slice(header.value,0,8),sequence=sequence,body=body.value}
-effect(fs,unsafe) fn document_recover_puts(fd:i64,size:i64,options:DocumentOptions,borrow state:DocumentState,first:DocumentPutFrame,at:i64) -> DocumentRecovery
+effect(fs,unsafe) fn document_recover_puts(borrow file:DocumentFile,size:i64,options:DocumentOptions,borrow state:DocumentState,first:DocumentPutFrame,at:i64) -> DocumentRecovery
   = let before=document_state_dense(state) in let magic=first.magic in let indexed=!str_equal(magic,"AXDTB005") in let free=len(before.indexes)==0 in let entries=document_indexes_entries(before.indexes) in
     if !indexed && entries!=0 || str_equal(magic,"AXDTB004") && entries==0 then DocumentRecovery {status=84,state=before,end=0} else
     let bulk=DocumentBulk {status=0,catalog=before.catalog,pending=vec_empty::<DocChange>(),prefix_preserved=false,dirty=bitset_empty(),base_count=len(before.records),
       rows=document_rows_from(before.records,len(before.records)/8+8),positions=before.read.positions} in
     loop(at=at,frame=first,replay=DocumentPutReplay {status=0,sequence=before.revision,floor=before.floor,events=before.events,gone=0,bulk=bulk})
       while frame.valid && replay.status==0 next(at+len(frame.body)+48,
-        document_put_frame_read(fd,at+len(frame.body)+48,size,magic,free,frame.sequence+1,options),
+        document_put_frame_read(file,at+len(frame.body)+48,size,magic,free,frame.sequence+1,options),
         document_put_replay_step(replay,frame,at+32))
       yield document_put_replay_done(before,replay,indexed) with {end=at}
-effect(fs,unsafe) fn document_recover_from(fd:i64,size:i64,start:i64,options:DocumentOptions,repair:bool,initial:DocumentRecovery) -> DocumentRecovery
+effect(fs,unsafe) fn document_recover_from(borrow file:DocumentFile,size:i64,start:i64,options:DocumentOptions,repair:bool,initial:DocumentRecovery) -> DocumentRecovery
   = loop(result=initial) while result.status==0 && result.end<size
-      next(if size-result.end<32 then if !repair then DocumentRecovery {status=84,state=result.state,end=result.end} else let truncated=rt_truncate(fd,result.end) in
+      next(if size-result.end<32 then if !repair then DocumentRecovery {status=84,state=result.state,end=result.end} else let truncated=rt_truncate(file.fd,result.end) in
         DocumentRecovery { status=if truncated<0 then 5 else 0,state=result.state,end=size } else
-        let positioned=rt_seek(fd,result.end) in let header=document_read_bytes(fd,32) in
-        if positioned<0 || !header.ok || len(header.value)!=32 then DocumentRecovery { status=5,state=result.state,end=size } else
+        let header=document_file_read(file,result.end,32) in
+        if !header.ok || len(header.value)!=32 then DocumentRecovery { status=5,state=result.state,end=size } else
         let length=bytes_le64(header.value,8) in let sequence=bytes_le64(header.value,16) in
         let magic=str_slice(header.value,0,8) in let compact=str_equal(magic,"AXDSB004") in let put_delta=document_put_magic(magic) in let word_hash=put_delta || compact || str_equal(magic,"AXDTB003") || str_equal(magic,"AXDSB003") in let packed=word_hash || str_equal(magic,"AXDTB002") || str_equal(magic,"AXDSB002") in let binary=packed || str_equal(magic,"AXDTB001") || str_equal(magic,"AXDSB001") in
         let checkpoint=(str_equal(magic,"AXDSNP01") || str_equal(magic,"AXDSB001") || str_equal(magic,"AXDSB002") || str_equal(magic,"AXDSB003") || compact) && result.end==start in
@@ -467,16 +501,16 @@ effect(fs,unsafe) fn document_recover_from(fd:i64,size:i64,start:i64,options:Doc
         if (!str_equal(magic,"AXDTX001") && !str_equal(magic,"AXDTB001") && !str_equal(magic,"AXDTB002") && !str_equal(magic,"AXDTB003") && !put_delta && !checkpoint && !reference) || length<0 || length>(if checkpoint || reference then document_checkpoint_maximum() else options.max_transaction) ||
           (!checkpoint && !reference && sequence!=result.state.revision+1) || (reference && sequence!=result.state.revision) || sequence<0 then
           DocumentRecovery { status=84,state=result.state,end=size } else
-        if length>size-result.end-48 then if !repair || document_tail_finished(fd,size,result.end) then DocumentRecovery {status=84,state=result.state,end=size} else let truncated=rt_truncate(fd,result.end) in
+        if length>size-result.end-48 then if !repair || document_tail_finished(file.fd,size,result.end) then DocumentRecovery {status=84,state=result.state,end=size} else let truncated=rt_truncate(file.fd,result.end) in
           DocumentRecovery { status=if truncated<0 then 5 else 0,state=result.state,end=size } else
-        let body=document_read_bytes(fd,length) in let footer=document_read_bytes(fd,16) in
+        let body=document_file_read(file,result.end+32,length) in let footer=document_file_read(file,result.end+32+length,16) in
         let parsed=json_parse(if binary || reference then "null" else body.value) in
         if !body.ok || !footer.ok || len(body.value)!=length || len(footer.value)!=16 then DocumentRecovery { status=5,state=result.state,end=size } else
         if !parsed.ok || bytes_le64(footer.value,0)!=length+48 || !str_equal(str_slice(footer.value,8,16),"AXDONE01") ||
           (if word_hash || reference then document_frame_hash(str_slice(header.value,0,24),body.value) else document_checksum(concat(str_slice(header.value,0,24),body.value)))!=bytes_le64(header.value,24) then DocumentRecovery { status=84,state=result.state,end=size } else
         if reference then DocumentRecovery {status=0,state=result.state,end=result.end+length+48} else
         let dump=parsed.value in
-        let applied=if put_delta then document_recover_puts(fd,size,options,result.state,DocumentPutFrame {valid=true,magic=magic,sequence=sequence,body=body.value},result.end)
+        let applied=if put_delta then document_recover_puts(file,size,options,result.state,DocumentPutFrame {valid=true,magic=magic,sequence=sequence,body=body.value},result.end)
           else if binary then document_apply_binary(result.state,(if compact then document_compact_decode(body.value,sequence,options,result.end+32) else document_binary_decode(body.value,sequence,options,checkpoint,packed,result.end+32)),sequence,checkpoint) else if !checkpoint then document_apply_payload(result.state,dump,sequence) else
           if doc_field(dump,"catalog").kind!=6 || doc_field(dump,"records").kind!=5 || doc_field(dump,"indexes").kind!=5 || doc_field(dump,"events").kind!=5 then DocumentRecovery { status=84,state=result.state,end=0 } else
           document_recovered_state(document_empty(),document_records_parse(json_array_values(doc_field(dump,"records"))),doc_field(dump,"catalog"),
@@ -485,99 +519,99 @@ effect(fs,unsafe) fn document_recover_from(fd:i64,size:i64,start:i64,options:Doc
         ; documents, and must not keep anyone from reading or deleting old ones.
         if document_live_count(applied.state)>options.max_records then DocumentRecovery { status=27,state=result.state,end=size }
         else DocumentRecovery { status=applied.status,state=applied.state,end=if put_delta then applied.end else result.end+length+48 }) yield result
-effect(fs,unsafe) fn document_recover_range(fd:i64,size:i64,start:i64,options:DocumentOptions,repair:bool) -> DocumentRecovery
-  = document_recover_from(fd,size,start,options,repair,DocumentRecovery {status=0,state=document_empty(),end=start})
-effect(fs,unsafe) fn document_recover(fd:i64,size:i64,options:DocumentOptions) -> DocumentRecovery
-  = document_recover_range(fd,size,40,options,true)
+effect(fs,unsafe) fn document_recover_range(borrow file:DocumentFile,size:i64,start:i64,options:DocumentOptions,repair:bool) -> DocumentRecovery
+  = document_recover_from(file,size,start,options,repair,DocumentRecovery {status=0,state=document_empty(),end=start})
+effect(fs,unsafe) fn document_recover(borrow file:DocumentFile,size:i64,options:DocumentOptions) -> DocumentRecovery
+  = document_recover_range(file,size,40,options,true)
 type DocumentReservedScan = {result:DocumentRecovery,done:bool}
-effect(fs,unsafe) fn document_reserved_scan(fd:i64,size:i64,options:DocumentOptions,previous:DocumentRecovery) -> DocumentReservedScan
+effect(fs,unsafe) fn document_reserved_scan(borrow file:DocumentFile,size:i64,options:DocumentOptions,previous:DocumentRecovery) -> DocumentReservedScan
   = let remaining=size-previous.end in
     if remaining==0 then DocumentReservedScan {result=previous,done=true} else
-    let positioned=rt_seek(fd,previous.end) in let header=document_read_bytes(fd,if remaining<32 then remaining else 32) in
-    if positioned<0 || !header.ok then DocumentReservedScan {result=previous with {status=5},done=true} else
+    let header=document_file_read(file,previous.end,if remaining<32 then remaining else 32) in
+    if !header.ok then DocumentReservedScan {result=previous with {status=5},done=true} else
     let zero=loop(i=0,valid=true) while valid && i<len(header.value) next(i+1,check i>=0 && i<len(header.value) in header.value[i]==u8(0)) yield valid in
     if zero then DocumentReservedScan {result=previous,done=true} else
     if remaining<48 || len(header.value)!=32 then DocumentReservedScan {result=previous with {status=84},done=true} else
     let length=bytes_le64(header.value,8) in
     if length<0 || length>document_checkpoint_maximum() || length>remaining-48 then DocumentReservedScan {result=previous with {status=84},done=true} else
-    let applied=document_recover_from(fd,previous.end+length+48,128,options,false,previous) in
+    let applied=document_recover_from(file,previous.end+length+48,128,options,false,previous) in
     DocumentReservedScan {result=applied,done=applied.status!=0}
-effect(fs,unsafe) fn document_reserved_salvage(fd:i64,size:i64,options:DocumentOptions,previous:DocumentRecovery) -> DocumentRecovery
+effect(fs,unsafe) fn document_reserved_salvage(borrow file:DocumentFile,size:i64,options:DocumentOptions,previous:DocumentRecovery) -> DocumentRecovery
   = loop(scan=DocumentReservedScan {result=previous,done=false}) while !scan.done && scan.result.status==0
-      next(document_reserved_scan(fd,size,options,scan.result)) yield scan.result
+      next(document_reserved_scan(file,size,options,scan.result)) yield scan.result
 ; A positive hint points to a complete reference checkpoint. A negative
 ; hint points to a lazy checkpoint inside a checksummed history-tag frame.
 ; Older readers ignore negative hints and recover the same journal prefix.
 type DocumentCheckpointHint = {status:i64,end:i64,revision:i64,at:i64,lazy:bool}
-effect(fs,unsafe) fn document_reference_hint(fd:i64,roots:DocumentRoot,allow_lazy:bool) -> DocumentCheckpointHint
+effect(fs,unsafe) fn document_reference_hint(borrow file:DocumentFile,roots:DocumentRoot,allow_lazy:bool) -> DocumentCheckpointHint
   = let invalid=DocumentCheckpointHint {status=84,end=roots.end,revision=roots.revision,at=0,lazy=false} in
-    let positioned=rt_seek(fd,120) in let hint=document_read_bytes(fd,8) in
-    let signed=if positioned<0 || !hint.ok || len(hint.value)!=8 then 0 else bytes_le64(hint.value,0) in
+    let hint=document_file_read(file,120,8) in
+    let signed=if !hint.ok || len(hint.value)!=8 then 0 else bytes_le64(hint.value,0) in
     if signed<0 && (!allow_lazy || signed== -9223372036854775808) then invalid else
     let lazy=signed<0 in let at=if lazy then 0-signed else signed in
     if at<128 || at>roots.end-48 then invalid else
-    let positioned=rt_seek(fd,at) in let header=document_read_bytes(fd,32) in
-    if positioned<0 || !header.ok || len(header.value)!=32 ||
+    let header=document_file_read(file,at,32) in
+    if !header.ok || len(header.value)!=32 ||
       !str_equal(byte_slice(header.value,0,8),if lazy then "AXDSH005" else "AXDSR005") then invalid else
     let length=bytes_le64(header.value,8) in let revision=bytes_le64(header.value,16) in
     if length<40 || length>roots.end-at-48 || revision<0 || revision>roots.revision then invalid else
     DocumentCheckpointHint {status=0,end=at+length+48,revision=revision,at=at,lazy=lazy}
-effect(fs,unsafe) fn document_recover_reserved(fd:i64,roots:DocumentRoot,options:DocumentOptions) -> DocumentRecovery
-  = let hint=document_reference_hint(fd,roots,false) in
-    if hint.status!=0 || hint.end>268435456 then document_recover_range(fd,roots.end,128,options,false) else
-    let frame=hint.at in let positioned=rt_seek(fd,0) in let file=document_read_bytes(fd,hint.end) in
-    if positioned<0 || !file.ok || len(file.value)!=hint.end then document_recover_range(fd,roots.end,128,options,false) else
-    let bytes=file.value in let length=hint.end-frame-48 in let body=byte_slice(bytes,frame+32,frame+32+length) in
+effect(fs,unsafe) fn document_recover_reserved(borrow file:DocumentFile,roots:DocumentRoot,options:DocumentOptions) -> DocumentRecovery
+  = let hint=document_reference_hint(file,roots,false) in
+    if hint.status!=0 || hint.end>268435456 && hint.end>len(file.bytes) then document_recover_range(file,roots.end,128,options,false) else
+    let frame=hint.at in let whole=document_file_read(file,0,hint.end) in
+    if !whole.ok || len(whole.value)!=hint.end then document_recover_range(file,roots.end,128,options,false) else
+    let bytes=whole.value in let length=hint.end-frame-48 in let body=byte_slice(bytes,frame+32,frame+32+length) in
     let complete=bytes_le64(bytes,frame+32+length)==length+48 && str_equal(byte_slice(bytes,frame+40+length,frame+48+length),"AXDONE01") &&
       document_frame_hash(byte_slice(bytes,frame,frame+24),body)==bytes_le64(bytes,frame+24) in
-    if !complete || !document_reference_frames_valid(bytes,128,frame) then document_recover_range(fd,roots.end,128,options,false) else
+    if !complete || !document_reference_frames_valid(bytes,128,frame) then document_recover_range(file,roots.end,128,options,false) else
     let decoded=document_reference_decode(bytes,frame,body,hint.revision,options) in
     let applied=document_apply_binary(document_empty(),decoded,hint.revision,true) in
     if applied.status!=0 then DocumentRecovery {status=applied.status,state=document_empty(),end=hint.end} else
     let state=applied.state in
     if document_live_count(state)>options.max_records then DocumentRecovery {status=27,state=document_empty(),end=hint.end} else
-    document_recover_from(fd,roots.end,128,options,false,DocumentRecovery {status=0,state=state,end=hint.end})
+    document_recover_from(file,roots.end,128,options,false,DocumentRecovery {status=0,state=state,end=hint.end})
 ; Journal frame starts from 128 up to limit, read from headers only. Lazy open
 ; uses them to verify just the frames holding the bytes it decodes.
 type DocumentFrames = {status:i64,at:i64,starts:Vec<i64>}
-effect(fs,unsafe) fn document_frame_step(fd:i64,limit:i64,maximum:i64,move frames:DocumentFrames) -> DocumentFrames
-  = let at=frames.at in let positioned=rt_seek(fd,at) in let header=document_read_bytes(fd,32) in
-    let length=if positioned<0 || !header.ok || len(header.value)!=32 then -1 else bytes_le64(header.value,8) in
+effect(fs,unsafe) fn document_frame_step(borrow file:DocumentFile,limit:i64,maximum:i64,move frames:DocumentFrames) -> DocumentFrames
+  = let at=frames.at in let header=document_file_read(file,at,32) in
+    let length=if !header.ok || len(header.value)!=32 then -1 else bytes_le64(header.value,8) in
     if length<0 || length>limit-at-48 || vec_len(frames.starts)>=maximum then frames with {status=84} else
     DocumentFrames {status=0,at=at+length+48,starts=vec_push(frames.starts,at)}
-effect(fs,unsafe) fn document_frame_starts(fd:i64,limit:i64,maximum:i64) -> DocumentFrames
-  = loop(frames=DocumentFrames {status=0,at=128,starts=vec_empty::<i64>()}) while frames.status==0 && frames.at<limit next(document_frame_step(fd,limit,maximum,frames)) yield frames
+effect(fs,unsafe) fn document_frame_starts(borrow file:DocumentFile,limit:i64,maximum:i64) -> DocumentFrames
+  = loop(frames=DocumentFrames {status=0,at=128,starts=vec_empty::<i64>()}) while frames.status==0 && frames.at<limit next(document_frame_step(file,limit,maximum,frames)) yield frames
 ; One verified frame held in memory while decoding the rows it contains.
 type DocumentLoadedFrame = {start:i64,bytes:Arr u8 _}
-effect(fs,unsafe) fn document_load_frame(fd:i64,borrow starts:Vec<i64>,limit:i64,at:i64,size:i64) -> DocumentLoadedFrame
+effect(fs,unsafe) fn document_load_frame(borrow file:DocumentFile,borrow starts:Vec<i64>,limit:i64,at:i64,size:i64) -> DocumentLoadedFrame
   = let count=vec_len(starts) in
     let index=loop(low=0,high=count) while low<high next(
       let mid=low+(high-low)/2 in if (match vec_get(starts,mid) {Some(v)=>v,None=>0})<=at then mid+1 else low,
       let mid=low+(high-low)/2 in if (match vec_get(starts,mid) {Some(v)=>v,None=>0})<=at then high else mid) yield low-1 in
     let start=match vec_get(starts,index) {Some(v)=>v,None=> -1} in let finish=match vec_get(starts,index+1) {Some(v)=>v,None=>limit} in
     if start<128 || at<start+32 || at+size>finish-16 then DocumentLoadedFrame {start= -1,bytes=""} else
-    let positioned=rt_seek(fd,start) in let bytes=document_read_bytes(fd,finish-start) in
-    if positioned<0 || !bytes.ok || len(bytes.value)!=finish-start || !document_reference_frames_valid(bytes.value,0,finish-start) then DocumentLoadedFrame {start= -1,bytes=""} else
+    let bytes=document_file_read(file,start,finish-start) in
+    if !bytes.ok || len(bytes.value)!=finish-start || !document_reference_frames_valid(bytes.value,0,finish-start) then DocumentLoadedFrame {start= -1,bytes=""} else
     DocumentLoadedFrame {start=start,bytes=bytes.value}
 ; With no journal frames after the latest reference checkpoint, only computed
 ; collections are decoded; other collections stay absent with their counts.
 ; Any structural doubt falls back to the complete reserved recovery.
 type DocumentLazyRows = {status:i64,rows:Vec<DocumentRecord>,frame:DocumentLoadedFrame}
-effect(fs,unsafe) fn document_recover_reserved_lazy(fd:i64,roots:DocumentRoot,options:DocumentOptions) -> DocumentRecovery
-  = let hint=document_reference_hint(fd,roots,true) in
-    if hint.status!=0 || hint.end!=roots.end then document_recover_reserved(fd,roots,options) else
-    let frame=hint.at in let length=hint.end-frame-48 in let positioned=rt_seek(fd,frame) in let bytes=document_read_bytes(fd,hint.end-frame) in
-    if positioned<0 || !bytes.ok || len(bytes.value)!=hint.end-frame || !document_reference_frames_valid(bytes.value,0,hint.end-frame) then document_recover_reserved(fd,roots,options) else
+effect(fs,unsafe) fn document_recover_reserved_lazy(borrow file:DocumentFile,roots:DocumentRoot,options:DocumentOptions) -> DocumentRecovery
+  = let hint=document_reference_hint(file,roots,true) in
+    if hint.status!=0 || hint.end!=roots.end then document_recover_reserved(file,roots,options) else
+    let frame=hint.at in let length=hint.end-frame-48 in let bytes=document_file_read(file,frame,hint.end-frame) in
+    if !bytes.ok || len(bytes.value)!=hint.end-frame || !document_reference_frames_valid(bytes.value,0,hint.end-frame) then document_recover_reserved(file,roots,options) else
     let body=byte_slice(bytes.value,32,32+length) in
     if hint.lazy then
       let lazy=document_lazy_checkpoint_decode(body,hint.revision,options) in
       let loaded=document_apply_binary(document_empty(),lazy.decoded,hint.revision,true) in
-      if loaded.status!=0 then document_recover_reserved(fd,roots,options)
+      if loaded.status!=0 then document_recover_reserved(file,roots,options)
       else DocumentRecovery {status=0,end=hint.end,state=loaded.state with {absent=lazy.absent}}
     else
     let head=document_reference_head(body,hint.revision,options) in
-    let frames=if head.status!=0 then DocumentFrames {status=84,at=0,starts=vec_empty::<i64>()} else document_frame_starts(fd,frame,4096) in
-    if head.status!=0 || frames.status!=0 then document_recover_reserved(fd,roots,options) else
+    let frames=if head.status!=0 then DocumentFrames {status=84,at=0,starts=vec_empty::<i64>()} else document_frame_starts(file,frame,4096) in
+    if head.status!=0 || frames.status!=0 then document_recover_reserved(file,roots,options) else
     let count=len(head.names) in check count>=0 in
     let known=arr(i in 0..count) json_get_atom(head.catalog,head.names[i]).present in
     let derived=arr(i in 0..count) check i>=0 && i<len(known) in known[i] && doc_field(doc_field(head.catalog,head.names[i]),"source").kind!=1 in
@@ -586,24 +620,24 @@ effect(fs,unsafe) fn document_recover_reserved_lazy(fd:i64,roots:DocumentRoot,op
       if id<0 || id>=count then state with {status=84} else check id>=0 && id<count && id<len(derived) && id<len(known) in if !known[id] then state with {status=84} else if !derived[id] then state else
       let key_size=bytes_le32(body,at+4) in let key_at=bytes_le64(body,at+8) in let value_size=bytes_le32(body,at+16) in let value_at=bytes_le64(body,at+24) in
       let low=if key_at<value_at then key_at else value_at in let high=if key_at+key_size>value_at+value_size then key_at+key_size else value_at+value_size in
-      let loaded=if state.frame.start>=0 && low>=state.frame.start && high<=state.frame.start+len(state.frame.bytes) then state.frame else document_load_frame(fd,frames.starts,frame,low,high-low) in
+      let loaded=if state.frame.start>=0 && low>=state.frame.start && high<=state.frame.start+len(state.frame.bytes) then state.frame else document_load_frame(file,frames.starts,frame,low,high-low) in
       if loaded.start<0 || key_size<1 || key_size>4032 || value_size<1 then state with {status=84} else
       let key=byte_slice(loaded.bytes,key_at-loaded.start,key_at-loaded.start+key_size) in
       let value=doc_value_decode(byte_slice(loaded.bytes,value_at-loaded.start,value_at-loaded.start+value_size)) in
       if !utf8_valid(key) || !value.ok || value.value.kind!=6 then state with {status=84} else
       DocumentLazyRows {status=0,rows=vec_push(state.rows,document_record_packed(head.names[id],key,value.value) with {key_at=key_at,at=value_at}),frame=loaded}) yield state in
-    if rows.status!=0 then document_recover_reserved(fd,roots,options) else
+    if rows.status!=0 then document_recover_reserved(file,roots,options) else
     let records=document_records_vector(rows.rows) in
     let absent=loop(i=0,out=doc_object()) while i<count next(i+1,check i>=0 && i<count && i<len(derived) && 2*i+1<len(head.stats) in
       if derived[i] || head.stats[2*i]==0 then out else doc_set(out,head.names[i],json_value_array(arr(j in 0..2) json_value_int(head.stats[2*i+j])).value)) yield out in
     let built=document_recovered_state(document_empty(),records,head.catalog,document_history_empty(),head.floor,hint.revision) in
-    if built.status!=0 then document_recover_reserved(fd,roots,options) else
+    if built.status!=0 then document_recover_reserved(file,roots,options) else
     DocumentRecovery {status=0,end=hint.end,state=built.state with {absent=absent}}
 ; Load everything a lazily opened database left absent.
 effect(fs,unsafe) fn document_materialize(move db:DocumentDB) -> DocumentDB
   = if document_state_complete(db.snapshot.state) || document_fd(db)<0 then db else
-    let roots=document_root_read(document_fd(db),db.capacity) in
-    let recovered=if roots.status!=0 then DocumentRecovery {status=84,state=document_empty(),end=0} else document_recover_reserved(document_fd(db),roots,db.options) in
+    let roots=document_root_read(document_fd(db),db.capacity) in let file=document_file(document_fd(db),if roots.status!=0 then 0 else roots.end) in
+    let recovered=if roots.status!=0 then DocumentRecovery {status=84,state=document_empty(),end=0} else document_file_mapped(file,document_recover_reserved(file,roots,db.options)) in
     if recovered.status!=0 || recovered.end!=db.end || recovered.state.revision!=db.snapshot.state.revision then db with {status=84,poison=84} else
     db with {snapshot=document_snapshot(db.origin,recovered.state)}
 effect(fs,process,unsafe) fn document_open(path:Arr u8 _,options:DocumentOptions) -> DocumentDB = document_open_mode(path,options,false)
@@ -631,15 +665,16 @@ effect(fs,process,unsafe) fn document_open_mode(path:Arr u8 _,options:DocumentOp
     let valid=header.ok && len(header.value)==40 && str_equal(str_slice(header.value,0,8),"AXDOC001") && (version==1 || version==2) && document_checksum(str_slice(header.value,0,32))==bytes_le64(header.value,32) in
     let capacity=if length==0 then document_initial_capacity() else length in
     let roots=if valid && version==2 then document_root_read(fd,capacity) else DocumentRoot {status=0,end=capacity,revision= -1,generation=0,degraded=false,unwritten=false,slot=0} in
+    let file=document_file(if fd<0 || !valid || roots.status!=0 then -1 else fd,roots.end) in
     let prefix=if fd<0 || directory<0 || !entropy.ok || !initialized || !valid || roots.status!=0 then DocumentRecovery { status=if locked<0 then 16 else 84,state=empty,end=0 }
-      else if version==2 then (if lazy then document_recover_reserved_lazy(fd,roots,options) else document_recover_reserved(fd,roots,options)) else document_recover_range(fd,roots.end,40,options,true) in
+      else if version==2 then (if lazy then document_recover_reserved_lazy(file,roots,options) else document_recover_reserved(file,roots,options)) else document_recover_range(file,roots.end,40,options,true) in
     let previous=if version==2 && roots.status==0 && prefix.status==84 && !roots.unwritten then document_root_previous(fd,capacity,roots) else roots with {status=84} in
     let missing=previous.status==0 && document_frame_missing(fd,previous.end,roots.end) in
     let cleared=if missing then roots.end else capacity in
     let roots=if missing then previous with {unwritten=true} else roots in
-    let prefix=if missing then document_recover_reserved(fd,roots,options) else prefix in
+    let prefix=if missing then document_recover_reserved(file,roots,options) else prefix in
     let trusted=if prefix.status==0 && version==2 && (prefix.end!=roots.end || prefix.state.revision!=roots.revision) then prefix with {status=84} else prefix in
-    let recovered=if trusted.status==0 && version==2 && roots.degraded then document_reserved_salvage(fd,capacity,options,trusted) else trusted in
+    let recovered=if trusted.status==0 && version==2 && roots.degraded then document_reserved_salvage(file,capacity,options,trusted) else trusted in let recovered=document_file_mapped(file,recovered) in
     let repaired=if recovered.status!=0 || version!=2 then true else
       if !roots.degraded && !roots.unwritten then document_tail_clear(fd,recovered.end,capacity) else
       if roots.unwritten && !document_unwritten_clear(fd,recovered.end,cleared) then false else
@@ -805,7 +840,7 @@ effect(fs,unsafe) fn document_commit(move db:DocumentDB,move tx:DocumentTx) -> D
     let next_state=DocumentState {revision=sequence,catalog=refreshed.catalog,records=records,deleted=bitset_empty(),
       indexes=derived.indexes,
       events=document_history_trim(previous.events,floor),floor=floor,
-      read=read,record_bytes=record_bytes,absent=doc_object()} in
+      read=read,record_bytes=record_bytes,absent=doc_object(),mapped=document_commit_mapped(anchor,refreshed),mapped_end=anchor.mapped_end} in
     let serialized=if length>document_journal_chunk_size() then "" else if put then document_binary_put_encode(floor,names,placed) else document_binary_encode_span(next_state,indexes,placed,0,len(placed),false) in
     document_publish_commit(db,next_state,DocumentCommitFrame {bytes=serialized,length=length,indexes=indexes,magic=if !put then "AXDTB003" else if removed==0 && entries==0 && document_indexes_entries(previous.indexes)==0 then "AXDTB005" else "AXDTB006",names=names},sequence,placed)
 
@@ -830,7 +865,7 @@ effect(fs,unsafe) fn document_publish_commit(move db:DocumentDB,move next_state:
     if written.status!=0 then written else
     let committed=if n==0 then next_state else
       next_state with {events=document_history_append_sized(next_state.events,pending,added)} in
-    written with {snapshot=document_snapshot(written.origin,committed)}
+    document_map_written(written with {snapshot=document_snapshot(written.origin,committed)})
 
 fn document_commit_capacity(borrow db:DocumentDB,length:i64) -> i64
   = if !db.reserved || db.end+length+80<=db.capacity then db.capacity else document_reserved_capacity(db.capacity,db.end+length+80)
@@ -966,20 +1001,19 @@ effect(fs,unsafe) fn document_recycle(move db:DocumentDB) -> DocumentDB
     document_rewrite(db with {snapshot=document_snapshot(db.origin,document_state_dense(db.snapshot.state))},true)
 private effect(fs,unsafe) fn document_rewrite(move db:DocumentDB,reserve:bool) -> DocumentDB
   =
-    let body=document_compact_encode(db.snapshot.state) in
-    if len(body)>document_checkpoint_maximum() then db with { status=27 } else
+    let body=document_compact_body(db.snapshot.state) in let size=body.length in
+    if size>document_checkpoint_maximum() then db with { status=27 } else
     let temporary=concat(db.path,"/documents.tmp\0") in let target=concat(db.path,"/documents.axdb\0") in
     let fd=rt_open(data(temporary),rt_open_write()) in if fd<0 then db with { status=5 } else
     let seek=rt_seek(document_fd(db),0) in let header=document_read_bytes(document_fd(db),40) in
-    let start=if reserve then 128 else 40 in let end=start+len(body)+48 in
+    let start=if reserve then 128 else 40 in let end=start+size+48 in
     let capacity=if reserve then document_reserved_capacity(128,end+32) else end in
     let revision=db.snapshot.state.revision in let generation=if reserve then revision else 0 in
-    let prefix=concat("AXDSB004",document_le64(len(body)),document_le64(revision)) in
     let version_prefix=concat(byte_slice(header.value,0,8),document_le64(if reserve then 2 else 1),byte_slice(header.value,16,32)) in
     let root=if reserve then document_root_encode(end,revision,generation) else "" in
     let envelope=concat(version_prefix,document_le64(document_checksum(version_prefix)),root,root,if reserve then document_le64(0) else "") in
-    let opening=concat(envelope,prefix,document_le64(document_frame_hash(prefix,body))) in let footer=concat(document_le64(len(body)+48),"AXDONE01") in
-    let written=header.ok && len(header.value)==40 && len(envelope)==start && file_write_parts(fd,arr(i in 0..3) if i==0 then opening else if i==1 then body else footer).ok in
+    let written=header.ok && len(header.value)==40 && len(envelope)==start && file_write(fd,envelope).ok &&
+      document_compact_frame(fd,start,envelope,revision,db.snapshot.state,body)==0 in
     let filled=written && (!reserve || document_capacity_fill(fd,end,capacity)>=0) in
     let synced=filled && rt_sync_data(fd)>=0 in let closed=rt_close(fd) in
     if !synced || closed<0 then db with { status=5 } else
@@ -988,9 +1022,11 @@ private effect(fs,unsafe) fn document_rewrite(move db:DocumentDB,reserve:bool) -
     let directory=rt_handle_fd(db.directory,1) in let durable=rt_fsync(directory) in
     let opened=rt_open(data(target),rt_open_update()) in
     if durable<0 || opened<0 then let cleaned=if opened>=0 then rt_close(opened) else 0 in db with { status=5,poison=5 } else
-      let retired=rt_handle_drop(db.fd,1) in let placed=document_compact_placed(body,db.snapshot.state,start+32) in
-      let state=db.snapshot.state with {records=placed.records,events=document_history_from(placed.events)} in
-      db with { status=0,fd=rt_handle_new(opened,1),end=end,reserved=reserve,capacity=capacity,generation=generation,slot=0,behind=0,snapshot=document_snapshot(db.origin,state) }
+      let retired=rt_handle_drop(db.fd,1) in let state=document_compact_placed(body,db.snapshot.state,start+32) in
+      ; Every document is read from the new file: the old one is not kept.
+      let file=document_file(opened,end) in
+      document_mapped_db(db with { status=0,fd=rt_handle_new(opened,1),end=end,reserved=reserve,capacity=capacity,generation=generation,slot=0,behind=0,snapshot=document_snapshot(db.origin,state) },
+        DocumentMapping {view=file.bytes,base=0,from=0,end=len(file.bytes)},if file.mapped then end else 0)
 ; Publish one document written in place. See put_one.neo.
 fn document_put_one_publish(move db:DocumentDB,at:i64,record:DocumentRecord,sequence:i64,floor:i64,borrow events:Arr DocumentEvent n,added:i64,record_bytes:i64) -> DocumentDB
   = db with {snapshot=document_put_one_snapshot(db.snapshot,at,record,sequence,floor,events,added,record_bytes)}

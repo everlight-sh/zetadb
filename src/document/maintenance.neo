@@ -32,12 +32,13 @@ effect(fs,process,unsafe) fn document_backup(snapshot:DocumentSnapshot,path:Arr 
     if !marked.ok then marked.error.code else
     let entropy=random_bytes(16) in let initial=concat("AXDOC001",document_le64(1),entropy.value) in
     let header=concat(initial,document_le64(document_checksum(initial))) in
-    let body=document_binary_encode(document_state_dense(snapshot.state),document_history_array(snapshot.state.events),true) in
-    if !entropy.ok || len(body)>document_checkpoint_maximum() then 27 else
-    let prefix=concat("AXDSB003",document_le64(len(body)),document_le64(snapshot.state.revision)) in
-    let bytes=concat(header,prefix,document_le64(document_frame_hash(prefix,body)),body,document_le64(len(body)+48),"AXDONE01") in
-    let file=concat(path,"/documents.axdb") in let written=fs_write(file,bytes) in
-    if !written.ok then written.error.code else
+    let state=document_state_dense(snapshot.state) in let body=document_compact_body(state) in
+    if !entropy.ok || body.length>document_checkpoint_maximum() then 27 else
+    let file=concat(path,"/documents.axdb\0") in let fd=rt_open(data(file),rt_open_write()) in if fd<0 then 5 else
+    let headed=file_write(fd,header) in
+    let written=if headed.ok then document_compact_frame(fd,40,header,state.revision,state,body) else headed.error.code in
+    let saved=written==0 && rt_sync_data(fd)>=0 in let closed=rt_close(fd) in
+    if written!=0 then written else if !saved || closed<0 then 5 else
     let removed=fs_remove(marker) in let terminated=concat(path,"\0") in let fd=rt_open(data(terminated),0) in
     let synced=if fd<0 then -1 else rt_fsync(fd) in let closed=if fd>=0 then rt_close(fd) else 0 in
     if !removed.ok || synced<0 || closed<0 then 5 else 0

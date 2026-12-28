@@ -37,12 +37,17 @@ def large(binary, folder):
     assert got == {'large': 290, 'compact': 0, 'saved': 0, 'closed': 0, 'reopened': 291, 'number': 289, 'backup': 0}, got
     assert (folder/'large'/'documents.axdb').stat().st_size > 268435456
     assert run(binary, 'open', folder/'copy', 1500) == {'put': 0, 'count': 292, 'delete': 0}
+def beyond(binary, folder):
+    # Documents that were written are read from the file and leave the memory.
+    got = run(binary, 'large', folder/'beyond', 64, 'own', folder/'beyond-copy')
+    assert got == {'large': 290, 'compact': 0, 'saved': 0, 'closed': 0, 'reopened': 291, 'number': 289, 'backup': 0}, got
+    assert run(binary, 'open', folder/'beyond-copy', 64) == {'put': 0, 'count': 292, 'delete': 0}
 if __name__ == '__main__':
     binary = build('tests/programs/memory_limit.neo', 'zetadb-memory-limit')
     with tempfile.TemporaryDirectory(prefix='zetadb-memory-') as name:
         folder = Path(name)
         with futures.ThreadPoolExecutor(3) as pool:
             for job in [pool.submit(limit, binary, folder, False), pool.submit(limit, binary, folder, True), pool.submit(versions, binary, folder), pool.submit(parsed, binary, folder)]: job.result()
-        large(binary, folder)
+        large(binary, folder); beyond(binary, folder)
         peak = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss/1024
-    print(f'PASS refusal, deletes and opening at the limit, alone and shared; 1,500 versions of a large document; a database over 256 MiB (peak {peak:.0f} MB)', flush=True)
+    print(f'PASS refusal, deletes and opening at the limit, alone and shared; 1,500 versions of a large document; a database over 256 MiB, also with a limit of 64 (peak {peak:.0f} MB)', flush=True)

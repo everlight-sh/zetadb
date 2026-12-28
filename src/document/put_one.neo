@@ -68,4 +68,4 @@ effect(fs,unsafe) fn document_put_one(move db:DocumentDB,borrow command:Json,bor
     if written.status!=0 then DocumentPutOneResult {done=true,db=written} else
     let final=check len(placed)==1 in placed[0] in
     let record=document_record_packed(collection,key,plan.value) with {key_at=final.key_at,at=final.after_at} in
-    DocumentPutOneResult {done=true,db=document_put_one_publish(written,at,record,sequence,floor,placed,added,record_bytes)}
+    DocumentPutOneResult {done=true,db=document_map_written(document_put_one_publish(written,at,record,sequence,floor,placed,added,record_bytes))}

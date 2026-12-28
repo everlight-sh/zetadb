@@ -45,9 +45,9 @@ entries. Recovery derives them from the changed documents, and a frame whose
 documents break an index rule is invalid. A small commit is therefore small in
 the file however large its indexes are; before `AXDTB006` it repeated every
 entry. Catalog changes still use `AXDTB003`, which writes the entries.
-Recovery applies a run of put frames to one table and brings the read cache,
-index entries and lookup up to date once, at the end of the run. A commit does
-the same for its own changed rows.
+Recovery applies a run of put frames, and of the `AXDTB004` frames between them,
+to one table and brings the read cache and the indexes up to date once, at the
+end of the run. A commit does the same for its own changed rows.
 
 A delete-only commit in a database with index entries uses `AXDTB004`. Its body is history floor (u64),
 delete count (u64), one packed null byte, then each deleted identity as two
@@ -55,11 +55,11 @@ u64 lengths followed by collection and key bytes. Order supplies the event
 ordinals. Recovery inherits the catalog, restores change-feed before images
 from the previous records, and removes those identities from the index state.
 The packed null byte supplies the shared change-feed after image.
-Delete-only commits keep the immutable record and index arrays shared with
-older snapshots. A bitmap masks removed row positions and filters candidates
-returned by index lookups. Checkpoints and writes that change the row layout
-can reclaim those positions. Memory-limit enforcement can also reclaim
-them before deciding whether a commit fits.
+Delete-only commits leave the table of rows as it is. A bitmap marks the
+removed row positions, and they leave the indexes and the lists of rows of their
+collections at once. The marked rows are dropped by the next general commit or
+checkpoint, by a save once they are an eighth of the table, and at the memory
+limit before deciding whether a commit fits.
 Current readers accept all four formats. A reader that predates `AXDTB004`,
 `AXDTB005` or `AXDTB006` cannot open a journal containing one of those frames.
 
@@ -114,8 +114,8 @@ interoperability. Later appends to that file use the legacy byte stream.
 version 2 envelope, a compact snapshot at byte 128 and a fresh reserve. Every
 reader of version 2 accepts it, and the commits that follow stay fast. The
 embedded library (`src/lib.neo`) does this by itself once the journal is eight
-times the size it had after the last rewrite, and at least 16 MiB. Backups
-also retain their existing version 1 representation.
+times the size it had after the last rewrite, and at least 16 MiB. A backup is
+the same version 1 file that `compact` writes.
 
 ## Reference checkpoints (`AXDSH005` + `AXDSR005`, version 2 only)
 
@@ -327,12 +327,43 @@ buffers alive. Memory estimates include names, validation bytes and fragments;
 commit/recovery drops optional fragments before rejecting a tight logical budget.
 Immutable snapshots retain their own values and cache state.
 
+## Indexes in memory
+
+An index is a table from a 64-bit hash of a value to the numbers of the rows whose
+documents have it, in row order (`src/document/index.neo`). It holds neither the
+values nor the keys: whoever takes rows from it compares the documents, so two
+values with one hash cost a comparison and not a wrong answer. A unique index of
+several fields has a second table for whole tuples. The tables are made from the
+documents when the database is opened. The JSON entries that `AXDTB003` frames,
+checkpoints and backups hold are written for readers of earlier releases; they
+are not used here.
+
+## Documents read from the file
+
+Opening a file of 1 MiB or more maps it (`std:mapped`) instead of reading it. The
+frames are checked as before, and the keys and packed documents of rows and events
+are slices of the mapping: the system reads their pages when they are used and may
+drop them again. New documents are in memory at first. Once the journal has grown
+by 8 MiB, or by 32 bytes for each row if that is more, that part of the file is
+mapped and every value that is stored in it, and has the same bytes there, is
+swapped for the mapping's. A mapping goes away with its last slice.
+
+This relies on journal bytes never changing once they are written: commits only
+append, recovery clears only what follows the last valid frame, and compaction
+writes another file and renames it. An open snapshot keeps the old file's mapping,
+and so its disk space, until it is released. Truncating the file from outside, or a
+disk that cannot read a page, ends the process, where reading would return an error.
+
+Compaction and backups write through a 256 KiB buffer; the size and the offsets are
+known from the tables before. In memory they need the tables of distinct keys and
+values, not the values.
+
 ## One document written in place
 
 A command that inserts, replaces or upserts one document in a collection of
-more than 64, in a database without indexes and with nothing derived from that
-collection, does not go through the general commit. Its frame is built from the
-current state, written and synced, and then the state is changed in place, so
-the time does not grow with the number of documents. The frame is the one the
+more than 64, with nothing derived from that collection, does not go through the
+general commit. Its frame is built from the current state, written and synced,
+and then the state is changed in place, the indexes with it, so the time does not
+grow with the number of documents. Deletes are published in the same way. The frame is the one the
 general commit writes; `tests/documents_put_one.py` compares both, byte for
 byte.

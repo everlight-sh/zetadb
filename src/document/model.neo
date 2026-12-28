@@ -146,7 +146,10 @@ fn document_history_array(borrow history:DocumentHistory) -> Arr DocumentEvent _
 ; it by their changed rows instead of summing every record.
 ; absent lists collections whose records a lazily opened state has not loaded,
 ; as name -> [record count, total value bytes]. It is empty for complete states.
-type DocumentState = { revision:i64, catalog:Json, records:Arr DocumentRecord _, deleted:BitSet, indexes:Arr DocumentIndex _, events:DocumentHistory, floor:i64,read:DocumentReadCache,record_bytes:i64,absent:Json }
+; Documents that are in a mapping of the file take no memory of their own: the
+; system reads their pages and may drop them again. They are those stored below
+; mapped_end; mapped is what they save of the estimate.
+type DocumentState = { revision:i64, catalog:Json, records:Arr DocumentRecord _, deleted:BitSet, indexes:Arr DocumentIndex _, events:DocumentHistory, floor:i64,read:DocumentReadCache,record_bytes:i64,absent:Json,mapped:i64,mapped_end:i64 }
 fn document_state_complete(borrow state:DocumentState) -> bool = state.absent.count==0
 fn document_state_absent(borrow state:DocumentState,borrow collection:Arr u8 _) -> bool = state.absent.count>0 && json_get_atom(state.absent,collection).present
 fn document_record_bytes(borrow record:DocumentRecord) -> i64 = len(record.collection)+len(record.key)+len(record.document.raw)+128
@@ -163,12 +166,18 @@ fn document_next_floor(borrow state:DocumentState,sequence:i64,options:DocumentO
     loop(i=0,left=excess,floor=first) while left>0 && i<document_history_len(state.events) next(i+1,
       left-document_event_bytes(document_history_get(state.events,i)),
       let at=document_history_get(state.events,i).sequence in if at>floor then at else floor) yield floor
+fn document_record_mapped(borrow record:DocumentRecord,mapped_end:i64) -> i64
+  = if record.at<0 || record.at>=mapped_end then 0 else 2*document_record_bytes(record)-192
+fn document_records_mapped(borrow records:Arr DocumentRecord n,mapped_end:i64) -> i64
+  = if mapped_end==0 then 0 else sum(i in 0..n) document_record_mapped(records[i],mapped_end)
+fn document_state_with_mapped(move state:DocumentState,mapped_end:i64) -> DocumentState
+  = let mapped=document_records_mapped(state.records,mapped_end) in state with {mapped=mapped,mapped_end=mapped_end}
 fn document_records_bytes(borrow records:Arr DocumentRecord n) -> i64 = sum(i in 0..n) document_record_bytes(records[i])
 sealed type DocumentSnapshot = { origin:Arr u8 _, state:DocumentState }
 type DocumentTxStart = {state:DocumentState,gone:BitSet}
 sealed type DocumentTx = { origin:Arr u8 _, base:i64, catalog:Json, records:Arr DocumentRecord _, status:i64,needs_refresh:bool,full_refresh:bool,pending:Vec<DocChange>,positions:DocumentPositions,positions_valid:bool,prefix_preserved:bool,dirty:BitSet,base_count:i64,read:DocumentReadCache,start:Arr DocumentTxStart _ }
 fn document_empty() -> DocumentState
-  = DocumentState { revision=0,catalog=doc_object(),records=arr(i in 0..0) document_record_packed("","",doc_value_null()),deleted=bitset_empty(),indexes=document_indexes_none(),events=document_history_empty(),floor=0,read=document_read_cache(arr(i in 0..0) document_record_packed("","",doc_value_null())),record_bytes=0,absent=doc_object() }
+  = DocumentState { revision=0,catalog=doc_object(),records=arr(i in 0..0) document_record_packed("","",doc_value_null()),deleted=bitset_empty(),indexes=document_indexes_none(),events=document_history_empty(),floor=0,read=document_read_cache(arr(i in 0..0) document_record_packed("","",doc_value_null())),record_bytes=0,absent=doc_object(),mapped=0,mapped_end=0 }
 fn document_read_cache(borrow records:Arr DocumentRecord n) -> DocumentReadCache
   = document_read_cache_positions(records,document_primary_positions(records))
 fn document_collection_run(borrow records:Arr DocumentRecord n,at:i64) -> i64
@@ -377,7 +386,7 @@ fn document_state_dense(borrow state:DocumentState) -> DocumentState
     let remap=document_delete_remap(n,state.deleted) in
     let positions=document_positions_after_delete(state.read.positions,records,state.deleted,remap) in
     state with {records=records,read=document_read_cache_without(state.read,records,positions,state.deleted,remap),
-      indexes=document_indexes_moved(state.indexes,remap),record_bytes=document_records_bytes(records),deleted=bitset_empty()}
+      indexes=document_indexes_moved(state.indexes,remap),record_bytes=document_records_bytes(records),mapped=document_records_mapped(records,state.mapped_end),deleted=bitset_empty()}
 ; The state without some rows. A state's marked rows are never in its indexes,
 ; so these leave them first.
 fn document_state_without(borrow state:DocumentState,borrow deleted:BitSet) -> DocumentState
@@ -1218,8 +1227,8 @@ private fn document_put_one_history(borrow events:DocumentHistory,floor:i64,borr
   = document_history_append_sized(document_history_trim(events,floor),added,bytes)
 ; The indexes are changed first: they need the document that the row still has.
 private fn document_put_one_indexed(move state:DocumentState,at:i64,borrow record:DocumentRecord) -> DocumentState
-  = if len(state.indexes)==0 then state else
-    if at>=0 && at<len(state.records) then (check at>=0 && at<len(state.records) in state with {indexes=document_indexes_put(state.indexes,state.records[at],false,record,at)})
+  = if len(state.indexes)==0 && at<0 then state else
+    if at>=0 && at<len(state.records) then (check at>=0 && at<len(state.records) in state with {indexes=document_indexes_put(state.indexes,state.records[at],false,record,at),mapped=state.mapped-document_record_mapped(state.records[at],state.mapped_end)})
     else let row=len(state.records) in state with {indexes=document_indexes_put(state.indexes,record,true,record,row)}
 fn document_deletes_snapshot(move snapshot:DocumentSnapshot,borrow deleted:BitSet,borrow events:Arr DocumentEvent _,sequence:i64,floor:i64) -> DocumentSnapshot
   = snapshot with {state=document_deletes_state(snapshot.state,deleted,events,sequence,floor)}
@@ -1235,3 +1244,45 @@ private fn document_put_one_cached(move state:DocumentState,record:DocumentRecor
   = state with {read=document_put_one_cache(state.read,state.records,record.collection,record.key)}
 fn document_put_one_snapshot(move snapshot:DocumentSnapshot,at:i64,record:DocumentRecord,sequence:i64,floor:i64,borrow events:Arr DocumentEvent n,added:i64,record_bytes:i64) -> DocumentSnapshot
   = snapshot with {state=document_put_one_state(document_put_one_indexed(snapshot.state,at,record),at,record,sequence,floor,events,added,record_bytes)}
+
+; ---- documents written to the file leave the memory
+
+; view holds the bytes of the file from base on. What was written between from
+; and end is there: the same bytes are read from the mapping instead, and the
+; memory they had is free once nothing else uses it.
+type DocumentMapping = {view:Arr u8 _,base:i64,from:i64,end:i64}
+private fn document_mapping_has(borrow map:DocumentMapping,at:i64) -> bool = at>=map.from && at<map.end
+private fn document_mapping_text(borrow map:DocumentMapping,at:i64,borrow text:Arr u8 n) -> Arr u8 _
+  = if n>0 && document_mapping_has(map,at) && bytes_match_at(map.view,at-map.base,text) then byte_slice(map.view,at-map.base,at-map.base+n) else text
+private fn document_mapping_value(borrow map:DocumentMapping,at:i64,borrow value:DocValue) -> DocValue
+  = if document_mapping_has(map,at) then doc_value_journal_span(value,map.view,at-map.base) else value
+; A name is often a slice of a whole command: it gets bytes of its own once,
+; and the rows after it share them.
+type DocumentMappedRows = {rows:Arr DocumentRecord _,name:Arr u8 _}
+private fn document_mapped_row(move state:DocumentMappedRows,at:i64,borrow map:DocumentMapping) -> DocumentMappedRows
+  = if at<0 || at>=len(state.rows) then state else check at>=0 && at<len(state.rows) in
+    if !document_mapping_has(map,state.rows[at].at) then state else
+    let name=if str_equal(state.rows[at].collection,state.name) then state.name else document_text_own(state.rows[at].collection) in
+    let old=state.rows[at] in
+    DocumentMappedRows {name=name,rows=set(state.rows,at,old with {collection=name,key=document_mapping_text(map,old.key_at,old.key),document=document_mapping_value(map,old.at,old.document)})}
+private fn document_mapped_rows(move records:Arr DocumentRecord _,borrow map:DocumentMapping) -> Arr DocumentRecord _
+  = let done=loop(i=0,state=DocumentMappedRows {rows=records,name=""}) while i<len(state.rows) next(i+1,document_mapped_row(state,i,map)) yield state in done.rows
+private fn document_mapped_event(event:DocumentEvent,borrow name:Arr u8 _,borrow map:DocumentMapping) -> DocumentEvent
+  = event with {collection=if str_equal(event.collection,name) then name else document_text_own(event.collection),key=document_mapping_text(map,event.key_at,event.key),
+      before=document_mapping_value(map,event.before_at,event.before),after=document_mapping_value(map,event.after_at,event.after)}
+private fn document_mapped_chunk(borrow chunk:DocumentHistoryChunk,borrow map:DocumentMapping) -> DocumentHistoryChunk
+  = let count=document_history_chunk_len(chunk) in if count==0 then chunk else
+    let last=document_history_chunk_at(chunk,count-1) in
+    if last.after_at<map.from && last.key_at<map.from then chunk else
+    let name=document_text_own(last.collection) in let between=if chunk.null_at>=0 then 0 else 1 in
+    chunk with {collection=if len(chunk.inserts)==0 then chunk.collection else name,
+      rows=arr(i in 0..len(chunk.rows)) document_mapped_event(chunk.rows[i],name,map),
+      inserts=arr(i in 0..len(chunk.inserts)) let row=chunk.inserts[i] in if row.key_at<0 then row else
+        row with {key=document_mapping_text(map,row.key_at,row.key),value=document_mapping_value(map,row.key_at+len(row.key)+between,row.value)}}
+private fn document_history_mapped(borrow history:DocumentHistory,borrow map:DocumentMapping) -> DocumentHistory
+  = history with {chunks=arr(i in 0..len(history.chunks)) document_mapped_chunk(history.chunks[i],map)}
+private fn document_state_from_mapping(move state:DocumentState,borrow map:DocumentMapping,mapped_end:i64) -> DocumentState
+  = document_state_with_mapped(state with {records=document_mapped_rows(state.records,map),events=document_history_mapped(state.events,map)},mapped_end)
+; mapped_end is 0 when view is not a mapping.
+fn document_snapshot_mapped(move snapshot:DocumentSnapshot,borrow map:DocumentMapping,mapped_end:i64) -> DocumentSnapshot
+  = snapshot with {state=document_state_from_mapping(snapshot.state,map,mapped_end)}
