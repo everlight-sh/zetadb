@@ -245,9 +245,9 @@ private effect(net,unsafe) fn ds_tell(fd:i64,status:i64) -> unit
   = let word=stack_alloc(8) in let set=store_i64(word,0,status) in let sent=if fd>=0 then rt_send(fd,word,8) else 0 in noop()
 ; The exit status is 0 when the program ended, 3 when the database cannot be
 ; opened and 4 when it can no longer be written, which opening it again repairs.
-private effect(fs,net,process,unsafe) fn ds_own(borrow path:Arr u8 _,life:i64,ready:i64) -> i64
-  = let held=loop(held=db_fresh(path,-1),tries=0) while held.session.db.status==16 && tries<500 && !ds_ended(life)
-      next(let closed=document_close(held.session.db) in let paused=ds_pause(20) in db_fresh(path,-1),tries+1) yield held in
+private effect(fs,net,process,unsafe) fn ds_own(borrow path:Arr u8 _,memory:i64,life:i64,ready:i64) -> i64
+  = let held=loop(held=db_fresh(path,memory,-1),tries=0) while held.session.db.status==16 && tries<500 && !ds_ended(life)
+      next(let closed=document_close(held.session.db) in let paused=ds_pause(20) in db_fresh(path,memory,-1),tries+1) yield held in
     if held.session.db.status!=0 then let told=ds_tell(ready,held.session.db.status) in let closed=document_close(held.session.db) in 3 else
     let listener=ds_listen(path) in
     if listener<0 then let told=ds_tell(ready,36) in let closed=document_close(held.session.db) in 3 else
@@ -265,7 +265,7 @@ private effect(net,unsafe) fn ds_ended(life:i64) -> bool = rt_wait_ready(life,1,
 private effect(fs,unsafe) fn ds_lock(borrow path:Arr u8 _) -> i64
   = let folder=concat(path,"\0") in let made=rt_mkdir(data(folder)) in let name=concat(path,"/SHARED\0") in
     let fd=rt_open(data(name),rt_open_update()) in if fd<0 then -1 else if rt_flock(fd,6)>=0 then fd else let closed=rt_close(fd) in -1
-private effect(fs,net,process,unsafe) fn ds_keeper(borrow path:Arr u8 _,life:i64,ready:i64) -> unit
+private effect(fs,net,process,unsafe) fn ds_keeper(borrow path:Arr u8 _,memory:i64,life:i64,ready:i64) -> unit
   = let mask=stack_alloc(8) in let set=store_i64(mask,0,16391) in let masked=rt_signal_mask(rt_signal_block_mode(),mask,null()) in
     ; A program that is being replaced lets go of the database when it ends.
     let lock=loop(fd=ds_lock(path),tries=0) while fd<0 && tries<500 && !ds_ended(life) next(let paused=ds_pause(20) in ds_lock(path),tries+1) yield fd in
@@ -273,7 +273,7 @@ private effect(fs,net,process,unsafe) fn ds_keeper(borrow path:Arr u8 _,life:i64
     let status=stack_alloc(8) in
     let done=loop(running=true) while running next(
       let owner=rt_fork() in
-      if owner==0 then let ended=ax_exit(ds_own(path,life,ready)) in false else
+      if owner==0 then let ended=ax_exit(ds_own(path,memory,life,ready)) in false else
       if owner<0 then let paused=ds_pause(500) in !ds_ended(life) else
       let cleared=store_i64(status,0,0) in
       let waited=loop(pid=rt_wait_status(owner,status,0)) while pid<0 && ds_error()==4 next(rt_wait_status(owner,status,0)) yield pid in
@@ -285,12 +285,12 @@ private effect(fs,net,process,unsafe) fn ds_keeper(borrow path:Arr u8 _,life:i64
 
 ; Starts the owner and returns once it answers: 0, or the reason it does not.
 ; The processes that this one forks afterwards share the database with it.
-effect(fs,net,process,unsafe) fn ds_share(borrow path:Arr u8 _) -> i64
+effect(fs,net,process,unsafe) fn ds_share(borrow path:Arr u8 _,memory:i64) -> i64
   = let page=ds_page_make(path) in let pair=stack_alloc(16) in if rt_socketpair(pair)<0 then 24 else if rt_socketpair(ptr_add(pair,8))<0 then 24 else
     let life=i64(load_i32(pair,0)) in let alive=i64(load_i32(pair,4)) in
     let ready=i64(load_i32(pair,8)) in let tell=i64(load_i32(pair,12)) in
     let keeper=rt_fork() in
-    if keeper==0 then let a=ds_close(alive) in let b=ds_close(ready) in let kept=ds_keeper(path,life,tell) in 0 else
+    if keeper==0 then let a=ds_close(alive) in let b=ds_close(ready) in let kept=ds_keeper(path,memory,life,tell) in 0 else
     let a=ds_close(life) in let b=ds_close(tell) in
     if keeper<0 then let c=ds_close(alive) in let d=ds_close(ready) in 11 else
     let word=stack_alloc(8) in let filled=ds_read_to(ready,word,DsFill { at=0,ok=true },8,8) in let c=ds_close(ready) in

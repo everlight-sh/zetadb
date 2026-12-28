@@ -1,0 +1,31 @@
+; How much memory a database may use when the program does not say: a third of
+; what this machine, or the container or service the program runs in, has. The
+; rest is for the program, and for the copy that is made when the journal is
+; compacted. A database never gets less than 128 MiB. Where the memory cannot
+; be told (macOS) it gets 1 GiB.
+import "document/model.neo"
+import "std:fs"
+
+private fn dm_number(borrow text:Arr u8 _,at:i64) -> i64
+  = let from=loop(i=at) while i<len(text) && (str_byte(text,i)==32 || str_byte(text,i)==9) next(i+1) yield i in
+    let read=loop(i=from,value=0) while i<len(text) && str_byte(text,i)>=48 && str_byte(text,i)<=57 && value<100000000000000000 next(i+1,value*10+str_byte(text,i)-48) yield if i==from then 0 else value in read
+; The smaller of the two that are known; 0 is not known.
+private fn dm_less(a:i64,b:i64) -> i64 = if a<=0 then b else if b<=0 || a<b then a else b
+; Limits of the control group with this path and of those around it.
+private effect(fs) fn dm_groups(borrow path:Arr u8 _) -> i64
+  = loop(end=len(path),least=0,open=true) while open next(
+      loop(i=end-1) while i>0 && str_byte(path,i)!=47 next(i-1) yield i,
+      let file=fs_read(concat("/sys/fs/cgroup",byte_slice(path,0,if end<0 then 0 else end),"/memory.max")) in if file.ok then dm_less(least,dm_number(file.value,0)) else least,
+      end>0) yield least
+fn document_memory_parse(borrow meminfo:Arr u8 _,group:i64) -> i64
+  = let at=str_find(meminfo,"MemTotal:") in let kilobytes=if at.present then dm_number(meminfo,at.value+9) else 0 in
+    let total=dm_less(if kilobytes<9007199254740991 then kilobytes*1024 else 0,group) in
+    if total<=0 then 1073741824 else if total/3<134217728 then 134217728 else total/3
+effect(fs) fn document_memory_default() -> i64
+  = let meminfo=fs_read("/proc/meminfo") in if !meminfo.ok then 1073741824 else
+    let groups=fs_read("/proc/self/cgroup") in let line=str_find(groups.value,"0::") in
+    let from=line.value+3 in let end=loop(i=from) while i<len(groups.value) && str_byte(groups.value,i)!=10 next(i+1) yield i in
+    let named=if groups.ok && line.present then dm_groups(byte_slice(groups.value,from,end)) else 0 in
+    let older=fs_read("/sys/fs/cgroup/memory/memory.limit_in_bytes") in
+    document_memory_parse(meminfo.value,dm_less(named,if older.ok then dm_number(older.value,0) else 0))
+effect(fs) fn document_options_here() -> DocumentOptions = document_options() with {max_memory=document_memory_default()}

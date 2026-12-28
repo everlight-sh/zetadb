@@ -15,11 +15,18 @@ effect(fs,env,process,unsafe) fn main() -> unit
     let base=document_state_size(snapshot.state)-extra in check base>=1024 in
     let pipeline=json_parse("[{\"$sort\":{\"n\":1}}]").value in let original=document_aggregate(snapshot,"items",pipeline,options) in check original.status==0 in
     let closed=document_close(saved) in check closed==0 in
-    let small=options with {max_memory=base} in let limited=document_open(path,small) in check limited.status==0 && document_read_cache_bytes(limited.snapshot.state.read)==0 in
-    let refreshed=document_commit(limited,document_write(document_begin(limited.snapshot),"items","0",check len(rows)>0 in rows[0],"replace",small)) in check refreshed.status==0 && document_read_cache_bytes(refreshed.snapshot.state.read)==0 in
-    let result=document_aggregate(refreshed.snapshot,"items",pipeline,small) in check result.status==0 && str_equal(result.value.raw,original.value.raw) in
-    let closed=document_close(refreshed) in check closed==0 in
-    let refused=document_open(path,options with {max_memory=base-1}) in check refused.status==27 in let ignored=document_close(refused) in
+    ; Below what the database takes: it opens and answers, documents can be
+    ; replaced by smaller ones and deleted, and nothing can be added.
+    let small=options with {max_memory=1024} in let limited=document_open(path,small) in check limited.status==0 && document_live_count(limited.snapshot.state)==8 in
+    let result=document_aggregate(limited.snapshot,"items",pipeline,options) in check result.status==0 && str_equal(result.value.raw,original.value.raw) in
+    let refused=document_commit(limited,document_write(document_begin(limited.snapshot),"items","new",check len(rows)>0 in rows[0],"insert",small)) in check refused.status==27 && refused.poison==0 in
+    let larger=document_commit(refused,document_write(document_begin(refused.snapshot),"items","0",doc_set(check len(rows)>0 in rows[0],"more",doc_string("text")),"replace",small)) in check larger.status==27 in
+    let smaller=document_commit(larger,document_write(document_begin(larger.snapshot),"items","0",doc_set(doc_object(),"n",json_value_int(0)),"replace",small)) in check smaller.status==0 in
+    let deleted=document_commit(smaller,document_write(document_begin(smaller.snapshot),"items","7",json_value_null(),"delete",small)) in check deleted.status==0 && document_live_count(deleted.snapshot.state)==7 in
+    let closed=document_close(deleted) in check closed==0 in
+    let reopened=document_open(path,options) in check reopened.status==0 && document_live_count(reopened.snapshot.state)==7 in
+    let restored=document_commit(reopened,document_write(document_write(document_begin(reopened.snapshot),"items","0",check len(rows)>0 in rows[0],"replace",options),"items","7",check len(rows)>7 in rows[7],"insert",options)) in check restored.status==0 in
+    let closed=document_close(restored) in check closed==0 in
     let final=document_open(path,options) in check final.status==0 in let result=document_aggregate(final.snapshot,"items",pipeline,options) in
     check result.status==0 && str_equal(result.value.raw,original.value.raw) in let closed=document_close(final) in check closed==0 in
     let retained=document_aggregate(snapshot,"items",pipeline,options) in check retained.status==0 && str_equal(retained.value.raw,original.value.raw) in

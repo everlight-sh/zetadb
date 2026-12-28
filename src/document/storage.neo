@@ -127,15 +127,19 @@ fn document_reserved_capacity(previous:i64,required:i64) -> i64
   = check previous>=128 && required>previous && required<=4611686018427387903 in
     ; An eighth more than is needed, so that the commit after a large one (a replacement of
     ; a tenth of the documents, say) overwrites blocks this growth has already written.
-    (required+required/8+131071)/131072*131072
+    ; At most 4 MiB, as the commit that grows the file has to write them.
+    (required+(if required>33554432 then 4194304 else required/8)+131071)/131072*131072
 ; Zeros from the end of what a commit is about to write to the new capacity.
 effect(fs,unsafe) fn document_capacity_fill(fd:i64,from:i64,capacity:i64) -> i64
   = let size=capacity-from in if size<=0 then 0 else check size>=0 in
     let positioned=rt_seek(fd,from) in
     if positioned<0 then -1 else if file_write(fd,arr(i in 0..size) u8(0)).ok then 0 else -1
+; About what the state takes in the memory of the process. Blocks come in powers
+; of two and tables grow by doubling, so a record takes about twice its bytes;
+; 1.7 to 2.1 times was measured for documents of 70 to 1,100 bytes.
 fn document_state_size(state:DocumentState) -> i64
   = len(state.catalog.raw)+bytesmap_storage_bytes(state.lookup)+document_read_cache_bytes(state.read)+8*len(state.index_owners)+
-    state.record_bytes+state.index_bytes+8*bitset_storage_words(state.deleted)+
+    2*state.record_bytes+state.index_bytes+8*bitset_storage_words(state.deleted)+
     document_history_bytes(state.events)
 fn document_state_optional_bytes(borrow state:DocumentState) -> i64
   = document_read_cache_bytes(state.read)+8*len(state.index_owners)
@@ -395,8 +399,12 @@ effect(fs,unsafe) fn document_read_step(fd:i64,buffer:ptr,size:i64,at:i64) -> Do
     if count>0 then DocumentRead { at=at+count,status=0,done=false }
     else if count==0 then DocumentRead { at=at,status=0,done=true }
     else let code=i64(load_i32(rt_errno(),0)) in DocumentRead { at=at,status=if code==4 then 0 else code,done=false }
+; A checkpoint or a backup holds the whole database in one frame, so it may be
+; larger than a transaction (options.max_transaction). It is never longer than
+; its file.
+fn document_checkpoint_maximum() -> i64 = 17179869184
 effect(fs,unsafe) fn document_read_bytes(fd:i64,size:i64) -> BytesResult
-  = if size<0 || size>268435456 then bytes_error(27,"native document frame limit",0) else
+  = if size<0 || size>document_checkpoint_maximum() then bytes_error(27,"native document frame limit",0) else
     let buffer=arr(i in 0..size) u8(0) in
     let result=loop(step=DocumentRead {at=0,status=0,done=false}) while step.status==0 && !step.done && step.at<size
       next(document_read_step(fd,data(buffer),size,step.at)) yield step in
@@ -447,7 +455,7 @@ effect(fs,unsafe) fn document_recover_from(fd:i64,size:i64,start:i64,options:Doc
         ; A reference checkpoint repeats state already established by earlier
         ; frames; sequential replay only verifies and skips it.
         let reference=(str_equal(magic,"AXDSR005") || str_equal(magic,"AXDSH005")) && result.end>start in
-        if (!str_equal(magic,"AXDTX001") && !str_equal(magic,"AXDTB001") && !str_equal(magic,"AXDTB002") && !str_equal(magic,"AXDTB003") && !delete_delta && !put_delta && !checkpoint && !reference) || length<0 || length>options.max_transaction ||
+        if (!str_equal(magic,"AXDTX001") && !str_equal(magic,"AXDTB001") && !str_equal(magic,"AXDTB002") && !str_equal(magic,"AXDTB003") && !delete_delta && !put_delta && !checkpoint && !reference) || length<0 || length>(if checkpoint || reference then document_checkpoint_maximum() else options.max_transaction) ||
           (!checkpoint && !reference && sequence!=result.state.revision+1) || (reference && sequence!=result.state.revision) || sequence<0 then
           DocumentRecovery { status=84,state=result.state,end=size } else
         if length>size-result.end-48 then if !repair || document_tail_finished(fd,size,result.end) then DocumentRecovery {status=84,state=result.state,end=size} else let truncated=rt_truncate(fd,result.end) in
@@ -465,12 +473,10 @@ effect(fs,unsafe) fn document_recover_from(fd:i64,size:i64,start:i64,options:Doc
           if doc_field(dump,"catalog").kind!=6 || doc_field(dump,"records").kind!=5 || doc_field(dump,"indexes").kind!=5 || doc_field(dump,"events").kind!=5 then DocumentRecovery { status=84,state=result.state,end=0 } else
           let records=document_records_parse(json_array_values(doc_field(dump,"records"))) in let indexes=json_array_values(doc_field(dump,"indexes")) in let read=document_read_cache(records) in
           DocumentRecovery { status=0,end=0,state=DocumentState { revision=sequence,catalog=doc_field(dump,"catalog"),records=records,deleted=bitset_empty(),indexes=indexes,index_bytes=document_indexes_bytes(indexes),index_owners=document_index_owners(indexes,records,read.positions),events=document_history_from(document_events_parse(json_array_values(doc_field(dump,"events")))),floor=json_int(doc_field(dump,"floor")).value,lookup=document_lookup_build(records,indexes,doc_field(dump,"catalog")),read=read,record_bytes=document_records_bytes(records),absent=doc_object() } } in
-        let recovered=if document_state_size(applied.state)>options.max_memory && bitset_len(applied.state.deleted)>0
-          then document_state_dense(applied.state) else applied.state in
-        let resident=document_state_size(recovered) in let optional=if resident>options.max_memory then document_state_optional_bytes(recovered) else 0 in
-        let state=if optional==0 then recovered else document_state_drop_caches(recovered) in
-        if resident-optional>options.max_memory || document_live_count(state)>options.max_records then DocumentRecovery { status=27,state=result.state,end=size }
-        else DocumentRecovery { status=applied.status,state=state,end=if put_delta then applied.end else result.end+length+48 }) yield result
+        ; What is on disk is opened whatever the memory limit is: it stops new
+        ; documents, and must not keep anyone from reading or deleting old ones.
+        if document_live_count(applied.state)>options.max_records then DocumentRecovery { status=27,state=result.state,end=size }
+        else DocumentRecovery { status=applied.status,state=applied.state,end=if put_delta then applied.end else result.end+length+48 }) yield result
 effect(fs,unsafe) fn document_recover_range(fd:i64,size:i64,start:i64,options:DocumentOptions,repair:bool) -> DocumentRecovery
   = document_recover_from(fd,size,start,options,repair,DocumentRecovery {status=0,state=document_empty(),end=start})
 effect(fs,unsafe) fn document_recover(fd:i64,size:i64,options:DocumentOptions) -> DocumentRecovery
@@ -485,7 +491,7 @@ effect(fs,unsafe) fn document_reserved_scan(fd:i64,size:i64,options:DocumentOpti
     if zero then DocumentReservedScan {result=previous,done=true} else
     if remaining<48 || len(header.value)!=32 then DocumentReservedScan {result=previous with {status=84},done=true} else
     let length=bytes_le64(header.value,8) in
-    if length<0 || length>options.max_transaction || length>remaining-48 then DocumentReservedScan {result=previous with {status=84},done=true} else
+    if length<0 || length>document_checkpoint_maximum() || length>remaining-48 then DocumentReservedScan {result=previous with {status=84},done=true} else
     let applied=document_recover_from(fd,previous.end+length+48,128,options,false,previous) in
     DocumentReservedScan {result=applied,done=applied.status!=0}
 effect(fs,unsafe) fn document_reserved_salvage(fd:i64,size:i64,options:DocumentOptions,previous:DocumentRecovery) -> DocumentRecovery
@@ -510,7 +516,7 @@ effect(fs,unsafe) fn document_reference_hint(fd:i64,roots:DocumentRoot,allow_laz
     DocumentCheckpointHint {status=0,end=at+length+48,revision=revision,at=at,lazy=lazy}
 effect(fs,unsafe) fn document_recover_reserved(fd:i64,roots:DocumentRoot,options:DocumentOptions) -> DocumentRecovery
   = let hint=document_reference_hint(fd,roots,false) in
-    if hint.status!=0 then document_recover_range(fd,roots.end,128,options,false) else
+    if hint.status!=0 || hint.end>268435456 then document_recover_range(fd,roots.end,128,options,false) else
     let frame=hint.at in let positioned=rt_seek(fd,0) in let file=document_read_bytes(fd,hint.end) in
     if positioned<0 || !file.ok || len(file.value)!=hint.end then document_recover_range(fd,roots.end,128,options,false) else
     let bytes=file.value in let length=hint.end-frame-48 in let body=byte_slice(bytes,frame+32,frame+32+length) in
@@ -520,9 +526,8 @@ effect(fs,unsafe) fn document_recover_reserved(fd:i64,roots:DocumentRoot,options
     let decoded=document_reference_decode(bytes,frame,body,hint.revision,options) in
     let applied=document_apply_binary(document_empty(),decoded,hint.revision,true) in
     if applied.status!=0 then DocumentRecovery {status=applied.status,state=document_empty(),end=hint.end} else
-    let resident=document_state_size(applied.state) in let optional=if resident>options.max_memory then document_state_optional_bytes(applied.state) else 0 in
-    let state=if optional==0 then applied.state else document_state_drop_caches(applied.state) in
-    if resident-optional>options.max_memory || document_live_count(state)>options.max_records then DocumentRecovery {status=27,state=document_empty(),end=hint.end} else
+    let state=applied.state in
+    if document_live_count(state)>options.max_records then DocumentRecovery {status=27,state=document_empty(),end=hint.end} else
     document_recover_from(fd,roots.end,128,options,false,DocumentRecovery {status=0,state=state,end=hint.end})
 ; Journal frame starts from 128 up to limit, read from headers only. Lazy open
 ; uses them to verify just the frames holding the bytes it decodes.
@@ -636,6 +641,8 @@ effect(fs,process,unsafe) fn document_open_mode(path:Arr u8 _,options:DocumentOp
     let status=if recovered.status!=0 then recovered.status else if !repaired then 5 else 0 in
     let actual=if status==0 then rt_file_size(fd) else 0 in let positioned=if status==0 then rt_seek(fd,if version==2 then recovered.end else actual) else -1 in
     DocumentDB { status=status,poison=status,fd=if fd<0 then -1 else rt_handle_new(fd,1),lock=if lock<0 then -1 else rt_handle_new(lock,1),directory=if directory<0 then -1 else rt_handle_new(directory,1),path=path,origin=entropy.value,end=if version==2 then recovered.end else actual,reserved=version==2,capacity=actual,generation=if version==2 then recovered.state.revision else 0,slot=roots.slot,behind=0,waits=0,snapshot=document_snapshot(entropy.value,recovered.state),options=options }
+; A commit that would make the database larger than its limits.
+fn document_full(move db:DocumentDB) -> DocumentDB = db with {status=27}
 fn document_view(db:DocumentDB) -> DocumentSnapshot = db.snapshot
 
 ; Visit deleted positions in the original physical order, the same order
@@ -676,7 +683,7 @@ effect(fs,unsafe) fn document_commit_deletes(move db:DocumentDB,borrow deleted:B
     if !document_storage_current(db) then db with {status=409} else
     let before=document_state_index_refs(db.snapshot.state) in
     if !document_index_owners_complete(before) then db with {status=84} else
-    let sequence=before.revision+1 in let floor=if sequence>db.options.history then sequence-db.options.history else 0 in
+    let sequence=before.revision+1 in let floor=document_next_floor(before,sequence,db.options) in
     document_commit_delete_frame(db,before,deleted,document_deleted_events(before,deleted,sequence),sequence,floor)
 
 ; Replay updates rows where they are and appends new ones. A transaction that
@@ -746,7 +753,7 @@ effect(fs,unsafe) fn document_commit(move db:DocumentDB,move tx:DocumentTx) -> D
     let start=if len(refreshed.start)>0 then check len(refreshed.start)>0 in refreshed.start[0] else DocumentTxStart {state=previous,gone=bitset_empty()} in
     ; Later deletes in such a transaction are told from the snapshot's own rows.
     let refreshed=if started && refreshed.prefix_preserved then refreshed else document_commit_order(previous,refreshed) in
-    let sequence=previous.revision+1 in let floor=if sequence>db.options.history then sequence-db.options.history else 0 in
+    let sequence=previous.revision+1 in let floor=document_next_floor(previous,sequence,db.options) in
     let kept=refreshed.prefix_preserved && len(refreshed.records)>=refreshed.base_count in
     let same_catalog=str_equal(previous.catalog.raw,refreshed.catalog.raw) in
     let none=document_history_array(document_history_empty()) in
@@ -792,11 +799,13 @@ effect(fs,unsafe) fn document_publish_commit(move db:DocumentDB,move next_state:
   = let length=frame.length in
     if length>db.options.max_transaction || db.end>9223372036854775807-length-48 || document_live_count(next_state)>db.options.max_records then db with {status=27} else
     let added=sum(i in 0..n) document_event_bytes(pending[i]) in
-    let next_state=if document_state_size(next_state)+added>db.options.max_memory && bitset_len(next_state.deleted)>0
+    let limit=db.options.max_memory in let marked=bitset_len(next_state.deleted) in
+    ; At the limit only documents that make the database larger are refused. A
+    ; commit that just marks rows as deleted leaves record_bytes for later.
+    let deletes=marked>bitset_len(db.snapshot.state.deleted) && next_state.record_bytes==db.snapshot.state.record_bytes in
+    let next_state=if marked>0 && !deletes && document_state_size(next_state)+added>limit
       then document_state_dense(next_state) else next_state in
-    let resident=document_state_size(next_state)+added in let optional=if resident>db.options.max_memory then document_state_optional_bytes(next_state) else 0 in
-    let next_state=if optional==0 then next_state else document_state_drop_caches(next_state) in
-    if resident-optional>db.options.max_memory then db with {status=27} else
+    if !deletes && next_state.record_bytes>db.snapshot.state.record_bytes && document_state_size(next_state)+added>limit then db with {status=27} else
     let written=if len(frame.bytes)>0 then document_write_commit_frame(db,frame.bytes,frame.magic,sequence)
       else document_write_commit_stream(db,next_state,pending,length,frame.index_bytes,sequence,frame.magic,frame.names) in
     if written.status!=0 then written else
@@ -901,7 +910,7 @@ effect(fs,unsafe) fn document_checkpoint_publish(move db:DocumentDB,borrow parts
 effect(fs,unsafe) fn document_checkpoint_reference(move db:DocumentDB) -> DocumentDB
   = let state=db.snapshot.state in let bodies=document_reference_encode(state,db.end) in
     let history=bodies.history in let body=bodies.records in let length=len(body) in let history_length=len(history) in
-    if length+history_length>db.options.max_transaction || db.end>9223372036854775807-length-history_length-128 then db with {status=27} else
+    if length+history_length>document_checkpoint_maximum() || db.end>9223372036854775807-length-history_length-128 then db with {status=27} else
     let frame=db.end+history_length+48 in let next_end=frame+length+48 in
     let parts=arr(i in 0..7) if i==0 then document_checkpoint_header("AXDSH005",history,state.revision)
       else if i==1 then history else if i==2 then document_checkpoint_footer(history)
@@ -910,7 +919,7 @@ effect(fs,unsafe) fn document_checkpoint_reference(move db:DocumentDB) -> Docume
     document_checkpoint_publish(db,parts,next_end,frame)
 effect(fs,unsafe) fn document_checkpoint_lazy(move db:DocumentDB,borrow body:Arr u8 _) -> DocumentDB
   = let length=len(body) in
-    if length>db.options.max_transaction || db.end>9223372036854775807-length-80 then db with {status=27} else
+    if length>document_checkpoint_maximum() || db.end>9223372036854775807-length-80 then db with {status=27} else
     let parts=arr(i in 0..4) if i==0 then document_checkpoint_header("AXDSH005",body,db.snapshot.state.revision)
       else if i==1 then body else if i==2 then document_checkpoint_footer(body) else arr(j in 0..32) u8(0) in
     document_checkpoint_publish(db,parts,db.end+length+48,0-db.end)
@@ -920,7 +929,7 @@ effect(fs,unsafe) fn document_checkpoint(move db:DocumentDB) -> DocumentDB
     let state=document_state_dense(db.snapshot.state) in let db=db with {snapshot=document_snapshot(db.origin,state)} in
     if !document_reference_preferred(db) then document_checkpoint_rewrite(db) else
     let lazy=if document_lazy_checkpoint_preferred(state) then document_lazy_checkpoint_encode(state) else "" in
-    if len(lazy)>0 && len(lazy)<=db.options.max_transaction then document_checkpoint_lazy(db,lazy) else
+    if len(lazy)>0 && len(lazy)<=document_checkpoint_maximum() then document_checkpoint_lazy(db,lazy) else
     if document_reference_ready(state) then document_checkpoint_reference(db) else document_checkpoint_rewrite(db)
 ; Explicit compaction always rewrites a complete, legacy-readable snapshot.
 effect(fs,unsafe) fn document_compact(move db:DocumentDB) -> DocumentDB
@@ -939,7 +948,7 @@ effect(fs,unsafe) fn document_recycle(move db:DocumentDB) -> DocumentDB
 private effect(fs,unsafe) fn document_rewrite(move db:DocumentDB,reserve:bool) -> DocumentDB
   =
     let body=document_compact_encode(db.snapshot.state) in
-    if len(body)>db.options.max_transaction then db with { status=27 } else
+    if len(body)>document_checkpoint_maximum() then db with { status=27 } else
     let temporary=concat(db.path,"/documents.tmp\0") in let target=concat(db.path,"/documents.axdb\0") in
     let fd=rt_open(data(temporary),rt_open_write()) in if fd<0 then db with { status=5 } else
     let seek=rt_seek(document_fd(db),0) in let header=document_read_bytes(document_fd(db),40) in

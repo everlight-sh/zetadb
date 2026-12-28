@@ -10,7 +10,7 @@ import "std:bitset"
 ; change history are first-class state, rather than keys in the legacy KV store.
 type DocumentOptions = { durable:bool, max_memory:i64, max_records:i64, max_transaction:i64, history:i64 }
 fn document_options() -> DocumentOptions
-  = DocumentOptions { durable=true,max_memory=67108864,max_records=16777216,max_transaction=268435456,history=1024 }
+  = DocumentOptions { durable=true,max_memory=134217728,max_records=16777216,max_transaction=268435456,history=1024 }
 sealed type DocumentCachedValue = {document:DocValue,encoded:JsonFragment}
 type DocumentCollectionRange = { start:i64,count:i64,cached:Arr DocumentCachedValue _ }
 type DocumentCollectionCounts = { counts:HashMap<Arr u8 _,i64>,names:Vec<Arr u8 _> }
@@ -154,6 +154,19 @@ type DocumentState = { revision:i64, catalog:Json, records:Arr DocumentRecord _,
 fn document_state_complete(borrow state:DocumentState) -> bool = state.absent.count==0
 fn document_state_absent(borrow state:DocumentState,borrow collection:Arr u8 _) -> bool = state.absent.count>0 && json_get_atom(state.absent,collection).present
 fn document_record_bytes(borrow record:DocumentRecord) -> i64 = len(record.collection)+len(record.key)+len(record.document.raw)+128
+; A text of its own size: a slice of a command keeps all of the command.
+fn document_text_own(borrow text:Arr u8 n) -> Arr u8 _ = byte_copy(arr(i in 0..n) u8(0),0,text)
+; The history a commit leaves behind it: the last options.history revisions, but
+; no more than a quarter of the memory limit. Without that a few hundred
+; versions of one large document would fill the database. A revision goes as a
+; whole. A watch that asks for an older one is told to start again (410).
+fn document_next_floor(borrow state:DocumentState,sequence:i64,options:DocumentOptions) -> i64
+  = let oldest=if sequence>options.history then sequence-options.history else 0 in
+    let first=if oldest>state.floor then oldest else state.floor in
+    let excess=document_history_bytes(state.events)-options.max_memory/4 in if excess<=0 then first else
+    loop(i=0,left=excess,floor=first) while left>0 && i<document_history_len(state.events) next(i+1,
+      left-document_event_bytes(document_history_get(state.events,i)),
+      let at=document_history_get(state.events,i).sequence in if at>floor then at else floor) yield floor
 fn document_records_bytes(borrow records:Arr DocumentRecord n) -> i64 = sum(i in 0..n) document_record_bytes(records[i])
 sealed type DocumentSnapshot = { origin:Arr u8 _, state:DocumentState }
 type DocumentTxStart = {state:DocumentState,gone:BitSet}
@@ -701,6 +714,7 @@ fn document_write_source(move tx:DocumentTx,collection:Arr u8 _,key:Arr u8 _,val
     let metadata=doc_field(tx.catalog,collection) in
     if doc_field(metadata,"source").kind!=1 then document_tx_error(tx,30) else
     if len(key)==0 || len(key)>4032 || !utf8_valid(key) then document_tx_error(tx,22) else
+    let collection=document_text_own(collection) in let key=document_text_own(key) in
     let at=document_tx_at(tx,collection,key) in
     if str_equal(mode,"insert") && at>=0 then document_tx_error(tx,17) else if str_equal(mode,"replace") && at<0 then document_tx_error(tx,404) else
     if !str_equal(mode,"insert") && !str_equal(mode,"upsert") && !str_equal(mode,"replace") && !str_equal(mode,"delete") then document_tx_error(tx,22) else

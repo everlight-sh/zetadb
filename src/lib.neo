@@ -20,19 +20,27 @@
 ; again for as long as nobody has written to that collection. A read that
 ; starts after a write has returned always sees that write, in every worker.
 ;
-; Statuses: 0 done, 404 not found, 22 invalid, 16 another program has the
-; database, 111 the owner process crashed during this write, which may or may
-; not be saved. Other statuses are errors of the system, as in errno.
+; Statuses: 0 done, 404 not found, 22 invalid, 27 the database is full
+; (db_memory), 16 another program has the database, 111 the owner process
+; crashed during this write, which may or may not be saved. Other statuses are
+; errors of the system, as in errno.
 import "held.neo"
 import "shared.neo"
 import "std:process_slot"
 
-sealed type Db = { path:Arr u8 _ }
-fn db(path:Arr u8 n) -> Db = Db { path=path }
+sealed type Db = { path:Arr u8 _,memory:i64 }
+fn db(path:Arr u8 n) -> Db = Db { path=path,memory=0 }
+; The database keeps all its documents in memory. It may use a third of the
+; memory that the machine or container has, 128 MB at least, or as many
+; megabytes as the program says: db_memory(db("data"),2048). At that limit a
+; write that would make the database larger returns status 27. Reading, deleting
+; and opening the database go on. The call that opens it decides, which is
+; db_share when that is used.
+fn db_memory(store:Db,megabytes:i64) -> Db = store with { memory=if megabytes<1 || megabytes>1073741824 then -1 else megabytes*1048576 }
 
 ; Call it once, before the server starts its workers.
 effect(fs,net,process,unsafe) fn db_share(store:Db) -> IntResult
-  = let own=db_close(store) in let status=ds_share(store.path) in
+  = let own=db_close(store) in let status=ds_share(store.path,store.memory) in
     if status==0 then int_ok(0) else int_error(status,if status==16 then "Another program has the database open" else "The database cannot be opened",0)
 
 ; Slot 0 holds the open database, slot 1 the connection to its owner.
@@ -53,9 +61,9 @@ private effect(fs,net,time,process,unsafe) fn db_answer(store:Db,command:Json) -
       ; The program that shared the database ended meanwhile.
       if asked.result.status==16 && !ds_shared(store.path) then db_own(store,command) else asked
 ; A program that has just been stopped may take a moment to let go of its files.
-private effect(fs,net,process,unsafe) fn db_waited(path:Arr u8 _) -> DbHeld
-  = loop(held=db_fresh(path,db_waits()),tries=0) while held.session.db.status==16 && tries<25
-      next(let closed=document_close(held.session.db) in let paused=ds_pause(20) in db_fresh(path,db_waits()),tries+1) yield held
+private effect(fs,net,process,unsafe) fn db_waited(store:Db) -> DbHeld
+  = loop(held=db_fresh(store.path,store.memory,db_waits()),tries=0) while held.session.db.status==16 && tries<25
+      next(let closed=document_close(held.session.db) in let paused=ds_pause(20) in db_fresh(store.path,store.memory,db_waits()),tries+1) yield held
 ; In a handler of an HTTP server a save does not sync the disk itself. The reply
 ; waits, with those of the other requests that the server handles together, for
 ; db_saved, which syncs once for all of them. A reply that was sent means that
@@ -84,7 +92,7 @@ private effect(fs,net,process,unsafe) fn db_open(store:Db) -> DbHeld
     else db_opening(store)
 ; Nobody counts the writes of a process that has the database for itself.
 private effect(fs,net,process,unsafe) fn db_opening(store:Db) -> DbHeld
-  = let held=db_waited(store.path) in let alone=if held.session.db.status==0 then ds_page_valid(store.path,false) else noop() in held
+  = let held=db_waited(store) in let alone=if held.session.db.status==0 then ds_page_valid(store.path,false) else noop() in held
 private effect(fs,net,process,unsafe) fn db_own(store:Db,command:Json) -> DbAnswer
   = let held=db_open(store) in
     if held.session.db.poison!=0 then

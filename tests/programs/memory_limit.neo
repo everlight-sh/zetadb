@@ -1,0 +1,43 @@
+; An application at its database's memory limit (tests/memory_limit.py).
+import "../../src/lib.neo"
+import "../../src/memory.neo"
+import "std:time"
+
+fn ml_text(size:i64) -> Arr u8 _ = check size>=0 in arr(i in 0..size) u8(97+i%26)
+fn ml_note(size:i64,number:i64) -> Json = json_parse(concat("{\"n\":",int_text(number),",\"text\":\"",ml_text(size),"\"}")).value
+fn ml_key(i:i64) -> Arr u8 _ = int_text(1000000+i)
+effect(fs) fn ml_say(borrow name:Arr u8 _,value:i64) -> unit = let shown=print_out(concat(name," ",int_text(value),"\n")) in noop()
+effect(fs,net,time,process,unsafe) fn ml_fill(store:Db,size:i64,most:i64) -> i64
+  = loop(i=0,open=true) while open && i<most next(if open then i+1 else i,db_put(store,"notes",ml_key(i),ml_note(size,i)).status==0) yield if open then i else i-1
+effect(fs,net,time,process,unsafe) fn ml_limit(store:Db) -> unit
+  = let count=ml_fill(store,60,10000000) in let a=ml_say("filled",count) in let b=ml_say("full",db_put(store,"notes","another",ml_note(60,0)).status) in
+    let started=monotonic_ms().value in let refused=loop(i=0,n=0) while i<2000 next(i+1,if db_put(store,"notes",concat("x",int_text(i)),ml_note(60,i)).status==27 then n+1 else n) yield n in
+    let c=ml_say("refused",refused) in let d=ml_say("refused_ms",monotonic_ms().value-started) in
+    let e=ml_say("count",db_count(store,"notes")) in let f=ml_say("get",db_int(db_get(store,"notes",ml_key(count/2)).document,"n")-count/2) in
+    let g=ml_say("list",len(db_list(store,"notes","",100).records)) in
+    let h=ml_say("smaller",db_put(store,"notes",ml_key(1),ml_note(1,1)).status) in let i=ml_say("same_size",db_put(store,"notes",ml_key(2),ml_note(60,4)).status) in
+    let j=ml_say("larger",db_put(store,"notes",ml_key(3),ml_note(5000,3)).status) in
+    let k=ml_say("deleted",loop(i=0,bad=0) while i<1500 next(i+1,if db_delete(store,"notes",ml_key(10+i)).status==0 then bad else bad+1) yield bad) in
+    let l=ml_say("again",loop(i=0,bad=0) while i<20 next(i+1,if db_put(store,"notes",concat("y",int_text(i)),ml_note(60,i)).status==0 then bad else bad+1) yield bad) in
+    ml_say("end",db_count(store,"notes"))
+; One large document, saved many more times than would fit.
+effect(fs,net,time,process,unsafe) fn ml_versions(store:Db) -> unit
+  = let bad=loop(i=0,bad=0) while i<1500 next(i+1,if db_put(store,"notes","one",ml_note(100000,i)).status==0 then bad else bad+1) yield bad in
+    let a=ml_say("versions_failed",bad) in let b=ml_say("version",db_int(db_get(store,"notes","one").document,"n")) in
+    let stats=db_command(store,json_parse("{\"op\":\"stats\"}").value) in
+    let c=ml_say("estimate",json_int(json_get(stats.value,"residentEstimate").value).value) in ml_say("limit",json_int(json_get(stats.value,"memoryLimit").value).value)
+; More than 256 MiB of documents: compacted, opened, saved elsewhere, read.
+effect(fs,net,time,process,unsafe) fn ml_large(store:Db,borrow copy:Arr u8 _) -> unit
+  = let a=ml_say("large",ml_fill(store,1000000,290)) in
+    let b=ml_say("compact",db_command(store,json_parse("{\"op\":\"compact\",\"reserve\":true}").value).status) in
+    let c=ml_say("saved",db_put(store,"notes","last",ml_note(10,7)).status) in let closed=ml_say("closed",db_close(store)) in
+    let d=ml_say("reopened",db_count(store,"notes")) in let e=ml_say("number",db_int(db_get(store,"notes",ml_key(289)).document,"n")) in
+    ml_say("backup",if len(copy)==0 then 0 else db_command(store,json_parse(concat("{\"op\":\"backup\",\"path\":",json_quote(copy),"}")).value).status)
+effect(fs,net,time,env,process,unsafe) fn main() -> unit
+  = let mode=cli_arg(1).value in let megabytes=int_parse(cli_arg(3).value).value in
+    let store=if cli_arg(3).present then db_memory(db(cli_arg(2).value),megabytes) else db(cli_arg(2).value) in
+    let shared=if str_equal(cli_arg(4).value,"shared") then ml_say("share",if db_share(store).ok then 0 else 1) else noop() in
+    let done=if str_equal(mode,"limit") then ml_limit(store) else if str_equal(mode,"versions") then ml_versions(store) else if str_equal(mode,"large") then ml_large(store,cli_arg(5).value)
+      else if str_equal(mode,"parse") then ml_say("memory",document_memory_parse(fs_read(cli_arg(2).value).value,megabytes))
+      else let a=ml_say("put",db_put(store,"notes","new",ml_note(60,0)).status) in let b=ml_say("count",db_count(store,"notes")) in ml_say("delete",db_delete(store,"notes",ml_key(5)).status) in
+    let closed=db_close(store) in noop()

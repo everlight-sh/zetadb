@@ -1,3 +1,4 @@
+import "memory.neo"
 import "document/session.neo"
 import "document/watch.neo"
 import "std:time"
@@ -227,10 +228,10 @@ effect(fs,time,env,process,unsafe) fn main() -> unit
     if !path.present || !input.present then document_cli_fail("usage: DIRECTORY COMMANDS.json") else
     if str_equal(path.value,"restore") then
       let destination=cli_arg(3) in if !destination.present then document_cli_fail("usage: restore SOURCE DESTINATION") else
-      let status=document_restore(input.value,destination.value,document_options()) in
+      let status=document_restore(input.value,destination.value,document_options_here()) in
       let output=print_out(concat(document_response_bytes(DocResult { status=status,value=json_value_null() }),"\n")) in
       if status!=0 then process_exit(2) else noop() else
-    let opened=document_open_lazy(path.value,document_options()) in
+    let opened=document_open_lazy(path.value,document_options_here()) in
     if opened.status!=0 then let closed=document_close(opened) in document_cli_fail(concat("open failed: ",int_text(opened.status))) else
     let commands=document_cli_input(input.value,path.value,16777216) in
     if commands.status!=0 then let closed=document_close(opened) in document_cli_fail("invalid command array") else

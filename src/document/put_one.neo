@@ -34,21 +34,25 @@ fn document_put_one_plan(borrow db:DocumentDB,borrow command:Json,borrow op:Arr 
 type DocumentPutOneResult = {done:bool,db:DocumentDB}
 ; done is false, with the database as it was, when the general path must decide.
 effect(fs,unsafe) fn document_put_one(move db:DocumentDB,borrow command:Json,borrow plan:DocumentPutOne) -> DocumentPutOneResult
-  = if document_fd(db)<0 || db.poison!=0 || !document_storage_current(db) then DocumentPutOneResult {done=false,db=db} else
+  = if document_fd(db)<0 || db.poison!=0 || len(db.snapshot.state.records)<1 || !document_storage_current(db) then DocumentPutOneResult {done=false,db=db} else
     let collection=json_view_text(json_get_view(command,"collection")).value in let key=json_view_text(json_get_view(command,"key")).value in
     let at=plan.at in let n=len(db.snapshot.state.records) in
+    ; The names stay in the record, so they must not hold on to the command.
+    let last=check n-1>=0 && n-1<len(db.snapshot.state.records) in db.snapshot.state.records[n-1].collection in
+    let collection=if str_equal(last,collection) then last else document_text_own(collection) in let key=document_text_own(key) in
     let old=if at<0 || at>=n then document_record_packed(collection,key,doc_value_null()) else check at>=0 && at<len(db.snapshot.state.records) in db.snapshot.state.records[at] in
-    let sequence=db.snapshot.state.revision+1 in let floor=if sequence>db.options.history then sequence-db.options.history else 0 in
+    let sequence=db.snapshot.state.revision+1 in let floor=document_next_floor(db.snapshot.state,sequence,db.options) in
     let event=document_event_packed(collection,key,old.document,plan.value,sequence,0) with {before_at=if at<0 then -1 else old.at,end=true} in
     let events=arr(i in 0..1) event in let names=document_put_names(events) in
     let first=document_put_head_size(names) in let length=first+document_put_event_size(event) in
     let record_bytes=db.snapshot.state.record_bytes+document_record_bytes(document_record_packed(collection,key,plan.value))-(if at<0 then 0 else document_record_bytes(old)) in
     let added=document_event_bytes(event) in
-    let resident=document_state_size(db.snapshot.state)+added+record_bytes-db.snapshot.state.record_bytes+64 in
+    let resident=document_state_size(db.snapshot.state)+added+2*(record_bytes-db.snapshot.state.record_bytes)+64 in
     if len(names)!=1 || !document_put_events_fit(events) || length>document_journal_chunk_size() || length>db.options.max_transaction ||
-       db.end>9223372036854775807-length-48 || n>=db.options.max_records ||
-       ; The tables for reading may double as they grow.
-       resident+document_state_optional_bytes(db.snapshot.state)>db.options.max_memory then DocumentPutOneResult {done=false,db=db} else
+       db.end>9223372036854775807-length-48 then DocumentPutOneResult {done=false,db=db} else
+    ; At the limit only what makes the database larger is refused, and at once.
+    if at<0 && n>=db.options.max_records || (at<0 || record_bytes>db.snapshot.state.record_bytes) && resident>db.options.max_memory then
+      DocumentPutOneResult {done=true,db=document_full(db)} else
     let placed=document_event_offsets_at(events,first,db.end+32,true) in
     let bytes=document_binary_put_encode(floor,names,placed) in
     let written=document_write_commit_frame(db,bytes,"AXDTB005",sequence) in

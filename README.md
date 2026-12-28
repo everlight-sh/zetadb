@@ -82,6 +82,7 @@ effect fn main() -> unit
 | `db_find(store,collection,filter,limit)` | the records that match a filter |
 | `db_count(store,collection)` | how many documents there are |
 | `db_command(store,command)` | any command of this document |
+| `db_memory(db("data"),megabytes)` | a store with its own memory limit, see below |
 
 Reads give a document as it is stored, without making JSON of it. `db_text`,
 `db_int`, `db_bool` and `db_has` read one field of `note.document`, `db_field`
@@ -91,11 +92,28 @@ gives a field that is a document or a list itself, and `db_json` or
 `records`, each with a `key` and a `document`.
 
 A write that returns status 0 is on disk. `db_get`, `db_list`, `db_count` and
-writes take the same time in a large collection as in a small one, so choose
-keys in the order you show records: a time that counts down puts new ones
-first. `db_find` looks at every document unless the filter's field has an index
-(`create_index`). An index makes each write slower as the collection grows,
-because a commit copies its table of rows.
+saves of one document take the same time in a large collection as in a small
+one, so choose keys in the order you show records: a time that counts down puts
+new ones first. `db_find` looks at every document unless the filter's field has
+an index (`create_index`). Some writes copy the table of rows, so they get
+slower as the database grows: every write when there is an index (14 ms with
+300,000 small documents), and the first save after a delete (16 ms with 300,000,
+55 ms with a million).
+
+The database keeps all its documents in memory. It may use a third of the memory
+that the machine, container or service has, but at least 128 MB, so a machine
+with 8 GB has room for some 5 million documents of 70 bytes. Where that memory
+cannot be told (macOS) the limit is 1 GB. `db_memory(db("data"),2048)` sets
+another limit, in megabytes; with `db_share` it is the store given to that call
+that counts. At the limit a write that would make the database larger returns
+status 27. Reading, deleting, saving a smaller document and opening the database
+go on, also with a limit that was lowered or on a smaller machine.
+`db_command(store,json_parse("{\"op\":\"stats\"}").value)` tells the size
+(`residentEstimate`) and the limit (`memoryLimit`) in bytes. The estimate is
+within about a fifth of what was measured; compacting takes up to 2.5 times as much for
+a moment, which is why the limit is only a third. With a million small documents opening
+takes 0.7 s, and compacting, which happens now and then, holds up requests for
+1.1 s. The most is 16,777,216 documents.
 
 One process has the files open. A server with several workers calls
 `db_share(store)` once before it starts them, in its startup hook for example.
@@ -231,9 +249,11 @@ commit grows it again.
 This is still an in-memory document engine backed by a durable journal. It has
 no page-backed B+tree, background checkpointing or bounded-memory disk scans
 yet. Record tables and indexes can still
-need whole-buffer copies/rebuilds. Default limits are a 64 MiB logical state
-estimate, 256 MiB transaction frame, 16 MiB document and 1,024 retained revisions.
-The estimate is not a hard RSS cap. It is not yet a million-row production DB.
+need whole-buffer copies/rebuilds. Limits are the memory limit above, a 256 MiB
+transaction frame, 16 MiB document and 1,024 retained revisions, or fewer once
+these take a quarter of the memory limit. The estimate is not a hard RSS cap.
+A checkpoint, a compacted file or a backup holds the whole database in one
+frame, which may be larger than 256 MiB; earlier versions cannot open such a file.
 
 ## Tests and benchmarks
 

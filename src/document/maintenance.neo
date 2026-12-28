@@ -39,7 +39,7 @@ effect(fs,process,unsafe) fn document_backup(snapshot:DocumentSnapshot,path:Arr 
     let entropy=random_bytes(16) in let initial=concat("AXDOC001",document_le64(1),entropy.value) in
     let header=concat(initial,document_le64(document_checksum(initial))) in
     let body=document_binary_encode(document_state_dense(snapshot.state),document_history_array(snapshot.state.events),true) in
-    if !entropy.ok || len(body)>268435456 then 27 else
+    if !entropy.ok || len(body)>document_checkpoint_maximum() then 27 else
     let prefix=concat("AXDSB003",document_le64(len(body)),document_le64(snapshot.state.revision)) in
     let bytes=concat(header,prefix,document_le64(document_frame_hash(prefix,body)),body,document_le64(len(body)+48),"AXDONE01") in
     let file=concat(path,"/documents.axdb") in let written=fs_write(file,bytes) in

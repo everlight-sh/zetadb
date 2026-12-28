@@ -1,4 +1,5 @@
 ; neo db: look after a database directory from the terminal.
+import "memory.neo"
 import "document/server.neo"
 import "lib.neo"
 
@@ -23,6 +24,7 @@ private fn dc_reason(status:i64) -> Arr u8 _
     else if status==2 then "no such file or directory"
     else if status==17 then "the destination already exists"
     else if status==404 then "no such collection"
+    else if status==27 then "the database is as large as it may become on this machine"
     else if status==5 then "the file could not be read or is damaged"
     else concat("status ",int_text(status))
 private effect(fs,process,unsafe) fn dc_finish(status:i64,borrow message:Arr u8 _) -> unit
@@ -32,7 +34,7 @@ private fn dc_op(op:Arr u8 n,rest:Arr u8 _) -> Json = json_parse(concat("{\"op\"
 private effect(fs,net,time,process,unsafe) fn dc_run(borrow path:Arr u8 _,command:Json) -> DocResult
   = if !fs_stat(concat(path,"/documents.axdb"),true).ok then doc_error(2) else
     if ds_shared(path) then let result=db_command(db(path),command) in let closed=db_close(db(path)) in result else
-    let opened=document_open(path,document_options()) in
+    let opened=document_open(path,document_options_here()) in
     if opened.status!=0 then let status=opened.status in let closed=document_close(opened) in doc_error(status) else
     let step=document_session_command(document_session(opened),command) in let result=step.result in
     let closed=document_close_handles(step.session.db) in result
@@ -51,7 +53,7 @@ private effect(fs,net,time,env,process,unsafe) fn dc_serve(borrow path:Arr u8 _,
   = let named=env_get("NEO_DB_TOKEN") in let token=if named.present then named.value else env_get("ZETADB_TOKEN").value in
     if len(token)<16 || str_find(token,"\r").present || str_find(token,"\n").present then dc_fail("set NEO_DB_TOKEN to a password of at least 16 characters") else
     if !port.ok || port.value<1 || port.value>65535 then dc_fail("the port must be 1 to 65535") else
-    let opened=document_open(path,document_options()) in
+    let opened=document_open(path,document_options_here()) in
     if opened.status!=0 then let status=opened.status in let closed=document_close(opened) in dc_fail(dc_reason(status)) else
     let named=env_get("NEO_DB_HOST") in let address=if named.present then named.value else "127.0.0.1" in
     using listener=tcp_listen_ipv4(address,port.value,128) in
@@ -67,5 +69,5 @@ effect(fs,net,time,env,process,unsafe) fn main() -> unit
     if str_equal(command,"serve") then dc_serve(first.value,if second.present then int_parse(second.value) else int_ok(8080)) else
     if !second.present then let shown=print_error(dc_usage()) in process_exit(2) else
     if str_equal(command,"backup") then dc_finish(dc_run(first.value,dc_op("backup",concat(",\"path\":",json_quote(second.value)))).status,concat("Saved ",second.value)) else
-    if str_equal(command,"restore") then dc_finish(document_restore(first.value,second.value,document_options()),concat("Restored ",second.value)) else
+    if str_equal(command,"restore") then dc_finish(document_restore(first.value,second.value,document_options_here()),concat("Restored ",second.value)) else
       let shown=print_error(dc_usage()) in process_exit(2)

@@ -27,7 +27,7 @@ fn document_session_read_at(borrow session:DocumentSession,borrow command:Json,b
     else if str_equal(op,"collections") then doc_ok(snapshot.state.catalog)
     else if str_equal(op,"watch") then document_watch(snapshot,document_integer(command,"after",0),document_integer(command,"ordinal",9223372036854775807),collection,document_default(command,"filter",doc_object()),document_default(command,"project",doc_object()),document_integer(command,"limit",1000))
     else if str_equal(op,"export") then doc_ok(document_dump(snapshot))
-    else if str_equal(op,"stats") then doc_ok(doc_set(doc_set(doc_set(doc_set(doc_set(doc_object(),"revision",json_value_int(snapshot.state.revision)),"records",json_value_int(document_live_count(snapshot.state))),"collections",json_value_int(len(json_object_keys(snapshot.state.catalog)))),"historyFloor",json_value_int(snapshot.state.floor)),"residentEstimate",json_value_int(document_state_size(snapshot.state))))
+    else if str_equal(op,"stats") then doc_ok(doc_set(doc_set(doc_set(doc_set(doc_set(doc_set(doc_object(),"revision",json_value_int(snapshot.state.revision)),"records",json_value_int(document_live_count(snapshot.state))),"collections",json_value_int(len(json_object_keys(snapshot.state.catalog)))),"historyFloor",json_value_int(snapshot.state.floor)),"residentEstimate",json_value_int(document_state_size(snapshot.state))),"memoryLimit",json_value_int(session.db.options.max_memory)))
     else doc_error(22)
 fn document_session_read(borrow session:DocumentSession,borrow command:Json,borrow op:Arr u8 _) -> DocResult
   = let id=json_get_atom(command,"snapshot") in let at=if id.present then id.value else -1 in
