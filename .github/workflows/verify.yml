@@ -1,0 +1,42 @@
+# The database's own suites, with Neo built from the ref in .github/neo-ref.
+name: Verify db
+on:
+  push:
+    branches: [main, 'next-**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  suites:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the build tools
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y clang lld binutils
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Build Neo
+        shell: bash
+        run: |
+          if [[ $RUNNER_OS == macOS ]]; then
+            export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"; echo "SDKROOT=$SDKROOT" >> "$GITHUB_ENV"
+          fi
+          git clone --depth 1 --branch "$(cat .github/neo-ref)" https://github.com/everlight-sh/neo.git "$RUNNER_TEMP/neo"
+          cd "$RUNNER_TEMP/neo"
+          NEO_HOME="$RUNNER_TEMP/seed" sh install.sh --version 0.3.0 --no-toolchain
+          ./compiler/bootstrap.sh --seed "$RUNNER_TEMP/seed/bin/neo"
+          ./compiler/bootstrap.sh
+          echo "NEO_HOME=$RUNNER_TEMP/neo" >> "$GITHUB_ENV"
+      - name: Build the database
+        run: sh scripts/build-documents.sh
+      - name: Run every suite
+        run: python3 tests/integration.py --keep-going
