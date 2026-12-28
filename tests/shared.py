@@ -53,9 +53,19 @@ def fresh(s):
     """Workers keep what they read. After any write has returned, every worker
     must give the new data, whatever kind of write it was and whoever made it."""
     run = lambda **c: s.call('/run', c)
-    # Connections stay with the worker that accepted them; enough of them reach all.
-    links = [http.client.HTTPConnection('127.0.0.1', s.port, timeout=30) for _ in range(16)]
-    assert len({s.call('/', connection=c)['worker'] for c in links}) > 1
+    # Connections stay with the worker that accepted them. On macOS one idle worker
+    # may take all that come one by one, so they are opened together, until several
+    # workers have some.
+    held = {}
+    def link(_):
+        c = http.client.HTTPConnection('127.0.0.1', s.port, timeout=30); return s.call('/', connection=c)['worker'], c
+    for _ in range(20):
+        with cf.ThreadPoolExecutor(16) as pool:
+            for worker, c in pool.map(link, range(16)): held.setdefault(worker, []).append(c)
+        if len(held) > 1: break
+    assert len(held) > 1, 'one worker took every connection'
+    # In turn from each worker, so that the readers below are not all of one.
+    links = [cs[i] for i in range(16) for cs in held.values() if i < len(cs)][:16]
     everywhere = lambda path, body=None: [s.call(path, body, c) for c in links]
     def rows(path, body=None):
         got = everywhere(path, body); values = [(g['status'], g['value']) for g in got]
